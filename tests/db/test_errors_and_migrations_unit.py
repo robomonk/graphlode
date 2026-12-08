@@ -21,6 +21,7 @@ from graphlode.db import (
     GraphlodeConstraintError,
     LedgerImbalanceError,
     MigrationChecksumDriftError,
+    PublicChatterLeakError,
     RulesetUnsignedError,
     TenantContextError,
     WaiverExpiredError,
@@ -138,6 +139,18 @@ BATCH_UUID = "11111111-2222-3333-4444-555555555555"
             CypherInjectionError,
             None,
             {"reason": "delimiter_collision"},
+        ),
+        (
+            "GL009",
+            "PublicChatterLeakError",
+            PublicChatterLeakError,
+            BATCH_UUID,
+            {
+                "subtype_xmlid": "mail.mt_comment",
+                "is_internal": False,
+                "recipient_count": 2,
+                "has_email_to": True,
+            },
         ),
     ],
 )

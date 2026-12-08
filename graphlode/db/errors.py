@@ -1,4 +1,4 @@
-"""Typed PostgreSQL GL001-GL008 constraint exceptions and plain-English diagnostics."""
+"""Typed PostgreSQL GL001-GL009 constraint exceptions and plain-English diagnostics."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class MigrationChecksumDriftError(Exception):
 
 
 class GraphlodeConstraintError(Exception):
-    """Base exception for deterministic GL001-GL008 PostgreSQL constraint failures."""
+    """Base exception for deterministic GL001-GL009 PostgreSQL constraint failures."""
 
     CODE: ClassVar[str] = "GL000"
     ERROR_NAME: ClassVar[str] = "GraphlodeConstraintError"
@@ -173,6 +173,21 @@ class CypherInjectionError(GraphlodeConstraintError):
     )
 
 
+class PublicChatterLeakError(GraphlodeConstraintError):
+    """GL009: Outbound chatter note attempted external/portal visibility or recipient delivery."""
+
+    CODE: ClassVar[str] = "GL009"
+    ERROR_NAME: ClassVar[str] = "PublicChatterLeakError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Outbound chatter note violated internal-only mail.mt_note visibility "
+        "or included external recipient addressing."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Set subtype_xmlid='mail.mt_note', is_internal=True, "
+        "recipient_partner_ids=[], and email_to=None."
+    )
+
+
 _ERROR_BY_CODE: dict[str, type[GraphlodeConstraintError]] = {
     cls.CODE: cls
     for cls in (
@@ -184,12 +199,13 @@ _ERROR_BY_CODE: dict[str, type[GraphlodeConstraintError]] = {
         BlockHoursExhaustedError,
         TenantContextError,
         CypherInjectionError,
+        PublicChatterLeakError,
     )
 }
 
 
 def map_psycopg_error(exc: psycopg.Error) -> GraphlodeConstraintError | None:
-    """Translate a psycopg.Error with SQLSTATE GL001-GL008 into a typed domain exception."""
+    """Translate a psycopg.Error with SQLSTATE GL001-GL009 into a typed domain exception."""
     code = exc.sqlstate
     if code is None or code not in _ERROR_BY_CODE:
         return None

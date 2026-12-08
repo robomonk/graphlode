@@ -1,0 +1,470 @@
+"""Dual-layer GL009 mail.mt_note outbox validator, transport protocol, and three-phase worker."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol
+from uuid import UUID
+
+import psycopg
+
+from graphlode.db.errors import (
+    ConstraintDetail,
+    PublicChatterLeakError,
+    TenantContextError,
+    map_psycopg_error,
+)
+from graphlode.sandbox.models import OutboxClaimedItem, OutboxDrainResponse, OutboxNoteInput
+
+_TENANT_RE = re.compile(r"^[a-z0-9_]{3,48}$")
+
+
+def validate_tenant_slug(tenant_id: str) -> str:
+    """Enforce canonical tenant slug format (raising GL007 TenantContextError on mismatch)."""
+    if not _TENANT_RE.match(tenant_id):
+        raise TenantContextError(
+            ConstraintDetail(
+                code="GL007",
+                error="TenantContextError",
+                tenant_id=None,
+                context={"target_tenant_id": tenant_id, "reason": "invalid_tenant_slug"},
+            )
+        )
+    return tenant_id
+
+
+def assert_internal_chatter_safe(
+    note: OutboxNoteInput | OutboxClaimedItem,
+    *,
+    tenant_id: str | None = None,
+    tx_batch_id: UUID | None = None,
+) -> None:
+    """Deterministic Python pre-flight guard rejecting any non-internal chatter payload (GL009)."""
+    resolved_tid = tenant_id or getattr(note, "tenant_id", None)
+    resolved_batch = tx_batch_id or getattr(note, "tx_batch_id", None)
+    if (
+        note.subtype_xmlid != "mail.mt_note"
+        or note.is_internal is not True
+        or len(note.recipient_partner_ids) > 0
+        or note.email_to is not None
+    ):
+        raise PublicChatterLeakError(
+            ConstraintDetail(
+                code="GL009",
+                error="PublicChatterLeakError",
+                tenant_id=resolved_tid,
+                tx_batch_id=resolved_batch,
+                context={
+                    "subtype_xmlid": note.subtype_xmlid,
+                    "is_internal": note.is_internal,
+                    "recipient_count": len(note.recipient_partner_ids),
+                    "has_email_to": note.email_to is not None,
+                },
+            )
+        )
+
+
+def build_undo_retraction_body(
+    *,
+    original_outbox_id: UUID,
+    external_receipt_ref: str | None,
+    reason: str = "sdm_60s_undo",
+) -> str:
+    """Format standardized internal retraction note body for post-dispatch Undo."""
+    receipt_clause = f" (receipt `{external_receipt_ref}`)" if external_receipt_ref else ""
+    return (
+        f"[SUPERSEDED BY SDM UNDO] Prior internal note `{original_outbox_id}`"
+        f"{receipt_clause} was retracted and reversed (`reason={reason}`)."
+    )
+
+
+class OutboxTransport(Protocol):
+    """Pluggable outbound transport called strictly outside any open PostgreSQL transaction."""
+
+    def deliver(self, item: OutboxClaimedItem) -> str:
+        """Deliver an internal mail.mt_note and return the external receipt identifier."""
+
+
+class LocalSpoolTransport:
+    """Offline archive-pov spool writing JSONL receipts under .graphlode/runtime/outbox_spool."""
+
+    def __init__(self, runtime_dir: Path) -> None:
+        self._runtime_dir = runtime_dir
+
+    def deliver(self, item: OutboxClaimedItem) -> str:
+        assert_internal_chatter_safe(item)
+        tid = validate_tenant_slug(item.tenant_id)
+        spool_dir = self._runtime_dir / ".graphlode" / "runtime" / "outbox_spool" / tid
+        spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(spool_dir, 0o700)
+
+        spool_file = spool_dir / "notes.jsonl"
+        receipt = f"spool://{tid}/{item.outbox_id}"
+        payload = {
+            "receipt": receipt,
+            "dispatched_at": datetime.now(UTC).isoformat(),
+            "outbox_id": str(item.outbox_id),
+            "tenant_id": tid,
+            "event_id": str(item.event_id),
+            "agreement_id": str(item.agreement_id),
+            "tx_batch_id": str(item.tx_batch_id) if item.tx_batch_id else None,
+            "rule_entity_uid": str(item.rule_entity_uid) if item.rule_entity_uid else None,
+            "idempotency_key": item.idempotency_key,
+            "target_system": item.target_system,
+            "target_model": item.target_model,
+            "target_record_ref": item.target_record_ref,
+            "subtype_xmlid": item.subtype_xmlid,
+            "is_internal": item.is_internal,
+            "recipient_partner_ids": item.recipient_partner_ids,
+            "email_to": item.email_to,
+            "note_body_md": item.note_body_md,
+        }
+        line = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        fd = os.open(spool_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return receipt
+
+
+def insert_outbox_note_on_cursor(
+    cur: psycopg.Cursor[Any],
+    *,
+    tenant_id: str,
+    tx_batch_id: UUID | None,
+    note: OutboxNoteInput,
+    default_grace_seconds: int = 60,
+) -> UUID:
+    """Validate and stage an OutboxNoteInput using an active transaction cursor."""
+    assert_internal_chatter_safe(note, tenant_id=tenant_id, tx_batch_id=tx_batch_id)
+    grace = default_grace_seconds if note.grace_seconds is None else note.grace_seconds
+    cur.execute(
+        """
+        INSERT INTO graphlode_ops.outbox_queue (
+            tenant_id, event_id, agreement_id, tx_batch_id, rule_entity_uid,
+            idempotency_key, target_system, target_model, target_record_ref,
+            subtype_xmlid, is_internal, recipient_partner_ids, email_to,
+            note_body_md, deliver_after
+        ) VALUES (
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s,
+            %s, %s, %s::bigint[], %s,
+            %s, now() + make_interval(secs => %s)
+        ) RETURNING outbox_id;
+        """,
+        (
+            tenant_id,
+            note.event_id,
+            note.agreement_id,
+            tx_batch_id,
+            note.rule_entity_uid,
+            note.idempotency_key,
+            note.target_system,
+            note.target_model,
+            note.target_record_ref,
+            note.subtype_xmlid,
+            note.is_internal,
+            note.recipient_partner_ids,
+            note.email_to,
+            note.note_body_md,
+            grace,
+        ),
+    )
+    row = cur.fetchone()
+    assert row is not None
+    val = row[0]
+    return val if isinstance(val, UUID) else UUID(str(val))
+
+
+class OutboxService:
+    """Stages internal mail.mt_note rows into graphlode_ops.outbox_queue."""
+
+    def __init__(self, app_dsn: str, *, default_grace_seconds: int = 60) -> None:
+        self._app_dsn = app_dsn
+        self._default_grace_seconds = default_grace_seconds
+
+    @property
+    def default_grace_seconds(self) -> int:
+        return self._default_grace_seconds
+
+    def enqueue_note(
+        self,
+        *,
+        tenant_id: str,
+        tx_batch_id: UUID | None,
+        note: OutboxNoteInput,
+        conn: psycopg.Connection[Any] | None = None,
+    ) -> UUID:
+        tid = validate_tenant_slug(tenant_id)
+        assert_internal_chatter_safe(note, tenant_id=tid, tx_batch_id=tx_batch_id)
+
+        if conn is not None:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                return insert_outbox_note_on_cursor(
+                    cur,
+                    tenant_id=tid,
+                    tx_batch_id=tx_batch_id,
+                    note=note,
+                    default_grace_seconds=self._default_grace_seconds,
+                )
+
+        try:
+            with psycopg.connect(self._app_dsn, autocommit=False) as owned_conn:
+                with owned_conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '250ms';")
+                    cur.execute("SET LOCAL statement_timeout = '2s';")
+                    cur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tid,),
+                    )
+                    outbox_id = insert_outbox_note_on_cursor(
+                        cur,
+                        tenant_id=tid,
+                        tx_batch_id=tx_batch_id,
+                        note=note,
+                        default_grace_seconds=self._default_grace_seconds,
+                    )
+                owned_conn.commit()
+                return outbox_id
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+
+class OutboxWorker:
+    """Three-phase lease-based outbox drain holding zero DB connections across transport I/O."""
+
+    def __init__(self, app_dsn: str, transport: OutboxTransport) -> None:
+        self._app_dsn = app_dsn
+        self._transport = transport
+
+    def _claim_due_items(self, tenant_id: str, limit: int) -> list[OutboxClaimedItem]:
+        try:
+            with psycopg.connect(self._app_dsn, autocommit=False) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '250ms';")
+                    cur.execute("SET LOCAL statement_timeout = '2s';")
+                    cur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tenant_id,),
+                    )
+                    cur.execute(
+                        """
+                        WITH due AS (
+                            SELECT outbox_id
+                              FROM graphlode_ops.outbox_queue
+                             WHERE tenant_id = %s
+                               AND status = 'PENDING'
+                               AND deliver_after <= now()
+                             ORDER BY deliver_after ASC, created_at ASC
+                             LIMIT %s
+                             FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE graphlode_ops.outbox_queue oq
+                           SET attempt_count = oq.attempt_count + 1,
+                               deliver_after = now() + make_interval(
+                                   secs => least(300, (5 * (2 ^ oq.attempt_count))::int)
+                               )
+                          FROM due
+                         WHERE oq.outbox_id = due.outbox_id
+                        RETURNING
+                            oq.outbox_id,
+                            oq.tenant_id,
+                            oq.event_id,
+                            oq.agreement_id,
+                            oq.tx_batch_id,
+                            oq.rule_entity_uid,
+                            oq.idempotency_key,
+                            oq.target_system,
+                            oq.target_model,
+                            oq.target_record_ref,
+                            oq.subtype_xmlid,
+                            oq.is_internal,
+                            oq.recipient_partner_ids,
+                            oq.email_to,
+                            oq.note_body_md,
+                            oq.attempt_count,
+                            oq.max_attempts;
+                        """,
+                        (tenant_id, limit),
+                    )
+                    rows = cur.fetchall()
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        return [
+            OutboxClaimedItem(
+                outbox_id=r[0],
+                tenant_id=r[1],
+                event_id=r[2],
+                agreement_id=r[3],
+                tx_batch_id=r[4],
+                rule_entity_uid=r[5],
+                idempotency_key=r[6],
+                target_system=r[7],
+                target_model=r[8],
+                target_record_ref=r[9],
+                subtype_xmlid=r[10],
+                is_internal=r[11],
+                recipient_partner_ids=list(r[12] or []),
+                email_to=r[13],
+                note_body_md=r[14],
+                attempt_count=r[15],
+                max_attempts=r[16],
+            )
+            for r in rows
+        ]
+
+    def _finalize_item(
+        self,
+        item: OutboxClaimedItem,
+        *,
+        receipt: str | None,
+        error_msg: str | None,
+    ) -> str:
+        with psycopg.connect(self._app_dsn, autocommit=False) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (item.tenant_id,),
+                )
+                cur.execute(
+                    """
+                    SELECT status
+                      FROM graphlode_ops.outbox_queue
+                     WHERE outbox_id = %s
+                     FOR UPDATE;
+                    """,
+                    (item.outbox_id,),
+                )
+                status_row = cur.fetchone()
+                current_status = str(status_row[0]) if status_row else "MISSING"
+
+                if receipt is not None:
+                    if current_status == "PENDING":
+                        cur.execute(
+                            """
+                            UPDATE graphlode_ops.outbox_queue
+                               SET status = 'DISPATCHED',
+                                   external_receipt_ref = %s,
+                                   dispatched_at = now(),
+                                   last_error = NULL
+                             WHERE outbox_id = %s;
+                            """,
+                            (receipt, item.outbox_id),
+                        )
+                        outcome = "dispatched"
+                    elif current_status == "CANCELLED_BY_UNDO":
+                        cur.execute(
+                            """
+                            UPDATE graphlode_ops.outbox_queue
+                               SET external_receipt_ref = %s
+                             WHERE outbox_id = %s;
+                            """,
+                            (receipt, item.outbox_id),
+                        )
+                        retract_body = build_undo_retraction_body(
+                            original_outbox_id=item.outbox_id,
+                            external_receipt_ref=receipt,
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO graphlode_ops.outbox_queue (
+                                tenant_id, event_id, agreement_id, tx_batch_id, rule_entity_uid,
+                                supersedes_outbox_id, idempotency_key, target_system, target_model,
+                                target_record_ref, subtype_xmlid, is_internal,
+                                recipient_partner_ids, email_to, note_body_md, deliver_after
+                            ) VALUES (
+                                %s, %s, %s, NULL, NULL,
+                                %s, %s, %s, %s,
+                                %s, 'mail.mt_note', true,
+                                '{}'::bigint[], NULL, %s, now()
+                            )
+                            ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;
+                            """,
+                            (
+                                item.tenant_id,
+                                item.event_id,
+                                item.agreement_id,
+                                item.outbox_id,
+                                f"undo:{item.outbox_id}",
+                                item.target_system,
+                                item.target_model,
+                                item.target_record_ref,
+                                retract_body,
+                            ),
+                        )
+                        outcome = "retracted_race"
+                    else:
+                        outcome = "noop"
+                else:
+                    sanitized = (error_msg or "transport_delivery_error")[:500]
+                    if current_status == "PENDING":
+                        next_status = (
+                            "DEAD_LETTER" if item.attempt_count >= item.max_attempts else "PENDING"
+                        )
+                        cur.execute(
+                            """
+                            UPDATE graphlode_ops.outbox_queue
+                               SET status = %s,
+                                   last_error = %s
+                             WHERE outbox_id = %s;
+                            """,
+                            (next_status, sanitized, item.outbox_id),
+                        )
+                        outcome = "dead_lettered" if next_status == "DEAD_LETTER" else "retried"
+                    else:
+                        outcome = "noop"
+            conn.commit()
+            return outcome
+
+    def drain_tenant_batch(self, tenant_id: str, limit: int = 25) -> OutboxDrainResponse:
+        """Execute Phase A (claim), Phase B (lock-free deliver), and Phase C (finalize)."""
+        tid = validate_tenant_slug(tenant_id)
+        claimed = self._claim_due_items(tid, limit)
+        dispatched = 0
+        dead_lettered = 0
+        retracted_race = 0
+
+        for item in claimed:
+            receipt: str | None = None
+            err_msg: str | None = None
+            try:
+                receipt = self._transport.deliver(item)
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+
+            outcome = self._finalize_item(item, receipt=receipt, error_msg=err_msg)
+            if outcome == "dispatched":
+                dispatched += 1
+            elif outcome == "dead_lettered":
+                dead_lettered += 1
+            elif outcome == "retracted_race":
+                retracted_race += 1
+
+        return OutboxDrainResponse(
+            tenant_id=tid,
+            claimed_count=len(claimed),
+            dispatched_count=dispatched,
+            dead_lettered_count=dead_lettered,
+            retracted_race_count=retracted_race,
+        )

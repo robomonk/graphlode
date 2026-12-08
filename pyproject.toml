@@ -11,6 +11,8 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "psycopg[binary]==3.3.9",
     "pydantic==2.14.4",
+    "fastapi==0.165.2",
+    "uvicorn==0.56.0",
 ]
 
 [project.optional-dependencies]
@@ -20,6 +22,7 @@ dev = [
     "hypothesis==6.170.33",
     "mypy==2.4.1",
     "ruff==0.17.6",
+    "httpx==0.29.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -47,9 +50,10 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["graphlode.db"]
+source = ["graphlode.db", "graphlode.sandbox"]
 data_file = "artifacts/.coverage"
 
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
+fail_under = 90
