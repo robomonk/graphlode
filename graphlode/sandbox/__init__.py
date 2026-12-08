@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from graphlode.sandbox.engine import ConnectionCheckoutPool, SandboxEngine
 from graphlode.sandbox.models import (
     BehavioralContrastReport,
     CandidateRuleSpec,
@@ -32,11 +33,13 @@ from graphlode.sandbox.outbox import (
     OutboxWorker,
     assert_internal_chatter_safe,
 )
+from graphlode.sandbox.trajectory import TrajectorySink, purge_tenant_runtime_artifacts
 
 __all__ = [
     "BehavioralContrastReport",
     "CandidateRuleSpec",
     "CognitiveTraceEnvelope",
+    "ConnectionCheckoutPool",
     "CypherCallSpec",
     "DomainEntitySpec",
     "DryRunRequest",
@@ -54,10 +57,13 @@ __all__ = [
     "ProbeRequest",
     "RulePromoteRequest",
     "RulePromoteResponse",
+    "SandboxEngine",
     "SandboxHealthResponse",
     "TicketContrastItem",
     "TrajectoryRecord",
+    "TrajectorySink",
     "UndoRequest",
     "UndoResponse",
     "assert_internal_chatter_safe",
+    "purge_tenant_runtime_artifacts",
 ]
