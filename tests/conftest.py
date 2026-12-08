@@ -39,12 +39,17 @@ class DbEndpoints:
 def _wait_for_postgres(dsn: str, timeout_sec: float = 25.0) -> None:
     deadline = time.monotonic() + timeout_sec
     last_err: Exception | None = None
+    consecutive_ok = 0
     while time.monotonic() < deadline:
         try:
             with psycopg.connect(dsn, connect_timeout=2) as conn, conn.cursor() as cur:
                 cur.execute("SELECT 1;")
-                return
-        except Exception as exc:  # pragma: no cover - transient startup retry
+                consecutive_ok += 1
+                if consecutive_ok >= 3:
+                    return
+                time.sleep(0.25)
+        except Exception as exc:  # pragma: no cover - transient initdb restart retry
+            consecutive_ok = 0
             last_err = exc
             time.sleep(0.25)
     raise RuntimeError(f"PostgreSQL did not become ready within {timeout_sec}s: {last_err}")
