@@ -1,0 +1,28 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local database & sovereign runtime volumes
+pgdata/
+.graphlode/runtime/
+artifacts/
+
+# Scratch buyer simulation JSON shards (compiled founder/*.md, founder/board/*, and founder/panel/*.{md,json} ARE tracked)
+founder/answers_quick20_v4_1/
+founder/panel/answers/
+founder/panel/answers_quick20_v4_1/

@@ -1,0 +1,30 @@
+# Graphlode Repository SITEMAP
+
+Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and drift reviews.
+
+## 1. Active Engineering & Scope Governance (v4.3)
+- `AGENTS.md` — Immutable repository engineering, SBOM (`<25` permissive deps), PostgreSQL `SAVEPOINT`, RLS, network profile, and `mail.mt_note` non-leakage laws.
+- `docs/PRODUCT_INVARIANTS.md` — Frozen Sprint-1 Elephant scope, YAGNI cut-list, and v4.3 commercial/UX invariants.
+- `docs/designs/` — EGM technical design specifications:
+  - `docs/designs/01_substrate_and_ledger_concepts_brief.md` — Phase-1 EGM Brainstorm Concepts Brief (RFC Draft v0.1) for PostgreSQL 17 + Apache AGE + pgvector + 6-table `graphlode.ledger`.
+  - `docs/designs/01_substrate_and_ledger.md` — *(Pending `/egm:egm-draft`)*
+  - `docs/designs/02_savepoint_sandbox_and_undo.md` — *(Planned)*
+  - `docs/designs/03_odoo_adapter_and_scrubber.md` — *(Planned)*
+  - `docs/designs/04_runtime_egm_and_fast_cards.md` — *(Planned)*
+  - `docs/designs/05_workbench_and_dual_scorecard.md` — *(Planned)*
+
+## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
+- `founder/CONTEXT.md` & `founder/idea.md` — Scrubbed v4.2 business context and product definition.
+- `founder/board.md` & `founder/board/{brief.md, monopoly.md, offers.md, product.md}` — Post-empirical Board evaluation (`7.7/10`, `8/8/7`, 7-gate checklist).
+- `founder/competitors.md` & `founder/competitors.csv` — Bottom-up GCC/ANZ/UK External-Odoo vs. HaloPSA market verification & competitor teardown.
+- `founder/customer.json`, `founder/pitch.md`, `founder/pitch-v1.md` — Phase-1A External-Odoo + CISO buyer personas and Charter pitch.
+- `founder/panel/results.md` (mirrored at `founder/results.md`), `founder/panel/{panel.json, personas.json, results.json, briefs/}` — 100-buyer v4.2 panel (`98/100` buy; `20/20` CISOs), plus archived 20-buyer v4.1 baseline (`founder/results_quick20_v4_1.md`).
+- `founder/pricing.md` & `founder/pricing-curve.md` — 100-buyer Van Westendorp (`A$2,008.50–A$7,510.79`) & `A$5,000/mo` BYO-VPC revenue optimization.
+- `founder/offer.md` — *The Sovereign Zero-Trust AYCE Margin & SLA Recovery Charter*.
+- `founder/cfo.md`, `founder/cfo-sources.md`, `founder/numbers.json` — Bottom-up unit economics (`76.5%` contribution, `7`-MSP break-even, `A$112,124` Month-6 trough).
+
+## 3. Historical Snapshots (`docs/archive/v4_0/` — Do Not Reference in Active Specs)
+- `docs/archive/v4_0/graphlode_master_context_technical_moat_v4_0.md`
+- `docs/archive/v4_0/graphlode_sovereign_technical_stack_methodology_specification_v4_0.md`
+- `docs/archive/v4_0/idea_v4_0.md`
+- `docs/archive/v4_0/brief_v4_0.md`

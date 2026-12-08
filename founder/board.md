@@ -1,0 +1,58 @@
+# Board Evaluation Summary: Graphlode v4.2 (Post-Empirical Validation)
+
+* **Vote:** **3 FUND IF · 0 PASS · 0 Unconditional FUND**
+* **Average Score:** **7.7 / 10** *(up `+1.4` points from `6.3 / 10` in v4.0)*
+  * **Offers Lens ([offers.md](file:///home/ubuntu/graphlode/founder/board/offers.md)):** `8 / 10` — **FUND IF** *(up from `7/10`)*
+  * **Monopoly Lens ([monopoly.md](file:///home/ubuntu/graphlode/founder/board/monopoly.md)):** `8 / 10` — **FUND IF** *(up from `6/10`)*
+  * **Product Lens ([product.md](file:///home/ubuntu/graphlode/founder/board/product.md)):** `7 / 10` — **FUND IF** *(up from `6/10`)*
+
+---
+
+## 1. Shared Risks Raised by Multiple Board Members (Most Dangerous First)
+
+1. **Unproven `<5%` Air-Gapped Semantic Precision & `18-Hour` Dirty-MSA / `x_studio_*` Onboarding Inside Zero-SSH Customer Enclaves *(Raised by All 3 Lenses)*:**
+   * While v4.2 lifted same-seed (`767365`) simulated buyer acceptance from `25%` (`5/20`) to **`98%` (`98/100`; `20/20` CISOs)**, Graphlode still has **`0` paying customers, `0` signed LOIs, and `0` completed real-data PoVs today**.
+   * PostgreSQL `SAVEPOINT` C-constraints enforce double-entry conservation *after* rules are structured, but cannot guarantee an isolated `8B–14B` model parses scanned bilingual (Arabic/English) MSA PDFs, multi-rider SOWs, custom `x_studio_*` Odoo schemas, and buried `mail.message` chatter waivers at **`<5%` SDM false positives**. Because Graphlode has **zero remote SSH access** across the `65%` BYO air-gapped VPC cohort (`NCA ECC`, `NESA`, `DISP`), any parser failure risks turning the CFO's modeled `18-hour` onboarding budget (`47%` of variable COGS) into blind screen-share debugging and failed PoVs.
+2. **Phase-1A External-Odoo Pond Size (`Customers #1–#9`) vs. Phase-1B HaloPSA Crossover (`Customers #10–#100`) & Three-Continent GTM Dilution *(Raised by `Offers` & `Monopoly`)*:**
+   * Public verification ([competitors.md](file:///home/ubuntu/graphlode/founder/competitors.md)) proved External-Odoo is an uncontested stronghold in **GCC (`150–300+` hybrid IT/MSSP/SI firms; `0` Halo Cloud Middle East AWS regions)** plus a **`~80–150` firm ANZ niche**, but **`<2%` of pure-play UK MSPs** (`HaloPSA` holds `39.4%` `#1` UK share).
+   * Monthly customer ramp is the `#1` profit sensitivity line in [cfo.md](file:///home/ubuntu/graphlode/founder/cfo.md) (`Volume -20%` swings Year-1 operating profit by `-A\$74,086`, from `+A\$46,430` to `-A\$27,656`). Spreading `A\$6,500/mo` cold GTM across three continents in Phase 1A—or letting `18-hr` dirty-MSA onboarding slip Phase-1B `adapter_halopsa` past Month 6–7—risks stalling below the `7`-MSP break-even threshold, while entering HaloPSA in H2 puts Graphlode onto the contested home turf of **Halo Native AI (`AI Studio` + `MCP`)** and **Pia**.
+3. **GCC Day-8 In-Country Production GPU Friction & CPU-Fallback Latency Cliff *(Raised by `Offers` & `Product`)*:**
+   * Bonus 2's Zero-GPU Disconnected Staging-Box PoV removes *pre-PoV* GPU setup (`P029`), and Bonus 3's Multi-Jurisdiction VPC Node Rights removes *dual-license* fees (`P048`). However, because the turnkey **`+A\$1,500/mo` OVHcloud Warm-GPU Enclave exists only in Sydney and the EU**, converting GCC (`UAE`/`KSA`) deals—`30%` of Phase-1A's target market—from Day-7 offline PoV into Month-1 live production still requires the MSP to provision and run in-country sovereign GPUs. If local UAE/KSA sovereign GPU VMs add `A\$1,500–A\$3,000+/mo` on top of `A\$5,000/mo` software, all-in GCC TCO hits the `A\$6,500–A\$7,510.79/mo` Van Westendorp ceiling; if run on CPU fallback in production, `2.2x`-token `<BACKTRACK>` traces risk multi-minute P3/P4 latency cliffs.
+4. **Upfront `A\$112,124` Working-Capital Trough & Day-90 Guarantee Fine-Print / Valuation Friction *(Raised by `Offers`, `Monopoly` & `Product`)*:**
+   * Executing the Month-1 CISO gate (`A\$18,500` CREST pen-test + `A\$16,000` SOC 2 kickoff inside `A\$46,000` startup spend) and bridging the Month-6 cash trough (`-A\$112,124`, or `~A\$140K` under `-20%` ramp stress) requires confirmed balance-sheet cash prior to YC Spring 2027.
+   * Simultaneously, `Offers` flags that counting payroll-valued L2/L3 and SDM audit hours inside the `3x` guarantee invites cash-focused CFO disputes (`P048`) above the `15%` (`A\$85/mo`) reserve when churn-averse MSPs log QBR Goodwill instead of billing mid-cycle variations, while `Product` flags that conditioning the guarantee on `>=70%` 5-day SDM review across scattered per-ticket `mail.message` threads without a unified batch queue creates a "gotcha" handoff seam.
+5. **Literal `network: none` Terminology vs. Live Private-VLAN RPC Reality *(Raised by `Product`, echoed in panel CISO objections `P007`/`P046`)*:**
+   * Describing live production as Docker `network: none`—which disables all container network interfaces—contradicts live External-Odoo / `Odoo.sh` RPC polling and SDM LAN browser access to signed Workbench links, risking an immediate CISO architecture pushback unless **Offline Archive Mode (`network: none`)** and **Zero-Internet Private-VLAN Mode** are documented distinctly.
+
+---
+
+## 2. Key Disagreements Preserved Across the Board
+
+* **`Product (7/10)` vs. `Monopoly (8/10)` on Bundling `Headless Odoo 19` (`graphlode.physics`) Inside the v1 Container:**
+  * *Monopoly Lens* treats the `/json/2`-isolated Headless Odoo 19 Community ontology (`$0` seat cost, `>85%` Act-II multi-practice schema reuse) alongside `graphlode.ledger` as a core pillar of Graphlode's 10x stateful world model.
+  * *Product Lens* pushes back sharply: because External Odoo already owns tax invoicing and the `6` native `PostgreSQL 17` `graphlode.ledger` tables own 100% of hot-path conservation and `<50ms` `SAVEPOINT` probes, bundling an entire Headless Odoo 19 Python stack in Sprint 1 splits solo-founder focus for Month-12+ Act-II features and risks blowing past the **`<25` pinned-dependency signed SBOM** pledge the moment a CISO runs `syft` or `trivy`.
+* **`Offers (8/10)` vs. `Monopoly (8/10)` on Guarantee Design & Phase-1A Geography:**
+  * *Offers Lens* recommends disaggregating external cash from salaried hours on every PoV scorecard and split-testing an indisputable **`1.5x–2x` pure external-cash guarantee** (alongside `A\$4,500` vs. `A\$5,000/mo`) across Cold Cohorts `#3–#8`.
+  * *Monopoly Lens* wants UK/EU cut from Phase-1A cold spend entirely, concentrating `100%` of the `A\$6,500/mo` GTM budget on **GCC + ANZ External-Odoo MSSPs** through `>=2` signed Odoo Gold Partner `15%` co-sell agreements before touching UK/EU via Phase-1B HaloPSA.
+
+---
+
+## 3. Merged Board Conditions Checklist
+
+*(Prior v4.0 structural contradictions resolved in v4.2: `[x]` Sprint 1–2 single-adapter External-Odoo freeze; `[x]` `<90-min` Top-10–15 contract ruleset sign-off & capped 60-day/100%-refund guarantee; `[x]` BYO-VPC `A\$5,000/mo` vs. `+A\$1,500/mo` OVH warm-GPU pricing verified on 100-buyer Van Westendorp curve; `[x]` 100% `mail.message` chatter UX with zero XML edits & zero browser extensions; `[x]` `commercial_partner_id` entity-consistent `graphlode_scrub.py` + stressed bottom-up CFO model.)*
+
+To convert **`3 FUND IF`** into **`FUND`**, clear these seven empirical & engineering gates:
+
+- [ ] **1. Live Real-Data Shadow PoV Proof (`Sprint 2–3 Gate, by Jan 20, 2027`):** Complete the warm AU and ME External-Odoo 90-day retrospective Shadow PoVs on real Top-10–15 MSAs, SOW riders, and `mail.message` chatter—verifying **`<4-hour` ingestion**, **`<90-minute` SDM sign-off**, **`<=18` Graphlode engineering hours** (via a zero-SSH visual field/clause override UI on Screen B), **`<5%` SDM-graded false positives**, an empirical `DFSDT` QLoRA vs. zero-shot benchmark, and **`>=1–2` signed paid Month-1 pilots or binding LOIs**.
+- [ ] **2. Verify the `<25`-Dependency SBOM Pledge (`Gate 1, Dec 19, 2026`):** Either strip `Headless Odoo 19` (`graphlode.physics`) out of the v1 customer VPC container (running 100% on `PostgreSQL 17` `graphlode.ledger` + `Apache AGE` + `pgvector` + FastAPI until Act II) **or** prove via automated `syft`/`trivy` SBOM scan that the shipped container literally meets the `<25` pinned permissive-dependency claim.
+- [ ] **3. Confirm `>=A\$120,000` Committed Runway & Commission the CISO Gate Prior to Cold Cohort `#4`:** Verify balance-sheet cash covering the `A\$46,000` startup outlay and `-A\$112,124` Month-6 trough, and complete the **`A\$18,500` third-party CREST pen-test** + **`A\$16,000` SOC 2 Type I/II auditor engagement letter** before charging cold cohorts the `A\$5,000` fee-at-risk PoV.
+- [ ] **4. Separate Network Modes & Add a `<10-Minute` SDM Daily Batch Triage Queue:** Explicitly distinguish **True `network: none` Offline Archive Mode** (7-day staging PoV) from **Zero-Internet Private-VLAN Mode** (live mTLS Odoo RPC + LAN Workbench) in all CISO docs, and add a unified **SDM Daily Batch Triage Queue** inside the local Workbench (auto-pausing the `>=70%` 5-day SDM review clause during abnormal ticket spikes).
+- [ ] **5. Turnkey GCC In-Country Production Compute Blueprint (`<=A\$6,500–A\$7,000/mo` All-In TCO):** Publish a benchmarked hardware floor (gating CPU-fallback strictly to offline batch PoVs) and pre-scripted Terraform stack for UAE/KSA in-country sovereign clouds so GCC conversions do not stall on Day 8.
+- [ ] **6. Disaggregate Hard Cash vs. Payroll Hours & Split-Test Pricing on Cold Cohorts `#3–#8`:** Report external cash recovery (approved variations, signed renewal uplifts, avoided cash SLA credits) separately from payroll-valued hours on every PoV scorecard, lock loaded hourly rates in Week-1 sign-off, and test `A\$4,500/mo` vs. `A\$5,000/mo` (plus an optional `1.5x–2x` pure external-cash guarantee).
+- [ ] **7. Concentrate Phase-1A Cold GTM on GCC + ANZ Odoo Partners & Cut Onboarding `<10 Hrs` Before Phase-1B HaloPSA:** Verify `>=150` named AYCE-heavy External-Odoo MSPs, sign `>=2` GCC/ANZ Odoo Gold/Silver Partner `15%` co-sell agreements for Customers `#3–#9`, automate dirty-MSA onboarding below `10 hrs/MSP`, and ship `adapter_halopsa` in Month 6–7 to attack the `39.4%` UK and ANZ pure-play HaloPSA market.
+
+---
+
+## 4. The Strongest Version of Graphlode the Board Sees
+
+The strongest version of Graphlode is a **radically lean, zero-bloat Sovereign AYCE Margin & SLA Engine** that strips `Headless Odoo 19` out of the v1 customer container so its Day-1 air-gapped artifact is an indisputable `<25`-dependency `PostgreSQL 17` (`graphlode.ledger` + `Apache AGE` + `pgvector`) + FastAPI appliance that passes any CISO's `trivy` scan and CREST pen-test on sight, clearly separating **True `network: none` Offline Archive PoV Mode** from **Zero-Internet Private-VLAN Live Mode**. On the floor, technicians never leave native `mail.message` internal chatter (`<150ms` zero-friction P1/P2 runbooks), while Service Delivery Managers clear all P3/P4 variation drafts and QBR Goodwill credits in one `<10-minute` daily Workbench batch queue—with external cash recovery reported separately from intercepted salaried hours so no CFO ever disputes Day-90 ROI. Commercially, it resists premature three-continent and multi-PSA dilution: it converts its two warm AU and ME External-Odoo Boards in January 2027, concentrates 100% of Phase-1A cold spend (`Customers #3–#9`) on dominating the uncontested **GCC + ANZ External-Odoo MSSP oasis** alongside 2–3 Odoo Gold Partners and a pre-scripted UAE/KSA sovereign GPU Terraform pack, automates dirty-MSA ingestion below `10 hours`, and then crosses into **Phase-1B `adapter_halopsa`** in Month 6–7 with audited 90-day cash-recovery ledgers and embedded `QBR_GOODWILL_LEDGER` / `CPS 230` / `NCA ECC` governance lock-in that fast-follower PSA wrappers cannot displace.
