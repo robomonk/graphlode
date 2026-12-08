@@ -7,8 +7,9 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
 - `docs/PRODUCT_INVARIANTS.md` — Frozen Sprint-1 Elephant scope, YAGNI cut-list, and v4.3 commercial/UX invariants.
 - `docs/designs/` — EGM technical design specifications:
   - `docs/designs/01_substrate_and_ledger_concepts_brief.md` — Phase-1 EGM Brainstorm Concepts Brief (RFC Draft v0.1) for PostgreSQL 17 + Apache AGE + pgvector + 6-table `graphlode.ledger`.
-  - `docs/designs/01_substrate_and_ledger.md` — *(Pending `/egm:egm-draft`)*
-  - `docs/designs/02_savepoint_sandbox_and_undo.md` — *(Planned)*
+  - `docs/designs/01_substrate_and_ledger.md` — Approved & Implemented (`d2f661a..08e624f`) Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger.
+  - `docs/designs/02_savepoint_sandbox_and_undo_concepts_brief.md` — Phase-2 EGM Brainstorm Concepts Brief (Draft v0.1) for Savepoint Sandbox, Behavioral-Contrast Probe, 60-Second Undo & `mail.mt_note` Outbox.
+  - `docs/designs/02_savepoint_sandbox_and_undo.md` — Approved EGM Specification (`Status: Approved`, `CA-01`–`CA-16` resolved) for Speculative Savepoint Sandbox, Cumulative 50-Ticket Probe, 60-Second Undo & `mail.mt_note` Outbox.
   - `docs/designs/03_odoo_adapter_and_scrubber.md` — *(Planned)*
   - `docs/designs/04_runtime_egm_and_fast_cards.md` — *(Planned)*
   - `docs/designs/05_workbench_and_dual_scorecard.md` — *(Planned)*
