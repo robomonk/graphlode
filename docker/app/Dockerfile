@@ -17,6 +17,7 @@ WORKDIR /app
 
 COPY pyproject.toml /app/pyproject.toml
 COPY graphlode/ /app/graphlode/
+COPY sql/migrations/ /app/sql/migrations/
 
 RUN pip install --no-cache-dir /app \
     && chown -R graphlode:graphlode /app \
