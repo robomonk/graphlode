@@ -113,6 +113,7 @@ def run_migrations(
             sql_bytes = migration.path.read_bytes()
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(sql_bytes)
+                cur.execute("RESET ROLE;")
                 cur.execute(
                     """
                     INSERT INTO graphlode.schema_migrations (version, filename, sha256)
