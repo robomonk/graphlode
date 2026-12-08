@@ -46,6 +46,37 @@ services:
       - graphlode_pgsock:/var/run/postgresql
       - ./sql/migrations:/app/sql/migrations:ro
 
+  sandbox-archive:
+    <<: *migrator-common
+    profiles: ["archive-pov"]
+    network_mode: "none"
+    depends_on:
+      db-archive:
+        condition: service_healthy
+      migrator-archive:
+        condition: service_completed_successfully
+    environment:
+      GRAPHLODE_APP_DSN: postgresql://graphlode_app:${GRAPHLODE_APP_PASSWORD:-graphlode_dev_app_pw}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
+      GRAPHLODE_CONTROL_DSN: postgresql://graphlode_control:${GRAPHLODE_CONTROL_PASSWORD:-graphlode_dev_control_pw}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
+      GRAPHLODE_RUNTIME_DIR: /var/lib/graphlode
+      GRAPHLODE_OUTBOX_GRACE_SECONDS: ${GRAPHLODE_OUTBOX_GRACE_SECONDS:-60}
+    volumes:
+      - graphlode_pgsock:/var/run/postgresql
+      - graphlode_runtime_archive:/var/lib/graphlode
+    command: ["python", "-m", "graphlode.sandbox.api", "--uds", "/var/lib/graphlode/sandbox.sock"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -m
+        - graphlode.sandbox.api
+        - --check-health
+        - --uds
+        - /var/lib/graphlode/sandbox.sock
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
   # Profile B: private-vlan (internal: true bridge — zero 0.0.0.0/0 internet route, zero host port bindings)
   db-vlan:
     <<: *db-common
@@ -70,6 +101,38 @@ services:
     volumes:
       - ./sql/migrations:/app/sql/migrations:ro
 
+  sandbox-vlan:
+    <<: *migrator-common
+    profiles: ["private-vlan"]
+    depends_on:
+      db-vlan:
+        condition: service_healthy
+      migrator-vlan:
+        condition: service_completed_successfully
+    networks:
+      - graphlode_internal
+    environment:
+      GRAPHLODE_APP_DSN: postgresql://graphlode_app:${GRAPHLODE_APP_PASSWORD:-graphlode_dev_app_pw}@db-vlan:5432/${POSTGRES_DB:-graphlode}?sslmode=require
+      GRAPHLODE_CONTROL_DSN: postgresql://graphlode_control:${GRAPHLODE_CONTROL_PASSWORD:-graphlode_dev_control_pw}@db-vlan:5432/${POSTGRES_DB:-graphlode}?sslmode=require
+      GRAPHLODE_RUNTIME_DIR: /var/lib/graphlode
+      GRAPHLODE_OUTBOX_GRACE_SECONDS: ${GRAPHLODE_OUTBOX_GRACE_SECONDS:-60}
+      GRAPHLODE_INTERNAL_RPC_TOKEN: ${GRAPHLODE_INTERNAL_RPC_TOKEN:-}
+    volumes:
+      - graphlode_runtime_vlan:/var/lib/graphlode
+    command: ["python", "-m", "graphlode.sandbox.api", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -m
+        - graphlode.sandbox.api
+        - --check-health
+        - --url
+        - http://127.0.0.1:8000/rpc/v1/sandbox/health
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
 networks:
   graphlode_internal:
     driver: bridge
@@ -79,3 +142,5 @@ volumes:
   graphlode_pgdata_archive:
   graphlode_pgdata_vlan:
   graphlode_pgsock:
+  graphlode_runtime_archive:
+  graphlode_runtime_vlan:

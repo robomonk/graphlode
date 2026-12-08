@@ -11,7 +11,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system graphlode \
     && useradd --uid 10001 --gid 10001 --system --create-home --home-dir /app graphlode \
-    && mkdir -p /app/sql/migrations
+    && mkdir -p /app/sql/migrations \
+    && mkdir -p -m 0700 /var/lib/graphlode \
+    && chown graphlode:graphlode /var/lib/graphlode
 
 WORKDIR /app
 
@@ -21,9 +23,9 @@ COPY sql/migrations/ /app/sql/migrations/
 
 RUN pip install --no-cache-dir /app \
     && chown -R graphlode:graphlode /app \
-    && for bin in gcc g++ clang make bison flex; do \
+    && for bin in gcc g++ clang make bison flex git; do \
          if command -v "${bin}" >/dev/null 2>&1; then \
-           echo "FATAL: compiler binary ${bin} present in app runtime stage" >&2; \
+           echo "FATAL: disallowed binary ${bin} present in app runtime stage" >&2; \
            exit 1; \
          fi; \
        done

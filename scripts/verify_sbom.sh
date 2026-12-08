@@ -6,7 +6,7 @@ cd "${ROOT_DIR}"
 
 mkdir -p artifacts/sbom
 
-echo "[1/5] Checking pyproject.toml top-level runtime dependency count (<25)..."
+echo "[1/5] Checking pyproject.toml top-level ==-pinned runtime dependency count (<25)..."
 python3 - <<'PY'
 import tomllib
 from pathlib import Path
@@ -18,13 +18,15 @@ print(f"Top-level runtime dependencies ({count}/24 max): {deps}")
 if count >= 25:
     raise SystemExit(f"FAIL: dependency ceiling exceeded ({count} >= 25)")
 for dep in deps:
+    if "==" not in dep:
+        raise SystemExit(f"FAIL: unpinned runtime dependency {dep!r} (exact == version required)")
     lowered = dep.lower()
     for banned in ("odoo", "n8n", "neo4j", "falkordb", "sqlalchemy", "alembic"):
         if lowered.startswith(banned):
             raise SystemExit(f"FAIL: prohibited runtime dependency {dep}")
 PY
 
-echo "[2/5] Verifying zero C/LLVM compiler binaries in runtime container images..."
+echo "[2/5] Verifying zero C/LLVM compiler and zero git binaries in runtime container images..."
 for img in graphlode-db:latest graphlode-app:latest; do
     docker image inspect "${img}" >/dev/null
     docker run --rm --entrypoint /bin/sh "${img}" -c '
@@ -37,6 +39,13 @@ for img in graphlode-db:latest graphlode-app:latest; do
     '
     echo "  OK: ${img} contains zero compiler toolchains."
 done
+docker run --rm --entrypoint /bin/sh graphlode-app:latest -c '
+    if command -v git >/dev/null 2>&1; then
+        echo "FAIL: disallowed GPL git binary found in graphlode-app:latest" >&2
+        exit 1
+    fi
+'
+echo "  OK: graphlode-app:latest contains zero git binaries."
 
 run_syft() {
     local image="$1"
@@ -103,7 +112,7 @@ for img in graphlode-db:latest graphlode-app:latest; do
     echo "  OK: ${img} passed trivy HIGH/CRITICAL gate."
 done
 
-echo "[5/5] Verifying Compose archive-pov (NetworkMode=='none') and private-vlan (Internal==true) isolation..."
+echo "[5/5] Verifying Compose archive-pov (NetworkMode=='none' + UDS) and private-vlan (Internal==true + HTTP)..."
 cleanup_compose() {
     docker compose --profile archive-pov down -v --remove-orphans >/dev/null 2>&1 || true
     docker compose --profile private-vlan down -v --remove-orphans >/dev/null 2>&1 || true
@@ -112,32 +121,38 @@ trap cleanup_compose EXIT
 cleanup_compose
 
 mkdir -p sql/migrations
-docker compose --profile archive-pov up -d --wait db-archive
-docker compose --profile archive-pov run --rm migrator-archive
-ARCHIVE_CID="$(docker compose --profile archive-pov ps -q db-archive)"
-ARCHIVE_NET="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${ARCHIVE_CID}")"
-if [[ "${ARCHIVE_NET}" != "none" ]]; then
-    echo "FAIL: archive-pov db-archive NetworkMode=${ARCHIVE_NET} (expected 'none')" >&2
-    exit 1
-fi
-echo "  OK: archive-pov db-archive & migrator-archive verified under NetworkMode == 'none'."
+docker compose --profile archive-pov up -d --wait sandbox-archive
+for svc in db-archive sandbox-archive; do
+    CID="$(docker compose --profile archive-pov ps -q "${svc}")"
+    NET_MODE="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${CID}")"
+    if [[ "${NET_MODE}" != "none" ]]; then
+        echo "FAIL: archive-pov ${svc} NetworkMode=${NET_MODE} (expected 'none')" >&2
+        exit 1
+    fi
+done
+docker compose --profile archive-pov exec -T sandbox-archive \
+    python -m graphlode.sandbox.api --check-health --uds /var/lib/graphlode/sandbox.sock
+echo "  OK: archive-pov db-archive, migrator-archive & sandbox-archive verified under NetworkMode == 'none' + UDS health."
 docker compose --profile archive-pov down -v >/dev/null 2>&1
 
-docker compose --profile private-vlan up -d --wait db-vlan
-docker compose --profile private-vlan run --rm migrator-vlan
-VLAN_CID="$(docker compose --profile private-vlan ps -q db-vlan)"
-VLAN_PORTS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "${VLAN_CID}")"
-VLAN_NET_ID="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}}{{end}}' "${VLAN_CID}")"
-VLAN_INTERNAL="$(docker network inspect -f '{{.Internal}}' "${VLAN_NET_ID}")"
-if [[ "${VLAN_INTERNAL}" != "true" ]]; then
-    echo "FAIL: private-vlan network Internal=${VLAN_INTERNAL} (expected 'true')" >&2
-    exit 1
-fi
-HostPortBindings="$(python3 -c "import json,sys; p=json.loads(sys.argv[1]); print(sum(1 for v in p.values() if v))" "${VLAN_PORTS}")"
-if [[ "${HostPortBindings}" != "0" ]]; then
-    echo "FAIL: private-vlan db-vlan exposes host port bindings: ${VLAN_PORTS}" >&2
-    exit 1
-fi
-echo "  OK: private-vlan network Internal == true with 0 host port bindings."
+docker compose --profile private-vlan up -d --wait sandbox-vlan
+for svc in db-vlan sandbox-vlan; do
+    VLAN_CID="$(docker compose --profile private-vlan ps -q "${svc}")"
+    VLAN_PORTS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "${VLAN_CID}")"
+    VLAN_NET_ID="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}}{{end}}' "${VLAN_CID}")"
+    VLAN_INTERNAL="$(docker network inspect -f '{{.Internal}}' "${VLAN_NET_ID}")"
+    if [[ "${VLAN_INTERNAL}" != "true" ]]; then
+        echo "FAIL: private-vlan ${svc} network Internal=${VLAN_INTERNAL} (expected 'true')" >&2
+        exit 1
+    fi
+    HostPortBindings="$(python3 -c "import json,sys; p=json.loads(sys.argv[1]); print(sum(1 for v in p.values() if v))" "${VLAN_PORTS}")"
+    if [[ "${HostPortBindings}" != "0" ]]; then
+        echo "FAIL: private-vlan ${svc} exposes host port bindings: ${VLAN_PORTS}" >&2
+        exit 1
+    fi
+done
+docker compose --profile private-vlan exec -T sandbox-vlan \
+    python -m graphlode.sandbox.api --check-health --url http://127.0.0.1:8000/rpc/v1/sandbox/health
+echo "  OK: private-vlan db-vlan & sandbox-vlan verified under Internal == true, 0 host ports, and HTTP health."
 
 echo "ALL SBOM, TOOLCHAIN, CVE, AND NETWORK PROFILE GATES PASSED."

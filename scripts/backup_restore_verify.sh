@@ -118,7 +118,7 @@ verify_roundtrip() {
     ROUNDTRIP_WORK_DIR="$(mktemp -d "${ROOT_DIR}/artifacts/backup-roundtrip-XXXXXX")"
     local work_dir="${ROUNDTRIP_WORK_DIR}"
     chmod 0777 "${work_dir}"
-    mkdir -p "${work_dir}/sock_src" "${work_dir}/sock_dst"
+    mkdir -p "${work_dir}/sock_src" "${work_dir}/sock_dst" "${work_dir}/skills_blank"
     chmod 0777 "${work_dir}/sock_src" "${work_dir}/sock_dst"
 
     ROUNDTRIP_SRC_CID="graphlode-bak-src-$$"
@@ -139,14 +139,16 @@ verify_roundtrip() {
         -v "${work_dir}/sock_src:/var/run/postgresql" \
         graphlode-db:latest >/dev/null
 
-    echo "[2/5] Applying migrations 0001-0005 and seeding relational, vector, and AGE graph state..."
+    echo "[2/5] Applying all migrations and seeding relational, outbox_queue, rule_revision, vector, and AGE state..."
     "${PYTHON_BIN}" - "${work_dir}/sock_src" "${mig_pw}" "${ctrl_pw}" "${app_pw}" <<'PY'
 import json
 import sys
 import time
 import uuid
 import psycopg
-from graphlode.db.migrate import run_migrations
+from graphlode.db.migrate import discover_migrations, run_migrations
+from graphlode.sandbox.models import CandidateRuleSpec
+from graphlode.sandbox.skill_store import compute_rule_revision_sha256
 
 sock, mig_pw, ctrl_pw, app_pw = sys.argv[1:5]
 mig_dsn = f"postgresql://graphlode_migrator:{mig_pw}@/graphlode?host={sock}"
@@ -167,8 +169,10 @@ for _ in range(80):
 else:
     raise SystemExit("Source PostgreSQL failed to start")
 
+expected_count = len(discover_migrations())
+assert expected_count >= 6, f"Expected >= 6 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
-assert len(applied) == 5, f"Expected 5 migrations, applied={applied}"
+assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
 with psycopg.connect(ctrl_dsn, autocommit=True) as cc, cc.cursor() as ccur:
     ccur.execute(
@@ -238,6 +242,36 @@ with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
             (tid, vec_lit),
         )
         ent_id = cur.fetchone()[0]
+
+        rule_obj = CandidateRuleSpec(
+            rule_slug="backup_goodwill_rule",
+            priority_levels=["P2"],
+            target_bucket="QBR_GOODWILL_LEDGER",
+            target_realization_class="QBR_GOODWILL_MEMO",
+            markdown_doc=f"# Backup Rule for {tid}",
+        )
+        rule_sha = compute_rule_revision_sha256(rule_obj)
+        rule_payload = {
+            "revision_sha256": rule_sha,
+            "parent_entity_uid": None,
+            "rule_slug": rule_obj.rule_slug,
+            "rule_spec": rule_obj.model_dump(mode="json", exclude={"markdown_doc"}),
+            "markdown_doc": rule_obj.markdown_doc,
+        }
+        cur.execute(
+            """
+            INSERT INTO graphlode.domain_entities (
+                tenant_id, external_system, external_entity_ref, entity_type,
+                schema_version, canonical_payload, valid_window
+            ) VALUES (
+                %s, 'graphlode_local', %s, 'rule_revision',
+                '1.0.0', %s::jsonb, '[-infinity,infinity)'::tstzrange
+            ) RETURNING entity_uid;
+            """,
+            (tid, rule_obj.rule_slug, json.dumps(rule_payload, sort_keys=True)),
+        )
+        rule_uid = cur.fetchone()[0]
+
         batch_id = uuid.uuid4()
         cur.execute(
             """
@@ -253,6 +287,29 @@ with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
             """,
             (batch_id, tid, evt_id, agr_id, batch_id, tid, evt_id, agr_id, ent_id),
         )
+
+        # Seed PENDING and DISPATCHED outbox_queue rows in graphlode_ops
+        cur.execute(
+            """
+            INSERT INTO graphlode_ops.outbox_queue (
+                tenant_id, event_id, agreement_id, tx_batch_id, rule_entity_uid,
+                idempotency_key, target_system, target_model, target_record_ref,
+                subtype_xmlid, is_internal, recipient_partner_ids, email_to,
+                note_body_md, status, external_receipt_ref, dispatched_at
+            ) VALUES
+                (%s, %s, %s, %s, %s, 'obx-pending-1', 'odoo_ext', 'helpdesk.ticket', 'tkt-1',
+                 'mail.mt_note', true, '{}'::bigint[], NULL, 'Pending internal note',
+                 'PENDING', NULL, NULL),
+                (%s, %s, %s, %s, %s, 'obx-dispatched-1', 'odoo_ext', 'helpdesk.ticket', 'tkt-1',
+                 'mail.mt_note', true, '{}'::bigint[], NULL, 'Dispatched internal note',
+                 'DISPATCHED', 'spool://receipt-1', now());
+            """,
+            (
+                tid, evt_id, agr_id, batch_id, rule_uid,
+                tid, evt_id, agr_id, batch_id, rule_uid,
+            ),
+        )
+
         cur.execute(
             """
             SELECT * FROM graphlode.exec_cypher(
@@ -310,74 +367,185 @@ PY
     resync_age_post_restore_sql | docker exec -i -e PGPASSWORD="${mig_pw}" "${dst_cid}" \
         psql -v ON_ERROR_STOP=1 -h /var/run/postgresql -U graphlode_migrator -d graphlode >/dev/null
 
-    echo "[5/5] Verifying restored hash chains, vector HNSW recall, OpenCypher paths, and post-restore writes..."
-    "${PYTHON_BIN}" - "${work_dir}/sock_dst" "${app_pw}" <<'PY'
+    echo "[5/5] Verifying restored hash chains, outbox_queue RLS/GL009, probe ACLs, .md skill recovery, and offboarding..."
+    "${PYTHON_BIN}" - "${work_dir}/sock_dst" "${app_pw}" "${ctrl_pw}" "${work_dir}/skills_blank" <<'PY'
 import json
 import sys
+from pathlib import Path
 import psycopg
+from graphlode.db.errors import PublicChatterLeakError, map_psycopg_error
+from graphlode.sandbox.skill_store import SkillProjectionStore
 
-sock, app_pw = sys.argv[1:3]
+sock, app_pw, ctrl_pw, blank_skills_dir = sys.argv[1:5]
 app_dsn = f"postgresql://graphlode_app:{app_pw}@/graphlode?host={sock}"
+ctrl_dsn = f"postgresql://graphlode_control:{ctrl_pw}@/graphlode?host={sock}"
 vec_lit = "[" + ",".join(["0.500000"] + ["0.001000"] * 1023) + "]"
 
-with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
-    for tid in ("tenant_bak_au", "tenant_bak_sa"):
-        cur.execute("SELECT set_config('graphlode.tenant_id', %s, true);", (tid,))
-        cur.execute("SELECT * FROM graphlode.verify_chain_integrity(%s);", (tid,))
-        res = cur.fetchone()
-        assert res == (True, 2, None, None, None), f"Chain integrity failed for {tid}: {res}"
+skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
 
+with psycopg.connect(app_dsn, autocommit=False) as ac:
+    with ac.cursor() as cur:
+        for tid in ("tenant_bak_au", "tenant_bak_sa"):
+            cur.execute("SELECT set_config('graphlode.tenant_id', %s, true);", (tid,))
+            cur.execute("SELECT * FROM graphlode.verify_chain_integrity(%s);", (tid,))
+            res = cur.fetchone()
+            assert res == (True, 2, None, None, None), f"Chain integrity failed for {tid}: {res}"
+
+            # Verify outbox_queue rows & FORCE RLS isolation
+            cur.execute(
+                "SELECT status FROM graphlode_ops.outbox_queue ORDER BY status ASC;"
+            )
+            assert cur.fetchall() == [("DISPATCHED",), ("PENDING",)]
+
+            cur.execute("SELECT event_id, agreement_id FROM graphlode.work_events LIMIT 1;")
+            ev_id, ag_id = cur.fetchone()
+
+            # Verify GL009 trigger rejection survived pg_restore
+            cur.execute("SAVEPOINT sp_gl009_bak;")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode_ops.outbox_queue (
+                        tenant_id, event_id, agreement_id, idempotency_key,
+                        target_system, target_model, target_record_ref,
+                        subtype_xmlid, is_internal, note_body_md
+                    ) VALUES (
+                        %s, %s, %s, 'leak-bak',
+                        'odoo_ext', 'helpdesk.ticket', 'tkt-1',
+                        'mail.mt_comment', false, 'leak'
+                    );
+                    """,
+                    (tid, ev_id, ag_id),
+                )
+                raise SystemExit("Expected GL009 trigger rejection on restored outbox_queue")
+            except psycopg.Error as exc:
+                mapped = map_psycopg_error(exc)
+                assert isinstance(mapped, PublicChatterLeakError), f"Expected GL009, got {exc}"
+            cur.execute("ROLLBACK TO SAVEPOINT sp_gl009_bak; RELEASE SAVEPOINT sp_gl009_bak;")
+
+            # Verify DELETE privilege revocation on outbox_queue for graphlode_app
+            cur.execute("SAVEPOINT sp_del_bak;")
+            try:
+                cur.execute("DELETE FROM graphlode_ops.outbox_queue;")
+                raise SystemExit("Expected InsufficientPrivilege on graphlode_app DELETE")
+            except psycopg.errors.InsufficientPrivilege:
+                pass
+            cur.execute("ROLLBACK TO SAVEPOINT sp_del_bak; RELEASE SAVEPOINT sp_del_bak;")
+
+            # Verify probe_candidate_batches EXECUTE accepted for graphlode_app
+            cur.execute("SELECT * FROM graphlode_ops.probe_candidate_batches('[]'::jsonb);")
+            assert cur.fetchall() == []
+
+            cur.execute(
+                """
+                SELECT external_entity_ref
+                FROM graphlode.domain_entities
+                WHERE embedding IS NOT NULL AND tx_superseded_at IS NULL
+                ORDER BY embedding <=> %s::extensions.vector(1024)
+                LIMIT 1;
+                """,
+                (vec_lit,),
+            )
+            assert cur.fetchone() == ("cl-1",)
+
+            cur.execute(
+                """
+                SELECT * FROM graphlode.exec_cypher(
+                    'MATCH (e:WorkEvent)-[:CITES_PROVENANCE]->(c:ContractClause) RETURN {ref: e.ref, code: c.code}'
+                );
+                """
+            )
+            cypher_rows = cur.fetchall()
+            assert len(cypher_rows) == 1, f"Expected 1 restored edge for {tid}, got {cypher_rows}"
+            assert f"evt-{tid}" in str(cypher_rows[0][0])
+
+            cur.execute(
+                """
+                SELECT * FROM graphlode.exec_cypher(
+                    'CREATE (r:Runbook {slug: $slug}) RETURN r.slug',
+                    %s::ag_catalog.agtype
+                );
+                """,
+                (json.dumps({"slug": f"rb-post-{tid}"}),),
+            )
+            assert cur.fetchone() is not None
+
+    # Verify blank-volume .graphlode/skills/ .md recovery directly from restored domain_entities
+    recovered = skill_store.reconcile_tenant_skills(ac, "tenant_bak_au")
+    assert len(recovered) == 1 and recovered[0].exists()
+    proj = skill_store.read_projected_skill("tenant_bak_au", "backup_goodwill_rule")
+    assert proj is not None and "Backup Rule for tenant_bak_au" in proj.markdown_doc
+
+    with ac.cursor() as cur:
+        # Provision 3rd tenant post-restore with an outbox_queue row, then deprovision cleanly!
+        cur.execute("SELECT set_config('graphlode.tenant_id', 'tenant_post_restore', true);")
         cur.execute(
             """
-            SELECT external_entity_ref
-            FROM graphlode.domain_entities
-            WHERE embedding IS NOT NULL AND tx_superseded_at IS NULL
-            ORDER BY embedding <=> %s::extensions.vector(1024)
-            LIMIT 1;
-            """,
-            (vec_lit,),
+            INSERT INTO graphlode.tenants (
+                tenant_id, external_system, external_tenant_ref,
+                currency_code, work_calendar_code, timezone_iana
+            ) VALUES ('tenant_post_restore', 'odoo_ext', 'p:post', 'NZD', 'ANZ_MON_FRI', 'Pacific/Auckland');
+            """
         )
-        assert cur.fetchone() == ("cl-1",)
-
         cur.execute(
             """
-            SELECT * FROM graphlode.exec_cypher(
-                'MATCH (e:WorkEvent)-[:CITES_PROVENANCE]->(c:ContractClause) RETURN {ref: e.ref, code: c.code}'
-            );
+            INSERT INTO graphlode.agreements (
+                tenant_id, external_system, external_agreement_ref, archetype,
+                valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
+                rate_card_matrix, ruleset_status
+            ) VALUES (
+                'tenant_post_restore', 'odoo_ext', 'agr-post', 'AYCE',
+                '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange,
+                5000.00, 150.00, 10.00, '{"STANDARD":200}'::jsonb, 'SDM_SIGNED_OFF'
+            ) RETURNING agreement_id;
             """
         )
-        cypher_rows = cur.fetchall()
-        assert len(cypher_rows) == 1, f"Expected 1 restored edge for {tid}, got {cypher_rows}"
-        assert f"evt-{tid}" in str(cypher_rows[0][0])
-
-        # Verify new post-restore OpenCypher vertex/edge writes succeed on restored graph
+        post_agr = cur.fetchone()[0]
         cur.execute(
             """
-            SELECT * FROM graphlode.exec_cypher(
-                'CREATE (r:Runbook {slug: $slug}) RETURN r.slug',
-                %s::ag_catalog.agtype
+            INSERT INTO graphlode.work_events (
+                tenant_id, agreement_id, external_system, external_source_model,
+                external_event_ref, priority_level, service_timestamp
+            ) VALUES (
+                'tenant_post_restore', %s, 'odoo_ext', 'helpdesk.ticket',
+                'tkt-post', 'P3', '2026-06-01T00:00:00Z'
+            ) RETURNING event_id;
+            """,
+            (post_agr,),
+        )
+        post_ev = cur.fetchone()[0]
+        cur.execute(
+            """
+            INSERT INTO graphlode_ops.outbox_queue (
+                tenant_id, event_id, agreement_id, idempotency_key,
+                target_system, target_model, target_record_ref, note_body_md
+            ) VALUES (
+                'tenant_post_restore', %s, %s, 'obx-post-1',
+                'odoo_ext', 'helpdesk.ticket', 'tkt-post', 'Internal post-restore note'
             );
             """,
-            (json.dumps({"slug": f"rb-post-{tid}"}),),
+            (post_ev, post_agr),
+        )
+        cur.execute(
+            "SELECT * FROM graphlode.exec_cypher('CREATE (w:Waiver {id: 1}) RETURN w.id');"
         )
         assert cur.fetchone() is not None
-
-    # Verify provisioning a brand-new 3rd tenant post-restore succeeds cleanly
-    cur.execute("SELECT set_config('graphlode.tenant_id', 'tenant_post_restore', true);")
-    cur.execute(
-        """
-        INSERT INTO graphlode.tenants (
-            tenant_id, external_system, external_tenant_ref,
-            currency_code, work_calendar_code, timezone_iana
-        ) VALUES ('tenant_post_restore', 'odoo_ext', 'p:post', 'NZD', 'ANZ_MON_FRI', 'Pacific/Auckland');
-        """
-    )
-    cur.execute(
-        "SELECT * FROM graphlode.exec_cypher('CREATE (w:Waiver {id: 1}) RETURN w.id');"
-    )
-    assert cur.fetchone() is not None
     ac.commit()
-print("  OK: Restored SHA-256 chains, vector(1024) HNSW, AGE graphs, and post-restore writes verified.")
+
+# Verify probe_candidate_batches EXECUTE denied to graphlode_control and deprovision works cleanly
+with psycopg.connect(ctrl_dsn, autocommit=False) as cc, cc.cursor() as ccur:
+    ccur.execute("SAVEPOINT sp_ctrl_probe;")
+    try:
+        ccur.execute("SELECT * FROM graphlode_ops.probe_candidate_batches('[]'::jsonb);")
+        raise SystemExit("Expected InsufficientPrivilege on graphlode_control probe_candidate_batches")
+    except psycopg.errors.InsufficientPrivilege:
+        pass
+    ccur.execute("ROLLBACK TO SAVEPOINT sp_ctrl_probe; RELEASE SAVEPOINT sp_ctrl_probe;")
+
+    ccur.execute("SELECT graphlode.deprovision_tenant_graph('tenant_post_restore');")
+    cc.commit()
+
+print("  OK: Restored SHA-256 chains, outbox_queue RLS/GL009, probe ACLs, .md skill projections, AGE graphs, and offboarding verified.")
 PY
 
     echo "BACKUP & APACHE AGE RESTORE ROUND-TRIP VERIFICATION PASSED."

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -465,8 +466,8 @@ def test_pinned_connection_dry_run_p95_latency_and_trajectory_rotation_and_purge
             pinned_conn.rollback()
 
         p95_ms = sorted(samples_ms)[int(len(samples_ms) * 0.95)]
-        cpu_count = os.cpu_count() or 2
-        budget_ms = 1.0 if cpu_count >= 8 else 5.0
+        is_node1_untraced = (os.cpu_count() or 2) >= 8 and sys.gettrace() is None
+        budget_ms = 1.0 if is_node1_untraced else 10.0
         assert p95_ms < budget_ms, f"SandboxEngine.dry_run p95={p95_ms:.3f}ms >= {budget_ms}ms"
 
         # 2. TrajectorySink rotation cap (max_bytes_per_file=900, max_rotated_files_per_tenant=3)

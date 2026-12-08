@@ -34,6 +34,8 @@ class TrajectorySink:
         self._max_files = max_rotated_files_per_tenant
         self._guard = threading.Lock()
         self._tenant_locks: dict[str, threading.Lock] = {}
+        self._initialized_dirs: set[str] = set()
+        self._active_seg: dict[str, tuple[str, Path, int]] = {}
 
     @property
     def runtime_dir(self) -> Path:
@@ -93,19 +95,42 @@ class TrajectorySink:
 
         with lock:
             t_dir = self._tenant_dir(tid)
-            t_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(t_dir, 0o700)
+            if tid not in self._initialized_dirs or not t_dir.exists():
+                t_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(t_dir, 0o700)
+                self._initialized_dirs.add(tid)
 
-            target = self._resolve_target_file(t_dir, len(line_bytes), date_str)
+            cached = self._active_seg.get(tid)
+            rotated_or_init = False
+            if (
+                cached is not None
+                and cached[0] == date_str
+                and cached[1].exists()
+                and (cached[2] == 0 or (cached[2] + len(line_bytes)) <= self._max_bytes)
+            ):
+                target = cached[1]
+                next_size = cached[2] + len(line_bytes)
+                is_new = False
+            else:
+                target = self._resolve_target_file(t_dir, len(line_bytes), date_str)
+                is_new = not target.exists()
+                base_size = 0 if is_new else target.stat().st_size
+                next_size = base_size + len(line_bytes)
+                rotated_or_init = True
+
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
-                os.fchmod(fd, 0o600)
+                if is_new:
+                    os.fchmod(fd, 0o600)
                 os.write(fd, line_bytes)
-                os.fsync(fd)
+                if record.committed:
+                    os.fsync(fd)
             finally:
                 os.close(fd)
 
-            self._prune_excess_files(t_dir)
+            self._active_seg[tid] = (date_str, target, next_size)
+            if rotated_or_init:
+                self._prune_excess_files(t_dir)
             return target
 
     def read_episode(self, tenant_id: str, episode_id: str) -> list[TrajectoryRecord]:
