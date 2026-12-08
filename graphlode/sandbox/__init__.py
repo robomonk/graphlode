@@ -33,10 +33,12 @@ from graphlode.sandbox.outbox import (
     OutboxWorker,
     assert_internal_chatter_safe,
 )
+from graphlode.sandbox.probe import BehavioralProbeRunner
 from graphlode.sandbox.trajectory import TrajectorySink, purge_tenant_runtime_artifacts
 
 __all__ = [
     "BehavioralContrastReport",
+    "BehavioralProbeRunner",
     "CandidateRuleSpec",
     "CognitiveTraceEnvelope",
     "ConnectionCheckoutPool",
