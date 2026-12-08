@@ -1,0 +1,81 @@
+x-db-common: &db-common
+  build:
+    context: .
+    dockerfile: docker/db/Dockerfile
+  image: graphlode-db:latest
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-graphlode_migrator}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-graphlode_dev_migrator_pw}
+    POSTGRES_DB: ${POSTGRES_DB:-graphlode}
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - PGPASSWORD="$${POSTGRES_PASSWORD}" pg_isready -h /var/run/postgresql -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+x-migrator-common: &migrator-common
+  build:
+    context: .
+    dockerfile: docker/app/Dockerfile
+  image: graphlode-app:latest
+
+services:
+  # Profile A: archive-pov (offline exported ZIP/PDF staging diagnostic — literal network_mode: "none")
+  db-archive:
+    <<: *db-common
+    profiles: ["archive-pov"]
+    network_mode: "none"
+    volumes:
+      - graphlode_pgdata_archive:/var/lib/postgresql/data
+      - graphlode_pgsock:/var/run/postgresql
+
+  migrator-archive:
+    <<: *migrator-common
+    profiles: ["archive-pov"]
+    network_mode: "none"
+    depends_on:
+      db-archive:
+        condition: service_healthy
+    environment:
+      GRAPHLODE_MIGRATOR_DSN: postgresql://${POSTGRES_USER:-graphlode_migrator}:${POSTGRES_PASSWORD:-graphlode_dev_migrator_pw}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
+      GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-graphlode_dev_app_pw}
+      GRAPHLODE_CONTROL_PASSWORD: ${GRAPHLODE_CONTROL_PASSWORD:-graphlode_dev_control_pw}
+    volumes:
+      - graphlode_pgsock:/var/run/postgresql
+      - ./sql/migrations:/app/sql/migrations:ro
+
+  # Profile B: private-vlan (internal: true bridge — zero 0.0.0.0/0 internet route, zero host port bindings)
+  db-vlan:
+    <<: *db-common
+    profiles: ["private-vlan"]
+    networks:
+      - graphlode_internal
+    volumes:
+      - graphlode_pgdata_vlan:/var/lib/postgresql/data
+
+  migrator-vlan:
+    <<: *migrator-common
+    profiles: ["private-vlan"]
+    depends_on:
+      db-vlan:
+        condition: service_healthy
+    networks:
+      - graphlode_internal
+    environment:
+      GRAPHLODE_MIGRATOR_DSN: postgresql://${POSTGRES_USER:-graphlode_migrator}:${POSTGRES_PASSWORD:-graphlode_dev_migrator_pw}@db-vlan:5432/${POSTGRES_DB:-graphlode}?sslmode=require
+      GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-graphlode_dev_app_pw}
+      GRAPHLODE_CONTROL_PASSWORD: ${GRAPHLODE_CONTROL_PASSWORD:-graphlode_dev_control_pw}
+    volumes:
+      - ./sql/migrations:/app/sql/migrations:ro
+
+networks:
+  graphlode_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  graphlode_pgdata_archive:
+  graphlode_pgdata_vlan:
+  graphlode_pgsock:

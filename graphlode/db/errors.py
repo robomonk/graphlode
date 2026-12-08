@@ -1,0 +1,219 @@
+"""Typed PostgreSQL GL001-GL008 constraint exceptions and plain-English diagnostics."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, ClassVar
+from uuid import UUID
+
+import psycopg
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ConstraintDetail(BaseModel):
+    """Structured JSON DETAIL payload emitted by Graphlode PostgreSQL triggers."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: str
+    error: str
+    tenant_id: str | None = None
+    tx_batch_id: UUID | None = None
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class MigrationChecksumDriftError(Exception):
+    """Raised when an already-applied SQL migration file fails SHA-256 verification."""
+
+
+class GraphlodeConstraintError(Exception):
+    """Base exception for deterministic GL001-GL008 PostgreSQL constraint failures."""
+
+    CODE: ClassVar[str] = "GL000"
+    ERROR_NAME: ClassVar[str] = "GraphlodeConstraintError"
+    SUMMARY_TEMPLATE: ClassVar[str] = "Database constraint rejected the candidate transaction."
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Inspect detail.context and adjust the candidate parameters."
+    )
+
+    def __init__(self, detail: ConstraintDetail, message: str | None = None) -> None:
+        self.detail = detail
+        super().__init__(message or f"[{detail.code}] {detail.error}")
+
+    def _summary(self) -> str:
+        return self.SUMMARY_TEMPLATE
+
+    def _remediation(self) -> str:
+        return self.REMEDIATION_TEMPLATE
+
+    def explain(self) -> dict[str, str]:
+        """Render plain-English Workbench diagnostic summary and remediation guidance."""
+        return {
+            "code": self.detail.code,
+            "error": self.detail.error,
+            "summary": self._summary(),
+            "remediation": self._remediation(),
+        }
+
+
+class LedgerImbalanceError(GraphlodeConstraintError):
+    """GL001: Double-entry debit_hours and credit_hours do not balance within tx_batch_id."""
+
+    CODE: ClassVar[str] = "GL001"
+    ERROR_NAME: ClassVar[str] = "LedgerImbalanceError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Ledger batch debit_hours and credit_hours are unbalanced for the transaction batch."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Balance ENGINEER_CAPACITY_SOURCE hours against sink bucket hours "
+        "so SUM(debit_hours) == SUM(credit_hours)."
+    )
+
+
+class RulesetUnsignedError(GraphlodeConstraintError):
+    """GL002: Out-of-scope variation booked against an unsigned DRAFT_UNVERIFIED agreement."""
+
+    CODE: ClassVar[str] = "GL002"
+    ERROR_NAME: ClassVar[str] = "RulesetUnsignedError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Variation entry requires an agreement whose ruleset_status is SDM_SIGNED_OFF."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Complete Service Delivery Manager contract ruleset sign-off "
+        "before booking variation entries."
+    )
+
+
+class ClearanceMismatchError(GraphlodeConstraintError):
+    """GL003: Assigned engineer lacks tenant visibility or required security clearances."""
+
+    CODE: ClassVar[str] = "GL003"
+    ERROR_NAME: ClassVar[str] = "ClearanceMismatchError"
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Reassign the work event to an engineer authorized for this tenant "
+        "holding all required clearances."
+    )
+
+    def _summary(self) -> str:
+        if self.detail.context.get("tenant_visible") is False:
+            return "Assigned engineer is excluded from this tenant's capacity allowlist."
+        return "Assigned engineer does not hold every required security clearance for this tenant."
+
+
+class WaiverExpiredError(GraphlodeConstraintError):
+    """GL004: Cited waiver or chatter_promise is superseded or outside valid_window."""
+
+    CODE: ClassVar[str] = "GL004"
+    ERROR_NAME: ClassVar[str] = "WaiverExpiredError"
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Cite an active, unsuperseded contract clause or route "
+        "the out-of-scope work as a variation draft."
+    )
+
+    def _summary(self) -> str:
+        if self.detail.context.get("tx_superseded_at") is not None:
+            return "Cited chatter waiver or promise has been superseded by a newer contract rule."
+        return "Work event service_timestamp falls outside the cited waiver's valid_window."
+
+
+class EntitlementMismatchError(GraphlodeConstraintError):
+    """GL005: Event falls outside agreement window or lacks active provenance entity."""
+
+    CODE: ClassVar[str] = "GL005"
+    ERROR_NAME: ClassVar[str] = "EntitlementMismatchError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Entry violates agreement validity bounds or lacks an active, in-window provenance entity."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Verify the agreement valid_window covers service_timestamp "
+        "and attach a valid provenance_entity_uid."
+    )
+
+
+class BlockHoursExhaustedError(GraphlodeConstraintError):
+    """GL006: Net PREPAID_BLOCK_BURNDOWN hours exceed agreements.prepaid_hours_cap."""
+
+    CODE: ClassVar[str] = "GL006"
+    ERROR_NAME: ClassVar[str] = "BlockHoursExhaustedError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Net prepaid block burndown hours exceed the agreement's prepaid_hours_cap."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Split excess hours into VARIATION_DRAFT_OR_APPROVED "
+        "or increase the agreement's prepaid cap via variation."
+    )
+
+
+class TenantContextError(GraphlodeConstraintError):
+    """GL007: Missing/mismatched graphlode.tenant_id GUC or invalid tenant timezone."""
+
+    CODE: ClassVar[str] = "GL007"
+    ERROR_NAME: ClassVar[str] = "TenantContextError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Transaction tenant context (graphlode.tenant_id) is unset, mismatched, "
+        "or has an invalid IANA timezone."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Execute SET LOCAL graphlode.tenant_id = '<tenant_id>' "
+        "with a valid tenant slug and IANA timezone."
+    )
+
+
+class CypherInjectionError(GraphlodeConstraintError):
+    """GL008: OpenCypher input collided with the generated random dollar-quote delimiter."""
+
+    CODE: ClassVar[str] = "GL008"
+    ERROR_NAME: ClassVar[str] = "CypherInjectionError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "OpenCypher statement collided with the session delimiter guard in graphlode.exec_cypher."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Pass all untrusted runtime values via p_params ($param) "
+        "rather than interpolating strings into Cypher."
+    )
+
+
+_ERROR_BY_CODE: dict[str, type[GraphlodeConstraintError]] = {
+    cls.CODE: cls
+    for cls in (
+        LedgerImbalanceError,
+        RulesetUnsignedError,
+        ClearanceMismatchError,
+        WaiverExpiredError,
+        EntitlementMismatchError,
+        BlockHoursExhaustedError,
+        TenantContextError,
+        CypherInjectionError,
+    )
+}
+
+
+def map_psycopg_error(exc: psycopg.Error) -> GraphlodeConstraintError | None:
+    """Translate a psycopg.Error with SQLSTATE GL001-GL008 into a typed domain exception."""
+    code = exc.sqlstate
+    if code is None or code not in _ERROR_BY_CODE:
+        return None
+
+    err_cls = _ERROR_BY_CODE[code]
+    raw_detail: str | None = getattr(exc.diag, "message_detail", None)
+    detail: ConstraintDetail
+
+    if raw_detail:
+        try:
+            parsed = json.loads(raw_detail)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed.setdefault("code", code)
+            parsed.setdefault("error", err_cls.ERROR_NAME)
+            detail = ConstraintDetail.model_validate(parsed)
+        else:
+            detail = ConstraintDetail(
+                code=code,
+                error=err_cls.ERROR_NAME,
+                context={"raw_detail": raw_detail},
+            )
+    else:
+        detail = ConstraintDetail(code=code, error=err_cls.ERROR_NAME)
+
+    return err_cls(detail=detail, message=str(exc) or None)
