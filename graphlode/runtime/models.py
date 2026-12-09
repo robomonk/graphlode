@@ -1,0 +1,296 @@
+"""Strict Pydantic v2 request, response, planner, critic, and triage-queue contracts."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from graphlode.sandbox.models import (
+    BehavioralContrastReport,
+    CandidateRuleSpec,
+    DryRunRequest,
+    RealizationClass,
+)
+
+TriageQueueKind = Literal[
+    "P1_P2_DEFERRED_SETTLEMENT",
+    "EGM_CHECK_REQUIRED",
+    "HARNESS2_RULE_PROPOSAL",
+]
+TriageQueueStatus = Literal[
+    "OPEN",
+    "AUTO_COMMITTED",
+    "APPROVED",
+    "REJECTED",
+    "SUPERSEDED",
+]
+FastCardRetrievalMode = Literal["HNSW_VECTOR", "LEXICAL_CI_FALLBACK"]
+TriageOutcome = Literal[
+    "FAST_CARD_STAGED",
+    "AWAITING_TIMESHEETS",
+    "ALREADY_SETTLED",
+    "COMMITTED",
+    "ESCALATED_CHECK_REQUIRED",
+]
+SinkBucket = Literal[
+    "COVERED_AYCE_DELIVERY",
+    "PREPAID_BLOCK_BURNDOWN",
+    "VARIATION_DRAFT_OR_APPROVED",
+    "QBR_GOODWILL_LEDGER",
+]
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
+    return dt.astimezone(UTC)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_normalize_utc)]
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+def _default_runbook_priorities() -> list[Literal["P1", "P2", "P3", "P4"]]:
+    return ["P1", "P2"]
+
+
+class RunbookUpsertSpec(_StrictModel):
+    """Single customer operational runbook specification for P1/P2 Fast Runbook Cards."""
+
+    external_runbook_ref: str = Field(min_length=1)
+    external_system: str = "graphlode_local"
+    title: str = Field(min_length=1)
+    steps_md: str = Field(min_length=1)
+    applicable_ci_refs: list[str] = Field(default_factory=list)
+    priority_levels: list[Literal["P1", "P2", "P3", "P4"]] = Field(
+        default_factory=_default_runbook_priorities
+    )
+    valid_from: UtcDatetime
+    valid_to: UtcDatetime | None = None
+
+    @model_validator(mode="after")
+    def _validate_window(self) -> RunbookUpsertSpec:
+        if self.valid_to is not None and self.valid_to <= self.valid_from:
+            raise ValueError("valid_to must be strictly greater than valid_from")
+        return self
+
+
+class RunbookBatchUpsertRequest(_StrictModel):
+    """Batch runbook seeding request over POST /rpc/v1/runtime/runbooks."""
+
+    tenant_id: str
+    runbooks: list[RunbookUpsertSpec] = Field(min_length=1, max_length=200)
+
+
+class RunbookBatchUpsertResponse(_StrictModel):
+    """Response summarizing runbook rows upserted vs. unchanged and vector basis used."""
+
+    tenant_id: str
+    upserted_count: int
+    unchanged_count: int
+    embedding_model_used: str
+
+
+class MatchedRunbookSummary(_StrictModel):
+    """Ranked operational runbook included in a P1/P2 Fast Runbook Card."""
+
+    entity_uid: UUID
+    external_runbook_ref: str
+    title: str
+    steps_md: str
+    applicable_ci_refs: list[str]
+    score: float
+
+
+class ClearedResponderSummary(_StrictModel):
+    """Cleared engineer available to respond to an incoming P1/P2 incident."""
+
+    engineer_id: str
+    shift_minutes_free: int
+    held_clearances: list[str]
+    skill_tags: list[str]
+
+
+class FastCardRequest(_StrictModel):
+    """Request to emit a sub-150ms P1/P2 Fast Runbook Card."""
+
+    tenant_id: str
+    event_id: UUID
+
+
+class FastCardResponse(_StrictModel):
+    """Response from FastCardService.generate_fast_card."""
+
+    tenant_id: str
+    event_id: UUID
+    agreement_id: UUID
+    priority_level: Literal["P1", "P2"]
+    authoritative_sla_due_at: UtcDatetime | None
+    retrieval_mode: FastCardRetrievalMode
+    matched_runbooks: list[MatchedRunbookSummary]
+    affected_ci_refs: list[str]
+    cleared_responders: list[ClearedResponderSummary]
+    outbox_id: UUID
+    triage_id: UUID
+    triage_status: TriageQueueStatus
+    note_body_md: str
+    latency_us: int
+
+
+class ProposedSinkLegSpec(_StrictModel):
+    """Minimal semantic sink allocation leg proposed by Elephant planner."""
+
+    engineer_id: str | None = None
+    bucket: SinkBucket
+    realization_class: RealizationClass | None = None
+    hours: Decimal = Field(gt=Decimal("0.00"))
+    provenance_entity_uid: UUID | None = None
+
+
+class ElephantProposal(_StrictModel):
+    """Minimal semantic allocation proposal synthesized deterministically into DryRunRequest."""
+
+    sink_legs: list[ProposedSinkLegSpec] = Field(min_length=1)
+    matched_rule_entity_uid: UUID | None = None
+    note_body_md: str = Field(min_length=1)
+    syntax_grounding: str = ""
+    error_analysis: str | None = None
+    backtrack_decision: str | None = None
+
+
+class GoldfishVerdict(_StrictModel):
+    """Zero-history stateless Goldfish <VERIFY> audit verdict."""
+
+    verdict: Literal["SUCCESS", "CHECK_REQUIRED"]
+    cited_entity_uids: list[UUID] = Field(default_factory=list)
+    rationale: str = Field(min_length=1)
+
+
+class TriageEventRequest(_StrictModel):
+    """Request to triage a single work_event via FastCardService or EgmRuntimeEngine."""
+
+    tenant_id: str
+    event_id: UUID
+    defer_settlement: bool | None = None
+    max_attempts: int = Field(default=3, ge=1, le=5)
+
+
+class TriageEventResponse(_StrictModel):
+    """Result of triaging a single work_event."""
+
+    tenant_id: str
+    event_id: UUID
+    outcome: TriageOutcome
+    episode_id: str | None = None
+    attempts_used: int = 0
+    tx_batch_id: UUID | None = None
+    outbox_ids: list[UUID] = Field(default_factory=list)
+    triage_id: UUID | None = None
+    verify_verdict: Literal["SUCCESS", "CHECK_REQUIRED"] | None = None
+    fast_card: FastCardResponse | None = None
+    latency_us: int
+
+
+class TriageBatchRequest(_StrictModel):
+    """Bounded batch triage request across unsettled tenant work_events."""
+
+    tenant_id: str
+    limit: int = Field(default=20, ge=1, le=50)
+    include_deferred_p1_p2: bool = False
+    max_wall_time_sec: float = Field(default=25.0, gt=0.0, le=120.0)
+
+
+class TriageBatchResponse(_StrictModel):
+    """Summary of a bounded batch triage sweep."""
+
+    tenant_id: str
+    evaluated_count: int
+    committed_count: int
+    escalated_count: int
+    fast_card_count: int
+    skipped_count: int
+    stopped_early: bool = False
+    items: list[TriageEventResponse] = Field(default_factory=list)
+    latency_us: int
+
+
+class Harness2CompileRequest(_StrictModel):
+    """Bounded 2-layer Harness2 rule compilation and 50-ticket probe request."""
+
+    tenant_id: str
+    rule: CandidateRuleSpec
+    sample_size: int = Field(default=50, ge=1, le=100)
+
+
+class Harness2CompileResponse(_StrictModel):
+    """Result of running Harness2Compiler.compile_proposal."""
+
+    tenant_id: str
+    rule_slug: str
+    revision_sha256: str
+    staged: bool
+    triage_id: UUID | None = None
+    rejection_reason: str | None = None
+    probe_report: BehavioralContrastReport
+    goldfish_verdict: GoldfishVerdict | None = None
+    latency_us: int
+
+
+class TriageQueueItem(_StrictModel):
+    """Row projection from graphlode_ops.triage_queue."""
+
+    triage_id: UUID
+    tenant_id: str
+    queue_kind: TriageQueueKind
+    status: TriageQueueStatus
+    idempotency_key: str
+    event_id: UUID | None = None
+    agreement_id: UUID | None = None
+    rule_slug: str | None = None
+    episode_id: str | None = None
+    proposed_payload: dict[str, Any]
+    resolution_actor: str | None = None
+    resolution_notes: str | None = None
+    resolved_tx_batch_id: UUID | None = None
+    resolved_rule_entity_uid: UUID | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    resolved_at: UtcDatetime | None = None
+
+
+class TriageQueueListResponse(_StrictModel):
+    """Tenant-scoped list of graphlode_ops.triage_queue rows."""
+
+    tenant_id: str
+    items: list[TriageQueueItem] = Field(default_factory=list)
+
+
+class TriageResolveRequest(_StrictModel):
+    """SDM Workbench resolution payload for an OPEN graphlode_ops.triage_queue row."""
+
+    tenant_id: str
+    action: Literal["APPROVE", "REJECT"]
+    actor: str = Field(default="sdm", min_length=1)
+    notes: str = ""
+    settlement_request: DryRunRequest | None = None
+
+
+class TriageResolveResponse(_StrictModel):
+    """Result of compare-and-swap resolution on graphlode_ops.triage_queue."""
+
+    triage_id: UUID
+    tenant_id: str
+    queue_kind: TriageQueueKind
+    status: TriageQueueStatus
+    already_resolved: bool = False
+    resolved_tx_batch_id: UUID | None = None
+    resolved_rule_entity_uid: UUID | None = None
+    outbox_ids: list[UUID] = Field(default_factory=list)
+    latency_us: int

@@ -10,6 +10,7 @@ from graphlode.sandbox.models import (
     CandidateRuleSpec,
     CognitiveTraceEnvelope,
     CypherCallSpec,
+    DeclarativeRuleGuards,
     DomainEntitySpec,
     DryRunRequest,
     DryRunResponse,
@@ -27,6 +28,7 @@ from graphlode.sandbox.models import (
     TrajectoryRecord,
     UndoRequest,
     UndoResponse,
+    parse_declarative_rule_guards,
 )
 from graphlode.sandbox.outbox import (
     LocalSpoolTransport,
@@ -35,7 +37,7 @@ from graphlode.sandbox.outbox import (
     OutboxWorker,
     assert_internal_chatter_safe,
 )
-from graphlode.sandbox.probe import BehavioralProbeRunner
+from graphlode.sandbox.probe import BehavioralProbeRunner, matches_candidate_rule
 from graphlode.sandbox.skill_store import (
     ProjectedSkill,
     SkillProjectionStore,
@@ -58,6 +60,7 @@ __all__ = [
     "CognitiveTraceEnvelope",
     "ConnectionCheckoutPool",
     "CypherCallSpec",
+    "DeclarativeRuleGuards",
     "DomainEntitySpec",
     "DryRunRequest",
     "DryRunResponse",
@@ -89,6 +92,8 @@ __all__ = [
     "compute_rule_revision_sha256",
     "create_sandbox_app",
     "create_sandbox_router",
+    "matches_candidate_rule",
+    "parse_declarative_rule_guards",
     "purge_tenant_runtime_artifacts",
 ]
 

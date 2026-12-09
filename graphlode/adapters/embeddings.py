@@ -11,6 +11,10 @@ from typing import Protocol
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
 
 
+class EmbeddingTransportError(Exception):
+    """Raised when a remote or UDS embedding endpoint fails, times out, or returns bad data."""
+
+
 class EmbeddingProvider(Protocol):
     """Protocol for 1024-dimensional vector providers (hash fallback or BAAI/bge-m3)."""
 
@@ -18,7 +22,16 @@ class EmbeddingProvider(Protocol):
     def dimension(self) -> int:
         """Vector dimensionality (must match extensions.vector(1024))."""
 
-    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+    @property
+    def model_id(self) -> str:
+        """Stable identifier of the embedding vector basis (e.g., 'blake2b-hash-v1' or 'bge-m3')."""
+
+    def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        timeout_sec: float | None = None,
+    ) -> list[list[float]]:
         """Compute L2-normalized embedding vectors for a batch of input texts."""
 
 
@@ -33,6 +46,10 @@ class DeterministicHashEmbeddingProvider:
     @property
     def dimension(self) -> int:
         return self._dimension
+
+    @property
+    def model_id(self) -> str:
+        return "blake2b-hash-v1"
 
     def _embed_single(self, text: str) -> list[float]:
         lowered = text.casefold().strip()
@@ -62,5 +79,11 @@ class DeterministicHashEmbeddingProvider:
         inv_norm = 1.0 / math.sqrt(norm_sq)
         return [round(val * inv_norm, 8) for val in buckets]
 
-    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+    def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        timeout_sec: float | None = None,
+    ) -> list[list[float]]:
+        _ = timeout_sec
         return [self._embed_single(t) for t in texts]

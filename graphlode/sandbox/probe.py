@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -17,10 +18,12 @@ from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.models import (
     BehavioralContrastReport,
     CandidateRuleSpec,
+    DeclarativeRuleGuards,
     LedgerEntrySpec,
     ProbeCandidateBatch,
     ProbeRequest,
     TicketContrastItem,
+    parse_declarative_rule_guards,
 )
 from graphlode.sandbox.outbox import validate_tenant_slug
 
@@ -38,6 +41,7 @@ WITH event_rollup AS (
         we.ci_asset_refs,
         we.service_timestamp,
         a.rate_card_matrix,
+        a.archetype,
         graphlode.classify_rate_tier(we.tenant_id, we.service_timestamp) AS rate_tier,
         SUM(cl.credit_hours - cl.debit_hours)
             FILTER (WHERE cl.bucket = 'ENGINEER_CAPACITY_SOURCE') AS net_source_hours,
@@ -92,7 +96,8 @@ WITH event_rollup AS (
         we.escalation_tier,
         we.ci_asset_refs,
         we.service_timestamp,
-        a.rate_card_matrix
+        a.rate_card_matrix,
+        a.archetype
     HAVING SUM(cl.credit_hours - cl.debit_hours)
                FILTER (WHERE cl.bucket = 'ENGINEER_CAPACITY_SOURCE') > 0
      ORDER BY we.service_timestamp DESC, we.event_id DESC
@@ -136,7 +141,8 @@ SELECT
     er.baseline_hard_cash,
     er.baseline_salaried_hours,
     er.baseline_goodwill_memo,
-    COALESCE(bs.active_buckets, '{}'::text[]) AS baseline_buckets
+    COALESCE(bs.active_buckets, '{}'::text[]) AS baseline_buckets,
+    er.archetype
   FROM event_rollup er
   LEFT JOIN graphlode.capacity_allocations ca
     ON ca.engineer_id = er.baseline_engineer_id
@@ -167,10 +173,55 @@ class SettledTicketSnapshot:
     baseline_salaried_hours: Decimal
     baseline_goodwill_memo: Decimal
     baseline_buckets: tuple[str, ...]
+    archetype: str = "AYCE"
 
 
 def _bucket_tag(bucket: str, realization_class: str | None) -> str:
     return f"{bucket}:{realization_class}" if realization_class else bucket
+
+
+def matches_candidate_rule(
+    *,
+    priority_level: str,
+    escalation_tier: str,
+    rate_tier: str,
+    ci_asset_refs: Sequence[str],
+    external_source_model: str,
+    net_hours: Decimal,
+    agreement_archetype: str,
+    rule: CandidateRuleSpec,
+    parsed_guards: DeclarativeRuleGuards | None = None,
+) -> bool:
+    """Evaluate Layer-1 CandidateRuleSpec + Layer-2 DeclarativeRuleGuards identically."""
+    guards = (
+        parsed_guards
+        if parsed_guards is not None
+        else parse_declarative_rule_guards(rule.rule_payload)
+    )
+    if rule.priority_levels is not None and priority_level not in rule.priority_levels:
+        return False
+    if rule.escalation_tiers is not None and escalation_tier not in rule.escalation_tiers:
+        return False
+    if rule.rate_tiers is not None and rate_tier not in rule.rate_tiers:
+        return False
+    ci_set = set(ci_asset_refs)
+    if rule.required_ci_tags is not None and not set(rule.required_ci_tags).issubset(ci_set):
+        return False
+    if (
+        rule.external_source_models is not None
+        and external_source_model not in rule.external_source_models
+    ):
+        return False
+    if guards.min_hours is not None and net_hours < guards.min_hours:
+        return False
+    if guards.max_hours is not None and net_hours > guards.max_hours:
+        return False
+    if guards.excluded_ci_tags is not None and not set(guards.excluded_ci_tags).isdisjoint(ci_set):
+        return False
+    return (
+        guards.agreement_archetypes is None
+        or agreement_archetype in guards.agreement_archetypes
+    )
 
 
 class BehavioralProbeRunner:
@@ -230,6 +281,7 @@ class BehavioralProbeRunner:
                     baseline_salaried_hours=Decimal(str(r[14])),
                     baseline_goodwill_memo=Decimal(str(r[15])),
                     baseline_buckets=tuple(r[16] or ()),
+                    archetype=str(r[17]),
                 )
             )
         return snapshots
@@ -254,20 +306,22 @@ class BehavioralProbeRunner:
             return self._fetch_on_conn(pooled_conn, tid, sample_size, owns_outer_tx=True)
 
     @staticmethod
-    def _matches_rule(snap: SettledTicketSnapshot, rule: CandidateRuleSpec) -> bool:
-        if rule.priority_levels is not None and snap.priority_level not in rule.priority_levels:
-            return False
-        if rule.escalation_tiers is not None and snap.escalation_tier not in rule.escalation_tiers:
-            return False
-        if rule.rate_tiers is not None and snap.rate_tier not in rule.rate_tiers:
-            return False
-        if rule.required_ci_tags is not None and not set(rule.required_ci_tags).issubset(
-            set(snap.ci_asset_refs)
-        ):
-            return False
-        return (
-            rule.external_source_models is None
-            or snap.external_source_model in rule.external_source_models
+    def _matches_rule(
+        snap: SettledTicketSnapshot,
+        rule: CandidateRuleSpec,
+        *,
+        parsed_guards: DeclarativeRuleGuards | None = None,
+    ) -> bool:
+        return matches_candidate_rule(
+            priority_level=snap.priority_level,
+            escalation_tier=snap.escalation_tier,
+            rate_tier=snap.rate_tier,
+            ci_asset_refs=snap.ci_asset_refs,
+            external_source_model=snap.external_source_model,
+            net_hours=snap.net_hours,
+            agreement_archetype=snap.archetype,
+            rule=rule,
+            parsed_guards=parsed_guards,
         )
 
     @staticmethod
@@ -397,6 +451,7 @@ class BehavioralProbeRunner:
         t0 = time.perf_counter()
         tid = validate_tenant_slug(request.tenant_id)
         rule = request.rule
+        parsed_guards = parse_declarative_rule_guards(rule.rule_payload)
 
         # Step A: Lock-free settled historical snapshot (already sorted chronologically)
         snapshots = self.fetch_settled_cohort(tid, request.sample_size, conn=conn)
@@ -419,7 +474,7 @@ class BehavioralProbeRunner:
                 batches_by_event[cb.event_id] = cb.model_copy(update={"legs": normalized_legs})
         else:
             for snap in snapshots:
-                if not self._matches_rule(snap, rule):
+                if not self._matches_rule(snap, rule, parsed_guards=parsed_guards):
                     continue
                 prov_uid: UUID | None
                 if rule.provenance_entity_uid is not None:

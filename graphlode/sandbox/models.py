@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 LedgerBucket = Literal[
     "ENGINEER_CAPACITY_SOURCE",
@@ -156,6 +157,32 @@ class DryRunResponse(_StrictModel):
     explanation: dict[str, str] | None = None
     detail: dict[str, Any] | None = None
     latency_us: int
+
+
+class DeclarativeRuleGuards(_StrictModel):
+    """Closed Layer-2 Harness² thresholds + metadata in CandidateRuleSpec.rule_payload."""
+
+    min_hours: Decimal | None = Field(default=None, ge=Decimal("0.00"))
+    max_hours: Decimal | None = Field(default=None, ge=Decimal("0.00"))
+    excluded_ci_tags: list[str] | None = None
+    agreement_archetypes: list[Literal["AYCE", "PREPAID_BLOCK", "RETAINER", "TM"]] | None = None
+    owner: str | None = None
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_hour_bounds(self) -> DeclarativeRuleGuards:
+        if (
+            self.min_hours is not None
+            and self.max_hours is not None
+            and self.max_hours < self.min_hours
+        ):
+            raise ValueError("max_hours must be >= min_hours")
+        return self
+
+
+def parse_declarative_rule_guards(rule_payload: Mapping[str, Any]) -> DeclarativeRuleGuards:
+    """Validate CandidateRuleSpec.rule_payload against closed DeclarativeRuleGuards (zero exec)."""
+    return DeclarativeRuleGuards.model_validate(dict(rule_payload))
 
 
 class CandidateRuleSpec(_StrictModel):

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Sequence
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any, Final
 from uuid import UUID
 
@@ -14,6 +14,7 @@ import psycopg
 from graphlode.adapters.embeddings import (
     DeterministicHashEmbeddingProvider,
     EmbeddingProvider,
+    EmbeddingTransportError,
 )
 from graphlode.adapters.models import (
     ArchiveIngestResponse,
@@ -66,7 +67,7 @@ def _compute_entity_content_sha256(
     valid_from_iso: str,
     valid_to_iso: str,
 ) -> str:
-    clean = {k: v for k, v in payload.items() if k != "content_sha256"}
+    clean = {k: v for k, v in payload.items() if k not in {"content_sha256", "embedding_model"}}
     canonical_json = json.dumps(clean, sort_keys=True, separators=(",", ":"))
     raw = f"{canonical_json}|{valid_from_iso}|{valid_to_iso}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -197,6 +198,15 @@ class IngestionCoordinator:
         assert row is not None
         return _parse_age_int(row[0])
 
+    def _embed_with_fallback(self, texts: Sequence[str]) -> tuple[list[list[float]], str]:
+        if not texts:
+            return [], self._embedder.model_id
+        try:
+            return self._embedder.embed_texts(texts), self._embedder.model_id
+        except EmbeddingTransportError:
+            fallback = DeterministicHashEmbeddingProvider(dimension=self._embedder.dimension)
+            return fallback.embed_texts(texts), fallback.model_id
+
     def _upsert_domain_entity(
         self,
         cur: psycopg.Cursor[Any],
@@ -210,18 +220,28 @@ class IngestionCoordinator:
         valid_to_iso: str,
         valid_window_str: str,
         embedding_vec: list[float] | None,
+        embedding_model_id: str | None = None,
     ) -> tuple[UUID, UUID | None, bool, int]:
         content_sha = _compute_entity_content_sha256(
             payload,
             valid_from_iso=valid_from_iso,
             valid_to_iso=valid_to_iso,
         )
-        stored_payload = {**payload, "content_sha256": content_sha}
+        used_model = embedding_model_id or self._embedder.model_id
+        stored_payload = (
+            {**payload, "content_sha256": content_sha, "embedding_model": used_model}
+            if embedding_vec is not None
+            else {**payload, "content_sha256": content_sha}
+        )
         vlabel = _resolve_age_vlabel(entity_type)
 
         cur.execute(
             """
-            SELECT entity_uid, canonical_payload->>'content_sha256', age_element_id
+            SELECT entity_uid,
+                   canonical_payload->>'content_sha256',
+                   age_element_id,
+                   COALESCE(canonical_payload->>'embedding_model', 'blake2b-hash-v1'),
+                   embedding IS NULL
               FROM graphlode.domain_entities
              WHERE tenant_id = %s
                AND external_system = %s
@@ -239,6 +259,28 @@ class IngestionCoordinator:
             ex_sha = existing[1]
             ex_age_id = int(existing[2]) if existing[2] is not None else None
             if ex_sha == content_sha and ex_age_id is not None:
+                if embedding_vec is not None:
+                    ex_emb_model = str(existing[3])
+                    ex_emb_is_null = bool(existing[4])
+                    is_downgrade = (
+                        ex_emb_model != "blake2b-hash-v1" and used_model == "blake2b-hash-v1"
+                    )
+                    if ex_emb_is_null or (used_model != ex_emb_model and not is_downgrade):
+                        emb_lit_upd = "[" + ",".join(f"{v:.8f}" for v in embedding_vec) + "]"
+                        cur.execute(
+                            """
+                            UPDATE graphlode.domain_entities
+                               SET embedding = %s::extensions.vector(1024),
+                                   canonical_payload = %s::jsonb
+                             WHERE tenant_id = %s AND entity_uid = %s;
+                            """,
+                            (
+                                emb_lit_upd,
+                                json.dumps(stored_payload, sort_keys=True),
+                                tenant_id,
+                                ex_uid,
+                            ),
+                        )
                 return ex_uid, None, True, ex_age_id
             cur.execute(
                 """
@@ -310,6 +352,120 @@ class IngestionCoordinator:
             (age_id, tenant_id, new_uid),
         )
         return new_uid, superseded_uid, False, age_id
+
+    def upsert_runbook_entities(
+        self,
+        tenant_id: str,
+        runbooks: Sequence[Mapping[str, Any]],
+    ) -> tuple[int, int, str]:
+        """Stage-1 lock-free runbook embedding + Stage-2 bi-temporal & [:AFFECTS_CI] persistence."""
+        tid = validate_tenant_slug(tenant_id)
+        if not runbooks:
+            return 0, 0, self._embedder.model_id
+
+        texts = [
+            f"{rb['title']}\n{rb['steps_md']}\n"
+            f"{' '.join(str(x) for x in rb.get('applicable_ci_refs', []))}"
+            for rb in runbooks
+        ]
+        vecs, used_model_id = self._embed_with_fallback(texts)
+
+        upserted_count = 0
+        unchanged_count = 0
+        paired = list(zip(runbooks, vecs, strict=True))
+        pool = self._get_pool()
+
+        try:
+            for batch in _chunked(paired, self._micro_batch_size):
+                with pool.connection() as conn:
+                    with conn.cursor() as cur:
+                        self._begin_tenant_tx(cur, tid)
+                        for rb, vec in batch:
+                            raw_from = rb["valid_from"]
+                            v_from = (
+                                raw_from.astimezone(UTC)
+                                if isinstance(raw_from, datetime) and raw_from.tzinfo is not None
+                                else (
+                                    raw_from.replace(tzinfo=UTC)
+                                    if isinstance(raw_from, datetime)
+                                    else datetime.fromisoformat(
+                                        str(raw_from).replace("Z", "+00:00")
+                                    ).astimezone(UTC)
+                                )
+                            )
+                            raw_to = rb.get("valid_to")
+                            v_to: datetime | None
+                            if raw_to is None:
+                                v_to = None
+                            elif isinstance(raw_to, datetime):
+                                v_to = (
+                                    raw_to.astimezone(UTC)
+                                    if raw_to.tzinfo is not None
+                                    else raw_to.replace(tzinfo=UTC)
+                                )
+                            else:
+                                v_to = datetime.fromisoformat(
+                                    str(raw_to).replace("Z", "+00:00")
+                                ).astimezone(UTC)
+
+                            win_str = _format_tstzrange(v_from, v_to)
+                            ci_refs = [str(x) for x in rb.get("applicable_ci_refs", []) if str(x)]
+                            prio_levels = [
+                                str(x) for x in rb.get("priority_levels", ["P1", "P2"]) if str(x)
+                            ]
+                            ext_sys = str(rb.get("external_system", "graphlode_local"))
+                            ext_ref = str(rb["external_runbook_ref"])
+                            payload = {
+                                "untrusted_data": True,
+                                "external_runbook_ref": ext_ref,
+                                "title": str(rb["title"]),
+                                "steps_md": str(rb["steps_md"]),
+                                "applicable_ci_refs": ci_refs,
+                                "priority_levels": prio_levels,
+                            }
+
+                            uid, sup_uid, unchanged, _ = self._upsert_domain_entity(
+                                cur,
+                                tenant_id=tid,
+                                external_system=ext_sys,
+                                external_entity_ref=ext_ref,
+                                entity_type="runbook",
+                                payload=payload,
+                                valid_from_iso=v_from.isoformat(),
+                                valid_to_iso=v_to.isoformat() if v_to is not None else "infinity",
+                                valid_window_str=win_str,
+                                embedding_vec=vec,
+                                embedding_model_id=used_model_id,
+                            )
+                            if unchanged:
+                                unchanged_count += 1
+                            else:
+                                upserted_count += 1
+                                if sup_uid is not None:
+                                    self._exec_cypher_id(
+                                        cur,
+                                        "MATCH (old:Runbook {entity_uid: $old_uid})"
+                                        "-[r:AFFECTS_CI]->() DELETE r RETURN count(r)",
+                                        {"old_uid": str(sup_uid)},
+                                    )
+                                for ci_ref in ci_refs:
+                                    self._exec_cypher_id(
+                                        cur,
+                                        "MERGE (rb:Runbook {entity_uid: $uid}) "
+                                        "SET rb.entity_type = $etype "
+                                        "MERGE (ci:CIAsset {ci_ref: $ci_ref}) "
+                                        "MERGE (rb)-[:AFFECTS_CI]->(ci) "
+                                        "RETURN id(ci)",
+                                        {"uid": str(uid), "etype": "runbook", "ci_ref": ci_ref},
+                                    )
+                    conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        return upserted_count, unchanged_count, used_model_id
 
     def upsert_studio_mapping(
         self,
@@ -418,20 +574,23 @@ class IngestionCoordinator:
         sync_engineers: bool = True,
         refresh_hourly_costs: bool = False,
     ) -> ArchiveIngestResponse:
-        # Stage 1 pre-compute embeddings outside any database transaction
-        clause_vecs = (
-            self._embedder.embed_texts([c.sanitized_text for c in bundle.clauses])
+        # Stage 1 pre-compute embeddings outside any database transaction (with brownout fallback)
+        clause_vecs, clause_model_id = (
+            self._embed_with_fallback([c.sanitized_text for c in bundle.clauses])
             if bundle.clauses
-            else []
+            else ([], self._embedder.model_id)
         )
         note_texts_to_embed = [
             n.sanitized_text
             for n in bundle.chatter_notes
             if n.entity_kind in {"waiver", "chatter_promise"}
         ]
-        waiver_vecs_iter = iter(
-            self._embedder.embed_texts(note_texts_to_embed) if note_texts_to_embed else []
+        waiver_vecs, waiver_model_id = (
+            self._embed_with_fallback(note_texts_to_embed)
+            if note_texts_to_embed
+            else ([], self._embedder.model_id)
         )
+        waiver_vecs_iter = iter(waiver_vecs)
         note_vecs: list[list[float] | None] = [
             next(waiver_vecs_iter) if n.entity_kind in {"waiver", "chatter_promise"} else None
             for n in bundle.chatter_notes
@@ -551,7 +710,13 @@ class IngestionCoordinator:
                         with conn.cursor() as cur:
                             self._begin_tenant_tx(cur, tid)
                             for cl_obj, vec in batch_cls:
-                                clauses_extracted += self._upsert_clause(cur, tid, cl_obj, vec)
+                                clauses_extracted += self._upsert_clause(
+                                    cur,
+                                    tid,
+                                    cl_obj,
+                                    vec,
+                                    embedding_model_id=clause_model_id,
+                                )
                         conn.commit()
 
                 # 4. Work events (micro-batched + composite-FK agreement_id preservation)
@@ -589,7 +754,13 @@ class IngestionCoordinator:
                         with conn.cursor() as cur:
                             self._begin_tenant_tx(cur, tid)
                             for n_obj, n_vec in batch_notes:
-                                is_w = self._upsert_chatter_note(cur, tid, n_obj, n_vec)
+                                is_w = self._upsert_chatter_note(
+                                    cur,
+                                    tid,
+                                    n_obj,
+                                    n_vec,
+                                    embedding_model_id=waiver_model_id,
+                                )
                                 if is_w:
                                     waivers_extracted += 1
                                 else:
@@ -781,6 +952,8 @@ class IngestionCoordinator:
         tenant_id: str,
         cl_obj: CanonicalContractClause,
         vec: list[float],
+        *,
+        embedding_model_id: str | None = None,
     ) -> int:
         win_str = _format_tstzrange(cl_obj.valid_from, cl_obj.valid_to)
         payload = {
@@ -803,6 +976,7 @@ class IngestionCoordinator:
             valid_to_iso=cl_obj.valid_to.isoformat() if cl_obj.valid_to else "infinity",
             valid_window_str=win_str,
             embedding_vec=vec,
+            embedding_model_id=embedding_model_id,
         )
         agr_id = self._resolve_agreement_id(
             cur,
@@ -873,6 +1047,10 @@ class IngestionCoordinator:
                         SELECT 1 FROM graphlode_ops.outbox_queue oq
                          WHERE oq.tenant_id = graphlode.work_events.tenant_id
                            AND oq.event_id = graphlode.work_events.event_id
+                    ) OR EXISTS (
+                        SELECT 1 FROM graphlode_ops.triage_queue tq
+                         WHERE tq.tenant_id = graphlode.work_events.tenant_id
+                           AND tq.event_id = graphlode.work_events.event_id
                     ) THEN graphlode.work_events.agreement_id
                     ELSE EXCLUDED.agreement_id
                 END,
@@ -998,6 +1176,8 @@ class IngestionCoordinator:
         tenant_id: str,
         note: CanonicalChatterNote,
         vec: list[float] | None,
+        *,
+        embedding_model_id: str | None = None,
     ) -> bool:
         win_str = _format_tstzrange(note.valid_from, note.valid_to)
         payload = {
@@ -1021,6 +1201,7 @@ class IngestionCoordinator:
             valid_to_iso=note.valid_to.isoformat() if note.valid_to else "infinity",
             valid_window_str=win_str,
             embedding_vec=vec,
+            embedding_model_id=embedding_model_id,
         )
         vlabel = _resolve_age_vlabel(note.entity_kind)
 

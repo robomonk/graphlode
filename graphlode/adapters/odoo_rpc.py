@@ -196,6 +196,34 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def read_bounded_http_response(
+    resp: http.client.HTTPResponse,
+    *,
+    max_response_bytes: int,
+    error_cls: type[Exception],
+) -> bytes:
+    """Read an HTTPResponse body in bounded 64 KiB chunks, raising error_cls on byte overflow."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_response_bytes:
+            raise error_cls(f"HTTP response exceeded {max_response_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+# Public SSRF & DNS-pinning helpers shared with graphlode.runtime.vllm_client
+normalize_origin_string = _normalize_origin_string
+unwrap_ip_transition = _unwrap_ip_transition
+assert_ip_permitted = _assert_ip_permitted
+PinnedHTTPConnection = _PinnedHTTPConnection
+PinnedHTTPSConnection = _PinnedHTTPSConnection
+
+
 def _parse_odoo_utc(val: Any) -> datetime:
     if isinstance(val, datetime):
         return val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)
@@ -293,20 +321,11 @@ class OdooRpcClient:
                     f"Automatic HTTP redirect blocked (status={resp.status})"
                 )
 
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > self._config.max_response_bytes:
-                    raise OdooPayloadTooLargeError(
-                        f"Odoo response exceeded {self._config.max_response_bytes} bytes"
-                    )
-                chunks.append(chunk)
-
-            raw_resp = b"".join(chunks)
+            raw_resp = read_bounded_http_response(
+                resp,
+                max_response_bytes=self._config.max_response_bytes,
+                error_cls=OdooPayloadTooLargeError,
+            )
             if resp.status >= 400:
                 snippet = raw_resp[:300].decode("utf-8", errors="replace")
                 raise OdooRpcError(f"External Odoo HTTP {resp.status}: {snippet}")
