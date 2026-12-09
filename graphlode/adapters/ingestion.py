@@ -84,6 +84,30 @@ def _chunked(seq: Sequence[Any], size: int) -> list[Sequence[Any]]:
     return [seq[i : i + size] for i in range(0, len(seq), size)]
 
 
+def _dedup_diagnostics(items: Sequence[IngestionDiagnostic]) -> list[IngestionDiagnostic]:
+    seen: set[tuple[str, str | None, str | None]] = set()
+    out: list[IngestionDiagnostic] = []
+    for item in items:
+        key = (item.code, item.attachment_ref, item.external_record_ref)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _parse_stored_diagnostics(raw_payload: Any) -> list[IngestionDiagnostic]:
+    if not isinstance(raw_payload, dict):
+        return []
+    raw_items = raw_payload.get("diagnostics")
+    if not isinstance(raw_items, list):
+        return []
+    parsed: list[IngestionDiagnostic] = []
+    for elem in raw_items:
+        if isinstance(elem, dict):
+            parsed.append(IngestionDiagnostic.model_validate(elem))
+    return parsed
+
+
 class IngestionCoordinator:
     """Orchestrates Stage-1 lock-free parsing and Stage-2 <=100-row micro-batch persistence."""
 
@@ -566,6 +590,126 @@ class IngestionCoordinator:
             ],
         )
 
+    def load_active_diagnostics(self, tenant_id: str) -> list[IngestionDiagnostic]:
+        tid = validate_tenant_slug(tenant_id)
+        try:
+            with self._get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '250ms';")
+                    cur.execute("SET LOCAL statement_timeout = '2s';")
+                    cur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tid,),
+                    )
+                    cur.execute(
+                        """
+                        SELECT canonical_payload
+                          FROM graphlode.domain_entities
+                         WHERE tenant_id = %s
+                           AND external_system = 'graphlode_local'
+                           AND external_entity_ref = 'latest_ingest'
+                           AND entity_type = 'ingestion_diagnostic_report'
+                           AND tx_superseded_at IS NULL
+                         ORDER BY tx_recorded_at DESC
+                         LIMIT 1;
+                        """,
+                        (tid,),
+                    )
+                    row = cur.fetchone()
+                conn.rollback()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        if row is None:
+            return []
+        payload = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        return _parse_stored_diagnostics(payload)
+
+    def clear_tenant_diagnostics(
+        self,
+        tenant_id: str,
+        *,
+        attachment_ref: str | None = None,
+        codes: Sequence[str] | None = None,
+    ) -> int:
+        tid = validate_tenant_slug(tenant_id)
+        code_filter = set(codes) if codes is not None else None
+        try:
+            with self._get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    self._begin_tenant_tx(cur, tid)
+                    cur.execute(
+                        """
+                        SELECT entity_uid, canonical_payload
+                          FROM graphlode.domain_entities
+                         WHERE tenant_id = %s
+                           AND external_system = 'graphlode_local'
+                           AND external_entity_ref = 'latest_ingest'
+                           AND entity_type = 'ingestion_diagnostic_report'
+                           AND tx_superseded_at IS NULL
+                         ORDER BY tx_recorded_at DESC
+                         LIMIT 1
+                         FOR UPDATE;
+                        """,
+                        (tid,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return 0
+
+                    ex_uid = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
+                    payload = json.loads(row[1]) if isinstance(row[1], str) else row[1]
+                    existing = _parse_stored_diagnostics(payload)
+
+                    remaining: list[IngestionDiagnostic] = []
+                    removed = 0
+                    for d in existing:
+                        code_matches = code_filter is None or d.code in code_filter
+                        att_matches = attachment_ref is None or d.attachment_ref == attachment_ref
+                        if code_matches and att_matches:
+                            removed += 1
+                        else:
+                            remaining.append(d)
+
+                    if removed == 0:
+                        conn.rollback()
+                        return 0
+
+                    if not remaining:
+                        cur.execute(
+                            """
+                            UPDATE graphlode.domain_entities
+                               SET tx_superseded_at = now()
+                             WHERE tenant_id = %s AND entity_uid = %s;
+                            """,
+                            (tid, ex_uid),
+                        )
+                    else:
+                        self._upsert_domain_entity(
+                            cur,
+                            tenant_id=tid,
+                            external_system="graphlode_local",
+                            external_entity_ref="latest_ingest",
+                            entity_type="ingestion_diagnostic_report",
+                            payload={
+                                "diagnostics": [d.model_dump(mode="json") for d in remaining]
+                            },
+                            valid_from_iso="-infinity",
+                            valid_to_iso="infinity",
+                            valid_window_str="[-infinity,infinity)",
+                            embedding_vec=None,
+                        )
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return removed
+
     def ingest_bundle(
         self,
         bundle: CanonicalIngestionBundle,
@@ -573,6 +717,7 @@ class IngestionCoordinator:
         archive_relpath: str = "",
         sync_engineers: bool = True,
         refresh_hourly_costs: bool = False,
+        persist_diagnostics: bool = True,
     ) -> ArchiveIngestResponse:
         # Stage 1 pre-compute embeddings outside any database transaction (with brownout fallback)
         clause_vecs, clause_model_id = (
@@ -604,6 +749,11 @@ class IngestionCoordinator:
 
         tenant_ids_ordered: list[str] = []
         seen_tids: set[str] = set()
+        diag_tids = (
+            [d.tenant_id for d in bundle.diagnostics if d.tenant_id is not None]
+            if persist_diagnostics
+            else []
+        )
         for seq in (
             [t.tenant_id for t in bundle.tenants],
             [a.tenant_id for a in bundle.agreements],
@@ -613,6 +763,7 @@ class IngestionCoordinator:
             [n.tenant_id for n in bundle.chatter_notes],
             [k[0] for k in bundle.studio_mappings],
             [cu.tenant_id for cu in bundle.cursors],
+            diag_tids,
         ):
             for raw_tid in seq:
                 tid = validate_tenant_slug(raw_tid)
@@ -796,6 +947,90 @@ class IngestionCoordinator:
                                     ),
                                 )
                         conn.commit()
+
+                # 8. Sparse ingestion_diagnostic_report persistence (0 rows on clean batches)
+                if persist_diagnostics:
+                    include_unscoped = len(tenant_ids_ordered) == 1
+                    t_diags = [
+                        d
+                        for d in diagnostics
+                        if d.tenant_id == tid or (include_unscoped and d.tenant_id is None)
+                    ]
+                    with pool.connection() as conn, conn.cursor() as cur:
+                        self._begin_tenant_tx(cur, tid)
+                        cur.execute(
+                            "SELECT 1 FROM graphlode.tenants WHERE tenant_id = %s;",
+                            (tid,),
+                        )
+                        if cur.fetchone() is None:
+                            conn.rollback()
+                        else:
+                            cur.execute(
+                                """
+                                SELECT entity_uid, canonical_payload
+                                  FROM graphlode.domain_entities
+                                 WHERE tenant_id = %s
+                                   AND external_system = 'graphlode_local'
+                                   AND external_entity_ref = 'latest_ingest'
+                                   AND entity_type = 'ingestion_diagnostic_report'
+                                   AND tx_superseded_at IS NULL
+                                 ORDER BY tx_recorded_at DESC
+                                 LIMIT 1
+                                 FOR UPDATE;
+                                """,
+                                (tid,),
+                            )
+                            ex_row = cur.fetchone()
+                            existing_diags: list[IngestionDiagnostic] = []
+                            ex_diag_uid: UUID | None = None
+                            if ex_row is not None:
+                                ex_diag_uid = (
+                                    ex_row[0]
+                                    if isinstance(ex_row[0], UUID)
+                                    else UUID(str(ex_row[0]))
+                                )
+                                raw_p = (
+                                    json.loads(ex_row[1])
+                                    if isinstance(ex_row[1], str)
+                                    else ex_row[1]
+                                )
+                                existing_diags = _parse_stored_diagnostics(raw_p)
+
+                            if bundle.external_system == "archive_bundle":
+                                target_diags = _dedup_diagnostics(t_diags)
+                            else:
+                                target_diags = _dedup_diagnostics([*existing_diags, *t_diags])
+
+                            if target_diags:
+                                self._upsert_domain_entity(
+                                    cur,
+                                    tenant_id=tid,
+                                    external_system="graphlode_local",
+                                    external_entity_ref="latest_ingest",
+                                    entity_type="ingestion_diagnostic_report",
+                                    payload={
+                                        "diagnostics": [
+                                            d.model_dump(mode="json") for d in target_diags
+                                        ]
+                                    },
+                                    valid_from_iso="-infinity",
+                                    valid_to_iso="infinity",
+                                    valid_window_str="[-infinity,infinity)",
+                                    embedding_vec=None,
+                                )
+                                conn.commit()
+                            elif ex_diag_uid is not None:
+                                cur.execute(
+                                    """
+                                    UPDATE graphlode.domain_entities
+                                       SET tx_superseded_at = now()
+                                     WHERE tenant_id = %s AND entity_uid = %s;
+                                    """,
+                                    (tid, ex_diag_uid),
+                                )
+                                conn.commit()
+                            else:
+                                conn.rollback()
         except psycopg.Error as exc:
             mapped = map_psycopg_error(exc)
             if mapped is not None:

@@ -28,6 +28,13 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["graphlode"]
+artifacts = [
+    "graphlode/workbench/static/*.css",
+    "graphlode/workbench/static/*.js",
+]
+
+[tool.setuptools.package-data]
+"graphlode.workbench" = ["static/*.css", "static/*.js"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -51,7 +58,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["graphlode.db", "graphlode.sandbox", "graphlode.adapters", "graphlode.runtime"]
+source = ["graphlode.db", "graphlode.sandbox", "graphlode.adapters", "graphlode.runtime", "graphlode.workbench"]
 data_file = "artifacts/.coverage"
 
 [tool.coverage.report]
