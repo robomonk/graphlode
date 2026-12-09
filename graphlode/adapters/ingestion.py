@@ -1,0 +1,1142 @@
+"""Four-role micro-batch persistence and closed 5-label Apache AGE MERGE coordinator."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from typing import Any, Final
+from uuid import UUID
+
+import psycopg
+
+from graphlode.adapters.embeddings import (
+    DeterministicHashEmbeddingProvider,
+    EmbeddingProvider,
+)
+from graphlode.adapters.models import (
+    ArchiveIngestResponse,
+    CanonicalAgreement,
+    CanonicalChatterNote,
+    CanonicalContractClause,
+    CanonicalEngineer,
+    CanonicalIngestionBundle,
+    CanonicalTimesheetEntry,
+    CanonicalWorkEvent,
+    IngestionDiagnostic,
+    OdooSyncRequest,
+    OdooSyncResponse,
+    StudioMappingUpsertRequest,
+    StudioMappingUpsertResponse,
+    SyncCursorRecord,
+    SyncCursorsResponse,
+)
+from graphlode.adapters.odoo_rpc import ExternalOdooAdapter
+from graphlode.adapters.studio_mapper import load_tenant_mappings
+from graphlode.db.errors import map_psycopg_error
+from graphlode.sandbox.engine import ConnectionCheckoutPool
+from graphlode.sandbox.outbox import validate_tenant_slug
+
+# Closed 5-constant ASCII vertex-label bijection (never interpolate raw entity_type into Cypher)
+ENTITY_TYPE_TO_AGE_VLABEL: Final[dict[str, str]] = {
+    "contract_clause": "ContractClause",
+    "waiver": "Waiver",
+    "chatter_promise": "ChatterPromise",
+    "runbook": "Runbook",
+}
+
+
+class AgreementWindowConflictError(Exception):
+    """Raised when an incoming contract window overlaps >1 historical agreements."""
+
+
+def _resolve_age_vlabel(entity_type: str) -> str:
+    return ENTITY_TYPE_TO_AGE_VLABEL.get(entity_type, "DomainEntity")
+
+
+def _format_tstzrange(valid_from: datetime, valid_to: datetime | None) -> str:
+    end_str = valid_to.isoformat() if valid_to is not None else "infinity"
+    return f"[{valid_from.isoformat()},{end_str})"
+
+
+def _compute_entity_content_sha256(
+    payload: dict[str, Any],
+    *,
+    valid_from_iso: str,
+    valid_to_iso: str,
+) -> str:
+    clean = {k: v for k, v in payload.items() if k != "content_sha256"}
+    canonical_json = json.dumps(clean, sort_keys=True, separators=(",", ":"))
+    raw = f"{canonical_json}|{valid_from_iso}|{valid_to_iso}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _parse_age_int(val: Any) -> int:
+    text = str(val).strip()
+    if "::" in text:
+        text = text.split("::", 1)[0].strip()
+    return int(json.loads(text))
+
+
+def _chunked(seq: Sequence[Any], size: int) -> list[Sequence[Any]]:
+    return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+class IngestionCoordinator:
+    """Orchestrates Stage-1 lock-free parsing and Stage-2 <=100-row micro-batch persistence."""
+
+    def __init__(
+        self,
+        pool: ConnectionCheckoutPool | Callable[[], ConnectionCheckoutPool],
+        *,
+        control_dsn: str | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        micro_batch_size: int = 100,
+    ) -> None:
+        if micro_batch_size < 1:
+            raise ValueError("micro_batch_size must be >= 1")
+        self._pool = pool
+        self._control_dsn = control_dsn
+        self._embedder: EmbeddingProvider = (
+            embedding_provider or DeterministicHashEmbeddingProvider(dimension=1024)
+        )
+        self._micro_batch_size = micro_batch_size
+
+    def _get_pool(self) -> ConnectionCheckoutPool:
+        return self._pool() if callable(self._pool) else self._pool
+
+    @property
+    def control_dsn(self) -> str | None:
+        return self._control_dsn
+
+    def sync_engineers(
+        self,
+        engineers: Sequence[CanonicalEngineer],
+        *,
+        refresh_hourly_costs: bool = False,
+    ) -> int:
+        if not engineers:
+            return 0
+        if not self._control_dsn:
+            raise RuntimeError("control_dsn is required to sync hr.employee capacity_allocations")
+
+        synced = 0
+        try:
+            for batch in _chunked(engineers, self._micro_batch_size):
+                with psycopg.connect(self._control_dsn, autocommit=False) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SET LOCAL lock_timeout = '250ms';")
+                        cur.execute("SET LOCAL statement_timeout = '2s';")
+                        for eng in batch:
+                            cur.execute(
+                                """
+                                INSERT INTO graphlode.capacity_allocations (
+                                    engineer_id, external_system, external_engineer_ref,
+                                    held_clearances, skill_tags, shift_minutes_free,
+                                    loaded_hourly_cost, allowed_tenant_ids
+                                ) VALUES (
+                                    %s, %s, %s,
+                                    %s::text[], %s::text[], %s,
+                                    %s::numeric, %s::text[]
+                                )
+                                ON CONFLICT (external_system, external_engineer_ref) DO UPDATE
+                                SET held_clearances = EXCLUDED.held_clearances,
+                                    skill_tags = EXCLUDED.skill_tags,
+                                    shift_minutes_free = EXCLUDED.shift_minutes_free,
+                                    loaded_hourly_cost = CASE
+                                        WHEN %s THEN EXCLUDED.loaded_hourly_cost
+                                        ELSE graphlode.capacity_allocations.loaded_hourly_cost
+                                    END,
+                                    allowed_tenant_ids = COALESCE(
+                                        EXCLUDED.allowed_tenant_ids,
+                                        graphlode.capacity_allocations.allowed_tenant_ids
+                                    );
+                                """,
+                                (
+                                    eng.engineer_id,
+                                    eng.external_system,
+                                    eng.external_engineer_ref,
+                                    eng.held_clearances,
+                                    eng.skill_tags,
+                                    eng.shift_minutes_free,
+                                    eng.loaded_hourly_cost,
+                                    eng.allowed_tenant_ids,
+                                    refresh_hourly_costs,
+                                ),
+                            )
+                            synced += 1
+                    conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return synced
+
+    def _begin_tenant_tx(self, cur: psycopg.Cursor[Any], tenant_id: str) -> None:
+        cur.execute("SET LOCAL lock_timeout = '250ms';")
+        cur.execute("SET LOCAL statement_timeout = '2s';")
+        cur.execute("SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);", (tenant_id,))
+        cur.execute(
+            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
+            (tenant_id,),
+        )
+
+    def _exec_cypher_id(
+        self,
+        cur: psycopg.Cursor[Any],
+        cypher: str,
+        params: dict[str, Any],
+    ) -> int:
+        cur.execute(
+            "SELECT * FROM graphlode.exec_cypher(%s, %s::ag_catalog.agtype);",
+            (cypher, json.dumps(params)),
+        )
+        row = cur.fetchone()
+        assert row is not None
+        return _parse_age_int(row[0])
+
+    def _upsert_domain_entity(
+        self,
+        cur: psycopg.Cursor[Any],
+        *,
+        tenant_id: str,
+        external_system: str,
+        external_entity_ref: str,
+        entity_type: str,
+        payload: dict[str, Any],
+        valid_from_iso: str,
+        valid_to_iso: str,
+        valid_window_str: str,
+        embedding_vec: list[float] | None,
+    ) -> tuple[UUID, UUID | None, bool, int]:
+        content_sha = _compute_entity_content_sha256(
+            payload,
+            valid_from_iso=valid_from_iso,
+            valid_to_iso=valid_to_iso,
+        )
+        stored_payload = {**payload, "content_sha256": content_sha}
+        vlabel = _resolve_age_vlabel(entity_type)
+
+        cur.execute(
+            """
+            SELECT entity_uid, canonical_payload->>'content_sha256', age_element_id
+              FROM graphlode.domain_entities
+             WHERE tenant_id = %s
+               AND external_system = %s
+               AND entity_type = %s
+               AND external_entity_ref = %s
+               AND tx_superseded_at IS NULL
+             FOR UPDATE;
+            """,
+            (tenant_id, external_system, entity_type, external_entity_ref),
+        )
+        existing = cur.fetchone()
+        superseded_uid: UUID | None = None
+        if existing is not None:
+            ex_uid = existing[0] if isinstance(existing[0], UUID) else UUID(str(existing[0]))
+            ex_sha = existing[1]
+            ex_age_id = int(existing[2]) if existing[2] is not None else None
+            if ex_sha == content_sha and ex_age_id is not None:
+                return ex_uid, None, True, ex_age_id
+            cur.execute(
+                """
+                UPDATE graphlode.domain_entities
+                   SET tx_superseded_at = now()
+                 WHERE tenant_id = %s AND entity_uid = %s;
+                """,
+                (tenant_id, ex_uid),
+            )
+            superseded_uid = ex_uid
+
+        emb_lit = (
+            "[" + ",".join(f"{v:.8f}" for v in embedding_vec) + "]"
+            if embedding_vec is not None
+            else None
+        )
+        cur.execute(
+            """
+            INSERT INTO graphlode.domain_entities (
+                tenant_id, external_system, external_entity_ref, entity_type,
+                schema_version, canonical_payload, valid_window, embedding
+            ) VALUES (
+                %s, %s, %s, %s,
+                '1.0.0', %s::jsonb, %s::tstzrange, %s::extensions.vector(1024)
+            )
+            RETURNING entity_uid;
+            """,
+            (
+                tenant_id,
+                external_system,
+                external_entity_ref,
+                entity_type,
+                json.dumps(stored_payload, sort_keys=True),
+                valid_window_str,
+                emb_lit,
+            ),
+        )
+        ins_row = cur.fetchone()
+        assert ins_row is not None
+        new_uid = ins_row[0] if isinstance(ins_row[0], UUID) else UUID(str(ins_row[0]))
+
+        if superseded_uid is not None:
+            age_id = self._exec_cypher_id(
+                cur,
+                f"MERGE (cur:{vlabel} {{entity_uid: $new_uid}}) "
+                f"SET cur.entity_type = $etype "
+                f"MERGE (prev:{vlabel} {{entity_uid: $old_uid}}) "
+                f"MERGE (cur)-[:SUPERSEDES]->(prev) "
+                f"RETURN id(cur)",
+                {
+                    "new_uid": str(new_uid),
+                    "old_uid": str(superseded_uid),
+                    "etype": entity_type,
+                },
+            )
+        else:
+            age_id = self._exec_cypher_id(
+                cur,
+                f"MERGE (v:{vlabel} {{entity_uid: $uid}}) SET v.entity_type = $etype RETURN id(v)",
+                {"uid": str(new_uid), "etype": entity_type},
+            )
+
+        cur.execute(
+            """
+            UPDATE graphlode.domain_entities
+               SET age_element_id = %s
+             WHERE tenant_id = %s AND entity_uid = %s;
+            """,
+            (age_id, tenant_id, new_uid),
+        )
+        return new_uid, superseded_uid, False, age_id
+
+    def upsert_studio_mapping(
+        self,
+        request: StudioMappingUpsertRequest,
+    ) -> StudioMappingUpsertResponse:
+        tid = validate_tenant_slug(request.tenant_id)
+        payload = request.mapping.model_dump(mode="json")
+        try:
+            with self._get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    self._begin_tenant_tx(cur, tid)
+                    uid, sup_uid, unchanged, _ = self._upsert_domain_entity(
+                        cur,
+                        tenant_id=tid,
+                        external_system="graphlode_local",
+                        external_entity_ref=request.mapping.source_model,
+                        entity_type="x_studio_mapping",
+                        payload=payload,
+                        valid_from_iso="-infinity",
+                        valid_to_iso="infinity",
+                        valid_window_str="[-infinity,infinity)",
+                        embedding_vec=None,
+                    )
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        return StudioMappingUpsertResponse(
+            tenant_id=tid,
+            source_model=request.mapping.source_model,
+            entity_uid=uid,
+            superseded_entity_uid=sup_uid,
+            unchanged=unchanged,
+        )
+
+    def get_sync_cursors(
+        self,
+        tenant_id: str,
+        *,
+        external_system: str | None = None,
+    ) -> SyncCursorsResponse:
+        tid = validate_tenant_slug(tenant_id)
+        try:
+            with self._get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '250ms';")
+                    cur.execute("SET LOCAL statement_timeout = '2s';")
+                    cur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tid,),
+                    )
+                    if external_system is not None:
+                        cur.execute(
+                            """
+                            SELECT tenant_id, external_system, source_model,
+                                   last_write_date, last_external_id, synced_count, updated_at
+                              FROM graphlode_ops.sync_cursors
+                             WHERE tenant_id = %s AND external_system = %s
+                             ORDER BY external_system ASC, source_model ASC;
+                            """,
+                            (tid, external_system),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT tenant_id, external_system, source_model,
+                                   last_write_date, last_external_id, synced_count, updated_at
+                              FROM graphlode_ops.sync_cursors
+                             WHERE tenant_id = %s
+                             ORDER BY external_system ASC, source_model ASC;
+                            """,
+                            (tid,),
+                        )
+                    rows = cur.fetchall()
+                conn.rollback()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        return SyncCursorsResponse(
+            tenant_id=tid,
+            cursors=[
+                SyncCursorRecord(
+                    tenant_id=str(r[0]),
+                    external_system=str(r[1]),
+                    source_model=str(r[2]),
+                    last_write_date=r[3],
+                    last_external_id=str(r[4]),
+                    synced_count=int(r[5]),
+                    updated_at=r[6],
+                )
+                for r in rows
+            ],
+        )
+
+    def ingest_bundle(
+        self,
+        bundle: CanonicalIngestionBundle,
+        *,
+        archive_relpath: str = "",
+        sync_engineers: bool = True,
+        refresh_hourly_costs: bool = False,
+    ) -> ArchiveIngestResponse:
+        # Stage 1 pre-compute embeddings outside any database transaction
+        clause_vecs = (
+            self._embedder.embed_texts([c.sanitized_text for c in bundle.clauses])
+            if bundle.clauses
+            else []
+        )
+        note_texts_to_embed = [
+            n.sanitized_text
+            for n in bundle.chatter_notes
+            if n.entity_kind in {"waiver", "chatter_promise"}
+        ]
+        waiver_vecs_iter = iter(
+            self._embedder.embed_texts(note_texts_to_embed) if note_texts_to_embed else []
+        )
+        note_vecs: list[list[float] | None] = [
+            next(waiver_vecs_iter) if n.entity_kind in {"waiver", "chatter_promise"} else None
+            for n in bundle.chatter_notes
+        ]
+
+        eng_count = (
+            self.sync_engineers(bundle.engineers, refresh_hourly_costs=refresh_hourly_costs)
+            if (sync_engineers and bundle.engineers)
+            else 0
+        )
+
+        tenant_ids_ordered: list[str] = []
+        seen_tids: set[str] = set()
+        for seq in (
+            [t.tenant_id for t in bundle.tenants],
+            [a.tenant_id for a in bundle.agreements],
+            [w.tenant_id for w in bundle.work_events],
+            [ts.tenant_id for ts in bundle.timesheets],
+            [c.tenant_id for c in bundle.clauses],
+            [n.tenant_id for n in bundle.chatter_notes],
+            [k[0] for k in bundle.studio_mappings],
+            [cu.tenant_id for cu in bundle.cursors],
+        ):
+            for raw_tid in seq:
+                tid = validate_tenant_slug(raw_tid)
+                if tid not in seen_tids:
+                    seen_tids.add(tid)
+                    tenant_ids_ordered.append(tid)
+
+        diagnostics = list(bundle.diagnostics)
+        tenants_synced = 0
+        agreements_upserted = 0
+        work_events_upserted = 0
+        timesheets_upserted = 0
+        clauses_extracted = 0
+        waivers_extracted = 0
+        chatter_messages_upserted = 0
+
+        pool = self._get_pool()
+        try:
+            for tid in tenant_ids_ordered:
+                # 1. Tenants & studio mappings
+                t_rows = [t for t in bundle.tenants if t.tenant_id == tid]
+                t_maps = [
+                    spec for (m_tid, _), spec in bundle.studio_mappings.items() if m_tid == tid
+                ]
+                if t_rows or t_maps:
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for t_obj in t_rows:
+                                cur.execute(
+                                    """
+                                    INSERT INTO graphlode.tenants (
+                                        tenant_id, external_system, external_tenant_ref,
+                                        currency_code, work_calendar_code, timezone_iana,
+                                        holiday_dates, regulatory_profile, required_clearances
+                                    ) VALUES (
+                                        %s, %s, %s,
+                                        %s, %s, %s,
+                                        %s::date[], %s::text[], %s::text[]
+                                    )
+                                    ON CONFLICT (tenant_id) DO UPDATE
+                                    SET currency_code = EXCLUDED.currency_code,
+                                        work_calendar_code = EXCLUDED.work_calendar_code,
+                                        timezone_iana = EXCLUDED.timezone_iana,
+                                        holiday_dates = EXCLUDED.holiday_dates,
+                                        regulatory_profile = EXCLUDED.regulatory_profile,
+                                        required_clearances = EXCLUDED.required_clearances;
+                                    """,
+                                    (
+                                        tid,
+                                        t_obj.external_system,
+                                        t_obj.external_tenant_ref,
+                                        t_obj.currency_code,
+                                        t_obj.work_calendar_code,
+                                        t_obj.timezone_iana,
+                                        t_obj.holiday_dates,
+                                        t_obj.regulatory_profile,
+                                        t_obj.required_clearances,
+                                    ),
+                                )
+                                tenants_synced += 1
+                            for m_spec in t_maps:
+                                self._upsert_domain_entity(
+                                    cur,
+                                    tenant_id=tid,
+                                    external_system="graphlode_local",
+                                    external_entity_ref=m_spec.source_model,
+                                    entity_type="x_studio_mapping",
+                                    payload=m_spec.model_dump(mode="json"),
+                                    valid_from_iso="-infinity",
+                                    valid_to_iso="infinity",
+                                    valid_window_str="[-infinity,infinity)",
+                                    embedding_vec=None,
+                                )
+                        conn.commit()
+
+                # 2. Agreements (micro-batched, preserving SDM_SIGNED_OFF on 1 overlap)
+                t_agrs = [a for a in bundle.agreements if a.tenant_id == tid]
+                for batch_agrs in _chunked(t_agrs, self._micro_batch_size):
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for agr in batch_agrs:
+                                agreements_upserted += self._upsert_agreement(cur, tid, agr)
+                        conn.commit()
+
+                # 3. Clauses (micro-batched + (:Agreement)-[:GOVERNS]->(:ContractClause))
+                t_clauses = [
+                    (c, clause_vecs[idx])
+                    for idx, c in enumerate(bundle.clauses)
+                    if c.tenant_id == tid
+                ]
+                for batch_cls in _chunked(t_clauses, self._micro_batch_size):
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for cl_obj, vec in batch_cls:
+                                clauses_extracted += self._upsert_clause(cur, tid, cl_obj, vec)
+                        conn.commit()
+
+                # 4. Work events (micro-batched + composite-FK agreement_id preservation)
+                t_events = [w for w in bundle.work_events if w.tenant_id == tid]
+                for batch_evs in _chunked(t_events, self._micro_batch_size):
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for ev_obj in batch_evs:
+                                ok = self._upsert_work_event(cur, tid, ev_obj, diagnostics)
+                                if ok:
+                                    work_events_upserted += 1
+                        conn.commit()
+
+                # 5. Timesheets (micro-batched into domain_entities + :CITES_PROVENANCE)
+                t_ts = [ts for ts in bundle.timesheets if ts.tenant_id == tid]
+                for batch_ts in _chunked(t_ts, self._micro_batch_size):
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for ts_obj in batch_ts:
+                                timesheets_upserted += self._upsert_timesheet(
+                                    cur, tid, ts_obj, diagnostics
+                                )
+                        conn.commit()
+
+                # 6. Chatter notes & waivers (micro-batched + guarded [:WAIVES] on non-null clause)
+                t_notes = [
+                    (n, note_vecs[idx])
+                    for idx, n in enumerate(bundle.chatter_notes)
+                    if n.tenant_id == tid
+                ]
+                for batch_notes in _chunked(t_notes, self._micro_batch_size):
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for n_obj, n_vec in batch_notes:
+                                is_w = self._upsert_chatter_note(cur, tid, n_obj, n_vec)
+                                if is_w:
+                                    waivers_extracted += 1
+                                else:
+                                    chatter_messages_upserted += 1
+                        conn.commit()
+
+                # 7. Sync cursors
+                t_cursors = [cu for cu in bundle.cursors if cu.tenant_id == tid]
+                if t_cursors:
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for cu_obj in t_cursors:
+                                cur.execute(
+                                    """
+                                    INSERT INTO graphlode_ops.sync_cursors (
+                                        tenant_id, external_system, source_model,
+                                        last_write_date, last_external_id, synced_count, updated_at
+                                    ) VALUES (%s, %s, %s, %s, %s, %s, now())
+                                    ON CONFLICT (tenant_id, external_system, source_model) DO UPDATE
+                                    SET last_write_date = EXCLUDED.last_write_date,
+                                        last_external_id = EXCLUDED.last_external_id,
+                                        synced_count = EXCLUDED.synced_count,
+                                        updated_at = now();
+                                    """,
+                                    (
+                                        tid,
+                                        cu_obj.external_system,
+                                        cu_obj.source_model,
+                                        cu_obj.last_write_date,
+                                        cu_obj.last_external_id,
+                                        cu_obj.synced_count,
+                                    ),
+                                )
+                        conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        return ArchiveIngestResponse(
+            archive_relpath=archive_relpath,
+            engineers_synced=eng_count,
+            tenants_synced=tenants_synced,
+            agreements_upserted=agreements_upserted,
+            work_events_upserted=work_events_upserted,
+            timesheets_upserted=timesheets_upserted,
+            clauses_extracted=clauses_extracted,
+            waivers_extracted=waivers_extracted,
+            chatter_messages_upserted=chatter_messages_upserted,
+            diagnostics=diagnostics,
+        )
+
+    def _upsert_agreement(
+        self,
+        cur: psycopg.Cursor[Any],
+        tenant_id: str,
+        agr: CanonicalAgreement,
+    ) -> int:
+        win_str = _format_tstzrange(agr.valid_from, agr.valid_to)
+        rc_json = json.dumps(
+            {k: str(v) for k, v in sorted(agr.rate_card_matrix.items())},
+            sort_keys=True,
+        )
+        cur.execute(
+            """
+            SELECT agreement_id
+              FROM graphlode.agreements
+             WHERE tenant_id = %s
+               AND external_system = %s
+               AND external_agreement_ref = %s
+               AND valid_window && %s::tstzrange
+             FOR UPDATE;
+            """,
+            (tenant_id, agr.external_system, agr.external_agreement_ref, win_str),
+        )
+        matches = cur.fetchall()
+        if len(matches) > 1:
+            raise AgreementWindowConflictError(
+                f"Agreement {agr.external_agreement_ref!r} overlaps {len(matches)} historical rows"
+            )
+        if len(matches) == 1:
+            agr_id = matches[0][0]
+            cur.execute(
+                """
+                UPDATE graphlode.agreements
+                   SET archetype = %s,
+                       valid_window = %s::tstzrange,
+                       monthly_mrr = %s::numeric,
+                       target_ehr_floor = %s::numeric,
+                       prepaid_hours_cap = %s::numeric,
+                       rate_card_matrix = %s::jsonb
+                 WHERE tenant_id = %s AND agreement_id = %s;
+                """,
+                (
+                    agr.archetype,
+                    win_str,
+                    agr.monthly_mrr,
+                    agr.target_ehr_floor,
+                    agr.prepaid_hours_cap,
+                    rc_json,
+                    tenant_id,
+                    agr_id,
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO graphlode.agreements (
+                    tenant_id, external_system, external_agreement_ref, archetype,
+                    valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
+                    rate_card_matrix, ruleset_status
+                ) VALUES (
+                    %s, %s, %s, %s,
+                    %s::tstzrange, %s::numeric, %s::numeric, %s::numeric,
+                    %s::jsonb, 'DRAFT_UNVERIFIED'
+                )
+                RETURNING agreement_id;
+                """,
+                (
+                    tenant_id,
+                    agr.external_system,
+                    agr.external_agreement_ref,
+                    agr.archetype,
+                    win_str,
+                    agr.monthly_mrr,
+                    agr.target_ehr_floor,
+                    agr.prepaid_hours_cap,
+                    rc_json,
+                ),
+            )
+            ins = cur.fetchone()
+            assert ins is not None
+            agr_id = ins[0]
+
+        self._exec_cypher_id(
+            cur,
+            "MERGE (a:Agreement {agreement_id: $agr_id}) RETURN id(a)",
+            {"agr_id": str(agr_id)},
+        )
+        return 1
+
+    def _resolve_agreement_id(
+        self,
+        cur: psycopg.Cursor[Any],
+        tenant_id: str,
+        external_system: str,
+        external_agreement_ref: str | None,
+        service_timestamp: datetime,
+    ) -> UUID | None:
+        if external_agreement_ref is not None:
+            cur.execute(
+                """
+                SELECT agreement_id
+                  FROM graphlode.agreements
+                 WHERE tenant_id = %s
+                   AND external_system = %s
+                   AND external_agreement_ref = %s
+                 ORDER BY CASE WHEN %s::timestamptz <@ valid_window THEN 0 ELSE 1 END,
+                          lower(valid_window) DESC
+                 LIMIT 1;
+                """,
+                (tenant_id, external_system, external_agreement_ref, service_timestamp),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
+
+        cur.execute(
+            """
+            SELECT agreement_id
+              FROM graphlode.agreements
+             WHERE tenant_id = %s
+               AND %s::timestamptz <@ valid_window
+             ORDER BY lower(valid_window) DESC;
+            """,
+            (tenant_id, service_timestamp),
+        )
+        covering = cur.fetchall()
+        if len(covering) == 1:
+            val = covering[0][0]
+            return val if isinstance(val, UUID) else UUID(str(val))
+        return None
+
+    def _upsert_clause(
+        self,
+        cur: psycopg.Cursor[Any],
+        tenant_id: str,
+        cl_obj: CanonicalContractClause,
+        vec: list[float],
+    ) -> int:
+        win_str = _format_tstzrange(cl_obj.valid_from, cl_obj.valid_to)
+        payload = {
+            "untrusted_data": True,
+            "external_agreement_ref": cl_obj.external_agreement_ref,
+            "clause_code": cl_obj.clause_code,
+            "clause_category": cl_obj.clause_category,
+            "language": cl_obj.language,
+            "sanitized_text": cl_obj.sanitized_text,
+            "rate_overrides": {k: str(v) for k, v in sorted(cl_obj.rate_overrides.items())},
+        }
+        c_uid, _, _, _ = self._upsert_domain_entity(
+            cur,
+            tenant_id=tenant_id,
+            external_system=cl_obj.external_system,
+            external_entity_ref=cl_obj.external_clause_ref,
+            entity_type="contract_clause",
+            payload=payload,
+            valid_from_iso=cl_obj.valid_from.isoformat(),
+            valid_to_iso=cl_obj.valid_to.isoformat() if cl_obj.valid_to else "infinity",
+            valid_window_str=win_str,
+            embedding_vec=vec,
+        )
+        agr_id = self._resolve_agreement_id(
+            cur,
+            tenant_id,
+            cl_obj.external_system,
+            cl_obj.external_agreement_ref,
+            cl_obj.valid_from,
+        )
+        if agr_id is not None:
+            self._exec_cypher_id(
+                cur,
+                "MERGE (a:Agreement {agreement_id: $agr_id}) "
+                "MERGE (c:ContractClause {entity_uid: $uid}) "
+                "SET c.entity_type = $etype "
+                "MERGE (a)-[:GOVERNS]->(c) "
+                "RETURN id(c)",
+                {"agr_id": str(agr_id), "uid": str(c_uid), "etype": "contract_clause"},
+            )
+        return 1
+
+    def _upsert_work_event(
+        self,
+        cur: psycopg.Cursor[Any],
+        tenant_id: str,
+        ev: CanonicalWorkEvent,
+        diagnostics: list[IngestionDiagnostic],
+    ) -> bool:
+        agr_id = self._resolve_agreement_id(
+            cur,
+            tenant_id,
+            ev.external_system,
+            ev.external_agreement_ref,
+            ev.service_timestamp,
+        )
+        if agr_id is None:
+            diagnostics.append(
+                IngestionDiagnostic(
+                    code="unlinked_work_event",
+                    message=(
+                        f"Work event {ev.external_source_model}:{ev.external_event_ref} "
+                        "could not be linked to a single covering agreement"
+                    ),
+                    tenant_id=tenant_id,
+                    external_record_ref=ev.external_event_ref,
+                )
+            )
+            return False
+
+        cur.execute(
+            """
+            INSERT INTO graphlode.work_events (
+                tenant_id, agreement_id, external_system, external_source_model,
+                external_event_ref, priority_level, service_timestamp,
+                authoritative_sla_due_at, escalation_tier, ci_asset_refs
+            ) VALUES (
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s::text[]
+            )
+            ON CONFLICT (tenant_id, external_system, external_source_model, external_event_ref)
+            DO UPDATE SET
+                agreement_id = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM graphlode.conservation_ledger cl
+                         WHERE cl.tenant_id = graphlode.work_events.tenant_id
+                           AND cl.event_id = graphlode.work_events.event_id
+                    ) OR EXISTS (
+                        SELECT 1 FROM graphlode_ops.outbox_queue oq
+                         WHERE oq.tenant_id = graphlode.work_events.tenant_id
+                           AND oq.event_id = graphlode.work_events.event_id
+                    ) THEN graphlode.work_events.agreement_id
+                    ELSE EXCLUDED.agreement_id
+                END,
+                priority_level = EXCLUDED.priority_level,
+                service_timestamp = EXCLUDED.service_timestamp,
+                authoritative_sla_due_at = EXCLUDED.authoritative_sla_due_at,
+                escalation_tier = EXCLUDED.escalation_tier,
+                ci_asset_refs = EXCLUDED.ci_asset_refs
+            RETURNING event_id, agreement_id;
+            """,
+            (
+                tenant_id,
+                agr_id,
+                ev.external_system,
+                ev.external_source_model,
+                ev.external_event_ref,
+                ev.priority_level,
+                ev.service_timestamp,
+                ev.authoritative_sla_due_at,
+                ev.escalation_tier,
+                ev.ci_asset_refs,
+            ),
+        )
+        res = cur.fetchone()
+        assert res is not None
+        ev_id, final_agr_id = res[0], res[1]
+
+        self._exec_cypher_id(
+            cur,
+            "MERGE (a:Agreement {agreement_id: $agr_id}) "
+            "MERGE (w:WorkEvent {event_id: $ev_id}) "
+            "MERGE (a)-[:GOVERNS]->(w) "
+            "RETURN id(w)",
+            {"agr_id": str(final_agr_id), "ev_id": str(ev_id)},
+        )
+        for ci_ref in ev.ci_asset_refs:
+            self._exec_cypher_id(
+                cur,
+                "MERGE (w:WorkEvent {event_id: $ev_id}) "
+                "MERGE (ci:CIAsset {ci_ref: $ci_ref}) "
+                "MERGE (w)-[:AFFECTS_CI]->(ci) "
+                "RETURN id(ci)",
+                {"ev_id": str(ev_id), "ci_ref": ci_ref},
+            )
+        return True
+
+    def _upsert_timesheet(
+        self,
+        cur: psycopg.Cursor[Any],
+        tenant_id: str,
+        ts: CanonicalTimesheetEntry,
+        diagnostics: list[IngestionDiagnostic],
+    ) -> int:
+        cur.execute(
+            """
+            SELECT event_id, agreement_id
+              FROM graphlode.work_events
+             WHERE tenant_id = %s
+               AND external_system = %s
+               AND external_source_model = %s
+               AND external_event_ref = %s;
+            """,
+            (tenant_id, ts.external_system, ts.external_source_model, ts.external_event_ref),
+        )
+        ev_row = cur.fetchone()
+        if ev_row is None:
+            return 0
+        ev_id, agr_id = ev_row[0], ev_row[1]
+
+        cur.execute(
+            "SELECT 1 FROM graphlode.capacity_allocations WHERE engineer_id = %s;",
+            (ts.engineer_id,),
+        )
+        if cur.fetchone() is None:
+            diagnostics.append(
+                IngestionDiagnostic(
+                    code="unknown_engineer_ref",
+                    message=(
+                        f"Timesheet {ts.external_timesheet_ref} cites "
+                        f"invisible/unknown engineer {ts.engineer_id}"
+                    ),
+                    tenant_id=tenant_id,
+                    external_record_ref=ts.external_timesheet_ref,
+                )
+            )
+
+        win_str = _format_tstzrange(ts.service_timestamp, None)
+        payload = {
+            "event_id": str(ev_id),
+            "agreement_id": str(agr_id),
+            "external_source_model": ts.external_source_model,
+            "external_event_ref": ts.external_event_ref,
+            "engineer_id": ts.engineer_id,
+            "hours": str(ts.hours),
+            "service_timestamp": ts.service_timestamp.isoformat(),
+        }
+        ts_uid, _, _, _ = self._upsert_domain_entity(
+            cur,
+            tenant_id=tenant_id,
+            external_system=ts.external_system,
+            external_entity_ref=ts.external_timesheet_ref,
+            entity_type="timesheet_entry",
+            payload=payload,
+            valid_from_iso=ts.service_timestamp.isoformat(),
+            valid_to_iso="infinity",
+            valid_window_str=win_str,
+            embedding_vec=None,
+        )
+        self._exec_cypher_id(
+            cur,
+            "MERGE (w:WorkEvent {event_id: $ev_id}) "
+            "MERGE (d:DomainEntity {entity_uid: $uid}) "
+            "SET d.entity_type = $etype "
+            "MERGE (w)-[:CITES_PROVENANCE]->(d) "
+            "RETURN id(d)",
+            {"ev_id": str(ev_id), "uid": str(ts_uid), "etype": "timesheet_entry"},
+        )
+        return 1
+
+    def _upsert_chatter_note(
+        self,
+        cur: psycopg.Cursor[Any],
+        tenant_id: str,
+        note: CanonicalChatterNote,
+        vec: list[float] | None,
+    ) -> bool:
+        win_str = _format_tstzrange(note.valid_from, note.valid_to)
+        payload = {
+            "untrusted_data": True,
+            "external_source_model": note.external_source_model,
+            "external_event_ref": note.external_event_ref,
+            "external_agreement_ref": note.external_agreement_ref,
+            "waived_clause_ref": note.waived_clause_ref,
+            "author_is_internal_staff": note.author_is_internal_staff,
+            "author_employee_ref": note.author_employee_ref,
+            "sanitized_text": note.sanitized_text,
+        }
+        n_uid, _, _, _ = self._upsert_domain_entity(
+            cur,
+            tenant_id=tenant_id,
+            external_system=note.external_system,
+            external_entity_ref=note.external_message_ref,
+            entity_type=note.entity_kind,
+            payload=payload,
+            valid_from_iso=note.valid_from.isoformat(),
+            valid_to_iso=note.valid_to.isoformat() if note.valid_to else "infinity",
+            valid_window_str=win_str,
+            embedding_vec=vec,
+        )
+        vlabel = _resolve_age_vlabel(note.entity_kind)
+
+        if note.external_event_ref is not None:
+            cur.execute(
+                """
+                SELECT event_id
+                  FROM graphlode.work_events
+                 WHERE tenant_id = %s
+                   AND external_system = %s
+                   AND external_source_model = %s
+                   AND external_event_ref = %s;
+                """,
+                (
+                    tenant_id,
+                    note.external_system,
+                    note.external_source_model,
+                    note.external_event_ref,
+                ),
+            )
+            ev_row = cur.fetchone()
+            if ev_row is not None:
+                self._exec_cypher_id(
+                    cur,
+                    f"MERGE (w:WorkEvent {{event_id: $ev_id}}) "
+                    f"MERGE (d:{vlabel} {{entity_uid: $uid}}) "
+                    f"SET d.entity_type = $etype "
+                    f"MERGE (w)-[:CITES_PROVENANCE]->(d) "
+                    f"RETURN id(d)",
+                    {
+                        "ev_id": str(ev_row[0]),
+                        "uid": str(n_uid),
+                        "etype": note.entity_kind,
+                    },
+                )
+
+        # Guard [:WAIVES] on non-null waived_clause_ref resolving to an active ContractClause
+        if note.entity_kind in {"waiver", "chatter_promise"} and note.waived_clause_ref is not None:
+            cur.execute(
+                """
+                SELECT entity_uid
+                  FROM graphlode.domain_entities
+                 WHERE tenant_id = %s
+                   AND external_system = %s
+                   AND entity_type = 'contract_clause'
+                   AND external_entity_ref = %s
+                   AND tx_superseded_at IS NULL
+                 LIMIT 1;
+                """,
+                (tenant_id, note.external_system, note.waived_clause_ref),
+            )
+            cl_row = cur.fetchone()
+            if cl_row is not None:
+                self._exec_cypher_id(
+                    cur,
+                    f"MERGE (wv:{vlabel} {{entity_uid: $w_uid}}) "
+                    f"SET wv.entity_type = $etype "
+                    f"MERGE (c:ContractClause {{entity_uid: $c_uid}}) "
+                    f"MERGE (wv)-[:WAIVES]->(c) "
+                    f"RETURN id(wv)",
+                    {
+                        "w_uid": str(n_uid),
+                        "c_uid": str(cl_row[0]),
+                        "etype": note.entity_kind,
+                    },
+                )
+
+        return note.entity_kind in {"waiver", "chatter_promise"}
+
+    def sync_from_external_odoo(
+        self,
+        adapter: ExternalOdooAdapter,
+        request: OdooSyncRequest,
+    ) -> OdooSyncResponse:
+        tid = validate_tenant_slug(request.tenant_id)
+        if request.sync_engineers and not self._control_dsn:
+            raise RuntimeError("control_dsn is required when sync_engineers=True")
+
+        # Short read-only transaction to read existing cursors & active x_studio_mapping rows
+        with self._get_pool().connection() as conn:
+            studio_mappings = load_tenant_mappings(conn, tid)
+            conn.rollback()
+        existing_cursors = {
+            c.source_model: c
+            for c in self.get_sync_cursors(tid, external_system="odoo_ext").cursors
+        }
+
+        # Stage 1: Lock-free External-Odoo HTTP fetches (ZERO open DB connections)
+        engineers = (
+            adapter.fetch_engineers(page_size=request.page_size) if request.sync_engineers else []
+        )
+        delta_bundle = adapter.fetch_tenant_delta(
+            tid,
+            existing_cursors=existing_cursors,
+            studio_mappings=studio_mappings,
+            page_size=request.page_size,
+        )
+        combined = delta_bundle.model_copy(update={"engineers": engineers})
+
+        # Stage 2: Bounded micro-batch persistence
+        ing_res = self.ingest_bundle(
+            combined,
+            sync_engineers=request.sync_engineers,
+            refresh_hourly_costs=request.refresh_hourly_costs,
+        )
+        final_cursors = self.get_sync_cursors(tid, external_system="odoo_ext").cursors
+
+        return OdooSyncResponse(
+            tenant_id=tid,
+            engineers_synced=ing_res.engineers_synced,
+            agreements_upserted=ing_res.agreements_upserted,
+            work_events_upserted=ing_res.work_events_upserted,
+            timesheets_upserted=ing_res.timesheets_upserted,
+            clauses_extracted=ing_res.clauses_extracted,
+            waivers_extracted=ing_res.waivers_extracted,
+            chatter_messages_upserted=ing_res.chatter_messages_upserted,
+            cursors=final_cursors,
+            diagnostics=ing_res.diagnostics,
+        )
