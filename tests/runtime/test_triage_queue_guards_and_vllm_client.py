@@ -895,7 +895,9 @@ def test_vllm_clients_ssrf_ipv6_uds_sun_path_tls_teardown_and_nonblocking_50ms_d
     ):
         with pytest.raises(VllmOriginSecurityError):
             VllmInferenceClient(
-                VllmConfig(base_url=bad_url, allowed_origins=frozenset({"https://vllm.internal:8000"}))
+                VllmConfig(
+                    base_url=bad_url, allowed_origins=frozenset({"https://vllm.internal:8000"})
+                )
             )
 
     with pytest.raises(VllmOriginSecurityError):
@@ -1169,3 +1171,132 @@ def test_runtime_pydantic_models_utc_normalization_and_validation() -> None:
 
     verdict = GoldfishVerdict(verdict="CHECK_REQUIRED", rationale="Mismatch")
     assert verdict.verdict == "CHECK_REQUIRED"
+
+    # Naive datetime rejected by UtcDatetime validator
+    with pytest.raises(ValidationError):
+        RunbookUpsertSpec(
+            external_runbook_ref="rb-naive",
+            title="Naive",
+            steps_md="Step 1",
+            valid_from=datetime(2026, 6, 1, 12, 0),
+        )
+
+
+def test_vllm_uds_lexical_lstat_and_malformed_payload_error_branches() -> None:
+    import graphlode.runtime as rt_mod
+
+    with pytest.raises(AttributeError):
+        _ = rt_mod.nonexistent_runtime_attr
+
+    with pytest.raises(ValueError):
+        VllmInferenceClient(
+            VllmConfig(
+                base_url="http://127.0.0.1:8000",
+                allowed_origins=frozenset({"http://127.0.0.1:8000"}),
+                max_response_bytes=16,
+            )
+        )
+
+    # Empty VllmConfig (neither uds_path nor base_url)
+    with pytest.raises(VllmOriginSecurityError):
+        VllmInferenceClient(VllmConfig())
+
+    # Relative, traversal, root-itself, symlinked root, regular-file leaf, missing socket
+    uds_root = Path(tempfile.mkdtemp(prefix="gl_v2_", dir="/tmp"))
+    sym_root = Path(f"{uds_root}_sym")
+    try:
+        os.symlink(uds_root, sym_root)
+        reg_file = uds_root / "regular.sock"
+        reg_file.write_text("not-a-socket", encoding="utf-8")
+
+        for bad_cfg in (
+            VllmConfig(uds_path=Path("relative.sock"), allowed_uds_root=uds_root),
+            VllmConfig(uds_path=Path("/tmp/../etc/passwd"), allowed_uds_root=uds_root),
+            VllmConfig(uds_path=uds_root, allowed_uds_root=uds_root),
+            VllmConfig(uds_path=sym_root / "v.sock", allowed_uds_root=sym_root),
+        ):
+            with pytest.raises(VllmOriginSecurityError):
+                VllmInferenceClient(bad_cfg)
+
+        # Missing UDS file & non-socket regular file fail during lstat connect
+        for bad_leaf in (uds_root / "missing.sock", reg_file):
+            cli_u = VllmEmbeddingProvider(VllmConfig(uds_path=bad_leaf, allowed_uds_root=uds_root))
+            with pytest.raises(VllmOriginSecurityError):
+                cli_u.embed_texts(["probe"])
+    finally:
+        sym_root.unlink(missing_ok=True)
+        shutil.rmtree(uds_root, ignore_errors=True)
+
+    # Empty DNS, OSError DNS (short & normal timeout), timeout_sec <= 0, embed_texts([])
+    def empty_dns(*_a: Any) -> list[Any]:
+        return []
+
+    def err_dns(*_a: Any) -> list[Any]:
+        raise OSError("nxdomain")
+    base_cfg = VllmConfig(
+        base_url="http://vllm.vlan.internal:8000",
+        allowed_origins=frozenset({"http://vllm.vlan.internal:8000"}),
+    )
+    assert VllmEmbeddingProvider(base_cfg, addrinfo_resolver=empty_dns).embed_texts([]) == []
+    with pytest.raises(VllmOriginSecurityError):
+        VllmEmbeddingProvider(base_cfg, addrinfo_resolver=empty_dns).embed_texts(["x"])
+    with pytest.raises(VllmTransportError):
+        VllmEmbeddingProvider(base_cfg, addrinfo_resolver=err_dns).embed_texts(
+            ["x"], timeout_sec=0.05
+        )
+    with pytest.raises(VllmTransportError):
+        VllmEmbeddingProvider(base_cfg, addrinfo_resolver=err_dns).embed_texts(
+            ["x"], timeout_sec=1.0
+        )
+    with pytest.raises(VllmTransportError):
+        VllmEmbeddingProvider(base_cfg).embed_texts(["x"], timeout_sec=0.0)
+
+    # Malformed response shapes on chat_json & embed_texts
+    bad_mode: dict[str, str] = {"m": "non_dict_top"}
+
+    class _BadShapeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            _ = (fmt, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            m = bad_mode["m"]
+            payload_map: dict[str, Any] = {
+                "non_dict_top": [1, 2, 3],
+                "no_choices": {"choices": []},
+                "no_msg": {"choices": [{"message": {"content": 123}}]},
+                "bad_inner_json": {"choices": [{"message": {"content": "not-json"}}]},
+                "non_dict_inner": {"choices": [{"message": {"content": "[1,2]"}}]},
+                "bad_emb_item": {"data": ["bad"]},
+                "bool_idx": {"data": [{"index": True, "embedding": [1.0] + [0.0] * 1023}]},
+                "gap_idx": {"data": [{"index": 5, "embedding": [1.0] + [0.0] * 1023}]},
+                "bool_val": {"data": [{"index": 0, "embedding": [True] + [0.0] * 1023}]},
+            }
+            raw_b = json.dumps(payload_map[m]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw_b)))
+            self.end_headers()
+            self.wfile.write(raw_b)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), _BadShapeHandler)
+    p = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        orig = f"http://127.0.0.1:{p}"
+        cfg = VllmConfig(base_url=orig, allowed_origins=frozenset({orig}))
+        c_chat = VllmInferenceClient(cfg)
+        c_emb = VllmEmbeddingProvider(cfg)
+        for m_name in ("non_dict_top", "no_choices", "no_msg", "bad_inner_json", "non_dict_inner"):
+            bad_mode["m"] = m_name
+            with pytest.raises(VllmTransportError):
+                c_chat.chat_json(system_prompt="s", user_prompt="u")
+        for m_name in ("bad_emb_item", "bool_idx", "gap_idx", "bool_val"):
+            bad_mode["m"] = m_name
+            with pytest.raises(VllmTransportError):
+                c_emb.embed_texts(["x"])
+    finally:
+        srv.shutdown()
+        srv.server_close()

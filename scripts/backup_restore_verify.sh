@@ -170,7 +170,7 @@ else:
     raise SystemExit("Source PostgreSQL failed to start")
 
 expected_count = len(discover_migrations())
-assert expected_count >= 6, f"Expected >= 6 migrations, discovered={expected_count}"
+assert expected_count >= 8, f"Expected >= 8 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
 assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
@@ -322,6 +322,23 @@ with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
             );
             """,
             (tid,),
+        )
+
+        # Seed triage_queue rows across all 3 queue_kinds in graphlode_ops
+        cur.execute(
+            """
+            INSERT INTO graphlode_ops.triage_queue (
+                tenant_id, queue_kind, status, idempotency_key,
+                event_id, agreement_id, rule_slug, proposed_payload
+            ) VALUES
+                (%s, 'P1_P2_DEFERRED_SETTLEMENT', 'OPEN', 'p1p2:tkt-1',
+                 %s, %s, NULL, '{"priority_level":"P2"}'::jsonb),
+                (%s, 'EGM_CHECK_REQUIRED', 'OPEN', 'egm:tkt-1',
+                 %s, %s, NULL, '{"reason":"critic_review"}'::jsonb),
+                (%s, 'HARNESS2_RULE_PROPOSAL', 'OPEN', 'h2:backup_goodwill_rule:v2',
+                 NULL, NULL, 'backup_goodwill_rule', '{"rule":{}}'::jsonb);
+            """,
+            (tid, evt_id, agr_id, tid, evt_id, agr_id, tid),
         )
 
         cur.execute(
@@ -488,6 +505,48 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
                 pass
             cur.execute("ROLLBACK TO SAVEPOINT sp_del_sc_bak; RELEASE SAVEPOINT sp_del_sc_bak;")
 
+            # Verify triage_queue rows & FORCE RLS isolation survived pg_restore
+            cur.execute(
+                """
+                SELECT queue_kind, status
+                  FROM graphlode_ops.triage_queue
+                 ORDER BY queue_kind ASC;
+                """
+            )
+            assert cur.fetchall() == [
+                ("EGM_CHECK_REQUIRED", "OPEN"),
+                ("HARNESS2_RULE_PROPOSAL", "OPEN"),
+                ("P1_P2_DEFERRED_SETTLEMENT", "OPEN"),
+            ]
+
+            # Verify GL007 trigger rejection on triage_queue survived pg_restore
+            cur.execute("SAVEPOINT sp_gl007_tq_bak;")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode_ops.triage_queue (
+                        tenant_id, queue_kind, idempotency_key, rule_slug, proposed_payload
+                    ) VALUES (
+                        'tenant_wrong_ctx', 'HARNESS2_RULE_PROPOSAL', 'h2:wrong',
+                        'wrong_rule', '{}'::jsonb
+                    );
+                    """
+                )
+                raise SystemExit("Expected GL007 trigger rejection on restored triage_queue")
+            except psycopg.Error as exc:
+                mapped_tq = map_psycopg_error(exc)
+                assert isinstance(mapped_tq, TenantContextError), f"Expected GL007, got {exc}"
+            cur.execute("ROLLBACK TO SAVEPOINT sp_gl007_tq_bak; RELEASE SAVEPOINT sp_gl007_tq_bak;")
+
+            # Verify DELETE privilege revocation on triage_queue for graphlode_app
+            cur.execute("SAVEPOINT sp_del_tq_bak;")
+            try:
+                cur.execute("DELETE FROM graphlode_ops.triage_queue;")
+                raise SystemExit("Expected InsufficientPrivilege on graphlode_app triage_queue DELETE")
+            except psycopg.errors.InsufficientPrivilege:
+                pass
+            cur.execute("ROLLBACK TO SAVEPOINT sp_del_tq_bak; RELEASE SAVEPOINT sp_del_tq_bak;")
+
             cur.execute(
                 """
                 SELECT external_entity_ref
@@ -590,6 +649,18 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
             """
         )
         cur.execute(
+            """
+            INSERT INTO graphlode_ops.triage_queue (
+                tenant_id, queue_kind, status, idempotency_key,
+                event_id, agreement_id, proposed_payload
+            ) VALUES (
+                'tenant_post_restore', 'EGM_CHECK_REQUIRED', 'OPEN', 'egm:post-1',
+                %s, %s, '{"reason":"post_restore_check"}'::jsonb
+            );
+            """,
+            (post_ev, post_agr),
+        )
+        cur.execute(
             "SELECT * FROM graphlode.exec_cypher('CREATE (w:Waiver {id: 1}) RETURN w.id');"
         )
         assert cur.fetchone() is not None
@@ -612,6 +683,14 @@ with psycopg.connect(ctrl_dsn, autocommit=False) as cc, cc.cursor() as ccur:
     except psycopg.errors.InsufficientPrivilege:
         pass
     ccur.execute("ROLLBACK TO SAVEPOINT sp_ctrl_sc_bak; RELEASE SAVEPOINT sp_ctrl_sc_bak;")
+
+    ccur.execute("SAVEPOINT sp_ctrl_tq_bak;")
+    try:
+        ccur.execute("SELECT count(*) FROM graphlode_ops.triage_queue;")
+        raise SystemExit("Expected InsufficientPrivilege on graphlode_control triage_queue")
+    except psycopg.errors.InsufficientPrivilege:
+        pass
+    ccur.execute("ROLLBACK TO SAVEPOINT sp_ctrl_tq_bak; RELEASE SAVEPOINT sp_ctrl_tq_bak;")
 
     ccur.execute("SELECT graphlode.deprovision_tenant_graph('tenant_post_restore');")
     cc.commit()

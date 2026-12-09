@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from graphlode.runtime.api import create_runtime_router
+
 from graphlode.runtime.egm_loop import (
     CriticBackend,
     DeterministicGoldfishCritic,
@@ -93,5 +98,14 @@ __all__ = [
     "VllmOriginSecurityError",
     "VllmTransportError",
     "compute_unsettled_by_engineer",
+    "create_runtime_router",
     "escape_untrusted_evidence",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "create_runtime_router":
+        from graphlode.runtime.api import create_runtime_router
+
+        return create_runtime_router
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

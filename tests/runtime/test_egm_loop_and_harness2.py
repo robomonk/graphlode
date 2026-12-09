@@ -1149,3 +1149,347 @@ def test_commit_phase_gl006_conflict_vllm_planner_error_max_attempts_batch_and_c
                 "DELETE FROM graphlode.capacity_allocations WHERE engineer_id = %s;",
                 (eng_id,),
             )
+
+
+def test_vllm_elephant_goldfish_happy_paths_waiver_hnsw_clause_and_harness2_edge_guards(
+    db_endpoints: DbEndpoints,
+    tmp_path: Path,
+) -> None:
+    tid = "tenant_egm_edges"
+    eng_id = "eng_egm_edges_1"
+    pool = ConnectionCheckoutPool(db_endpoints.app_dsn, min_size=1, max_size=3)
+    sink = TrajectorySink(tmp_path)
+    sbx = SandboxEngine(pool=pool, trajectory_sink=sink)
+
+    with (
+        psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
+        cconn.cursor() as ccur,
+    ):
+        seed_engineer(ccur, engineer_id=eng_id)
+
+    vllm_resp_mode: dict[str, Any] = {"mode": "planner_and_critic_ok"}
+
+    class _FullVllmHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            _ = (fmt, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            sys_txt = req["messages"][0]["content"]
+            if vllm_resp_mode["mode"] == "rule_diff_fail":
+                self.send_response(500)
+                self.end_headers()
+                return
+            if "Elephant Planner" in sys_txt:
+                obj: dict[str, Any] = {
+                    "sink_legs": [
+                        {
+                            "engineer_id": eng_id,
+                            "bucket": "COVERED_AYCE_DELIVERY",
+                            "hours": "2.00",
+                        }
+                    ],
+                    "note_body_md": "vLLM planned AYCE note",
+                    "syntax_grounding": "vLLM grounded",
+                }
+            else:
+                obj = {
+                    "verdict": "SUCCESS",
+                    "cited_entity_uids": [],
+                    "rationale": "vLLM Goldfish approved",
+                }
+            raw_b = json.dumps({"choices": [{"message": {"content": json.dumps(obj)}}]}).encode(
+                "utf-8"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw_b)))
+            self.end_headers()
+            self.wfile.write(raw_b)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), _FullVllmHandler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+
+    try:
+        vec_lit = "[" + ",".join(["1.0"] + ["0.0"] * 1023) + "]"
+        with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as aconn:
+            with aconn.cursor() as cur:
+                seed_tenant(cur, tenant_id=tid)
+                agr_id = seed_agreement(
+                    cur,
+                    tenant_id=tid,
+                    external_agreement_ref="AGR-EDGES-1",
+                    archetype="AYCE",
+                    ruleset_status="SDM_SIGNED_OFF",
+                )
+                # Seed 10 homogeneous hash-embedded clauses (exercises >8 HNSW top-8 selection +
+                # scope_exclusion keyword match + rate_overrides!)
+                for idx in range(10):
+                    c_uid = seed_domain_entity(
+                        cur,
+                        tenant_id=tid,
+                        entity_type="contract_clause",
+                        external_entity_ref=f"AGR-EDGES-1:cl:{idx}",
+                        valid_window="[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)",
+                    )
+                    cat = "scope_exclusion" if idx == 0 else "general"
+                    txt = (
+                        "Kubernetes cluster upgrade migration work is out-of-scope."
+                        if idx == 0
+                        else f"General boilerplate clause {idx}."
+                    )
+                    cur.execute(
+                        """
+                        UPDATE graphlode.domain_entities
+                           SET canonical_payload = %s::jsonb,
+                               embedding = %s::extensions.vector(1024)
+                         WHERE tenant_id = %s AND entity_uid = %s;
+                        """,
+                        (
+                            json.dumps(
+                                {
+                                    "external_agreement_ref": "AGR-EDGES-1",
+                                    "clause_code": f"9.{idx}",
+                                    "clause_category": cat,
+                                    "sanitized_text": txt,
+                                    "rate_overrides": {"STANDARD": "275.00"} if idx == 0 else {},
+                                    "embedding_model": "blake2b-hash-v1",
+                                }
+                            ),
+                            vec_lit,
+                            tid,
+                            c_uid,
+                        ),
+                    )
+                    if idx == 0:
+                        excl_clause_uid = c_uid
+
+                # Superseded clause + external waiver + valid internal waiver
+                sup_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="contract_clause",
+                    external_entity_ref="cl-superseded",
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode.domain_entities
+                       SET tx_superseded_at = now()
+                     WHERE tenant_id = %s AND entity_uid = %s;
+                    """,
+                    (tid, sup_uid),
+                )
+                ext_waiver_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="waiver",
+                    external_entity_ref="wv-ext-bad",
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode.domain_entities
+                       SET canonical_payload = '{"author_is_internal_staff": false}'::jsonb
+                     WHERE tenant_id = %s AND entity_uid = %s;
+                    """,
+                    (tid, ext_waiver_uid),
+                )
+                int_waiver_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="waiver",
+                    external_entity_ref="wv-int-ok",
+                    valid_window="[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)",
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode.domain_entities
+                       SET canonical_payload = %s::jsonb
+                     WHERE tenant_id = %s AND entity_uid = %s;
+                    """,
+                    (
+                        json.dumps(
+                            {
+                                "external_event_ref": "TKT-EDGES-WAIVER",
+                                "author_is_internal_staff": True,
+                                "sanitized_text": "Approved goodwill fee waiver.",
+                            }
+                        ),
+                        tid,
+                        int_waiver_uid,
+                    ),
+                )
+
+                ev_vllm = seed_work_event(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=agr_id,
+                    external_event_ref="TKT-EDGES-VLLM",
+                    priority_level="P3",
+                )
+                _seed_timesheet(
+                    cur,
+                    tenant_id=tid,
+                    event_id=ev_vllm,
+                    engineer_id=eng_id,
+                    hours="2.00",
+                    ext_ref="ts-edges-vllm",
+                )
+
+                ev_waiver = seed_work_event(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=agr_id,
+                    external_event_ref="TKT-EDGES-WAIVER",
+                    priority_level="P3",
+                )
+                _seed_timesheet(
+                    cur,
+                    tenant_id=tid,
+                    event_id=ev_waiver,
+                    engineer_id=eng_id,
+                    hours="1.50",
+                    ext_ref="ts-edges-wv",
+                )
+
+                ev_excl = seed_work_event(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=agr_id,
+                    external_event_ref="kubernetes-cluster-upgrade-migration",
+                    priority_level="P3",
+                )
+                _seed_timesheet(
+                    cur,
+                    tenant_id=tid,
+                    event_id=ev_excl,
+                    engineer_id=eng_id,
+                    hours="2.00",
+                    ext_ref="ts-edges-excl",
+                )
+            aconn.commit()
+
+        # 1. VllmElephantPlanner + VllmGoldfishCritic end-to-end COMMITTED happy path
+        orig = f"http://127.0.0.1:{port}"
+        v_cli = VllmInferenceClient(VllmConfig(base_url=orig, allowed_origins=frozenset({orig})))
+        v_critic = VllmGoldfishCritic(v_cli)
+        egm_vllm = EgmRuntimeEngine(
+            pool,
+            sandbox_engine=sbx,
+            trajectory_sink=sink,
+            planner=VllmElephantPlanner(v_cli),
+            critic=v_critic,
+        )
+        r_v = egm_vllm.triage_event(TriageEventRequest(tenant_id=tid, event_id=ev_vllm))
+        assert r_v.outcome == "COMMITTED"
+
+        # 2. DeterministicRulePlanner internal waiver path + AYCE scope_exclusion + rate_overrides
+        egm_det = EgmRuntimeEngine(pool, sandbox_engine=sbx, trajectory_sink=sink)
+        r_wv = egm_det.triage_event(TriageEventRequest(tenant_id=tid, event_id=ev_waiver))
+        assert r_wv.outcome == "COMMITTED"
+
+        r_ex = egm_det.triage_event(TriageEventRequest(tenant_id=tid, event_id=ev_excl))
+        assert r_ex.outcome == "COMMITTED"
+
+        # 3. Harness2Compiler remaining validation & VllmGoldfishCritic.verify_rule_diff branches
+        h2_vllm = Harness2Compiler(pool, critic=v_critic)
+        for bad_spec in (
+            CandidateRuleSpec(
+                rule_slug="bad_qbr_rc",
+                target_bucket="QBR_GOODWILL_LEDGER",
+                target_realization_class="HARD_EXTERNAL_CASH",
+                provenance_entity_uid=excl_clause_uid,
+            ),
+            CandidateRuleSpec(
+                rule_slug="bad_var_rc",
+                target_bucket="VARIATION_DRAFT_OR_APPROVED",
+                target_realization_class="QBR_GOODWILL_MEMO",
+                provenance_entity_uid=excl_clause_uid,
+            ),
+            CandidateRuleSpec(
+                rule_slug="missing_prov_var",
+                target_bucket="VARIATION_DRAFT_OR_APPROVED",
+                target_realization_class="HARD_EXTERNAL_CASH",
+                provenance_entity_uid=None,
+            ),
+            CandidateRuleSpec(
+                rule_slug="invalid_tstz_str",
+                valid_window="not-a-valid-range",
+                target_bucket="COVERED_AYCE_DELIVERY",
+            ),
+            CandidateRuleSpec(
+                rule_slug="empty_tstz_str",
+                valid_window="empty",
+                target_bucket="COVERED_AYCE_DELIVERY",
+            ),
+            CandidateRuleSpec(
+                rule_slug="unknown_prov_uid",
+                target_bucket="VARIATION_DRAFT_OR_APPROVED",
+                target_realization_class="HARD_EXTERNAL_CASH",
+                provenance_entity_uid=uuid4(),
+            ),
+            CandidateRuleSpec(
+                rule_slug="superseded_prov_uid",
+                target_bucket="VARIATION_DRAFT_OR_APPROVED",
+                target_realization_class="HARD_EXTERNAL_CASH",
+                provenance_entity_uid=sup_uid,
+            ),
+            CandidateRuleSpec(
+                rule_slug="ext_waiver_prov_uid",
+                target_bucket="QBR_GOODWILL_LEDGER",
+                target_realization_class="QBR_GOODWILL_MEMO",
+                provenance_entity_uid=ext_waiver_uid,
+            ),
+        ):
+            with pytest.raises(ValueError):
+                h2_vllm.compile_proposal(Harness2CompileRequest(tenant_id=tid, rule=bad_spec))
+
+        # VllmGoldfishCritic.verify_rule_diff SUCCESS + HTTP 500 fail-closed rejection
+        ok_h2_rule = CandidateRuleSpec(
+            rule_slug="vllm_diff_rule",
+            escalation_tiers=["L3"],
+            rate_tiers=["AFTER_HOURS"],
+            required_ci_tags=["ci:rare-99"],
+            external_source_models=["project.task"],
+            target_bucket="VARIATION_DRAFT_OR_APPROVED",
+            target_realization_class="INTERCEPTED_SALARIED_HOURS",
+            provenance_entity_uid=excl_clause_uid,
+            rule_payload={
+                "min_hours": "1.00",
+                "max_hours": "8.00",
+                "excluded_ci_tags": ["ci:dev"],
+                "agreement_archetypes": ["AYCE"],
+            },
+        )
+        c_ok = h2_vllm.compile_proposal(Harness2CompileRequest(tenant_id=tid, rule=ok_h2_rule))
+        assert c_ok.staged is True
+
+        vllm_resp_mode["mode"] = "rule_diff_fail"
+        c_fail = h2_vllm.compile_proposal(
+            Harness2CompileRequest(
+                tenant_id=tid,
+                rule=ok_h2_rule.model_copy(update={"rule_slug": "vllm_diff_fail_rule"}),
+            )
+        )
+        assert c_fail.staged is False
+        assert c_fail.rejection_reason is not None
+        assert "goldfish_check_required" in c_fail.rejection_reason
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        pool.close()
+        with (
+            psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
+            cconn.cursor() as ccur,
+        ):
+            ccur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
+        with (
+            psycopg.connect(db_endpoints.migrator_dsn, autocommit=True) as mconn,
+            mconn.cursor() as mcur,
+        ):
+            mcur.execute(
+                "DELETE FROM graphlode.capacity_allocations WHERE engineer_id = %s;",
+                (eng_id,),
+            )

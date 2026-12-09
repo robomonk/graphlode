@@ -60,6 +60,7 @@ services:
       GRAPHLODE_CONTROL_DSN: postgresql://graphlode_control:${GRAPHLODE_CONTROL_PASSWORD:-graphlode_dev_control_pw}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
       GRAPHLODE_RUNTIME_DIR: /var/lib/graphlode
       GRAPHLODE_OUTBOX_GRACE_SECONDS: ${GRAPHLODE_OUTBOX_GRACE_SECONDS:-60}
+      GRAPHLODE_INTERNAL_RPC_TOKEN: ${GRAPHLODE_INTERNAL_RPC_TOKEN:-}
     volumes:
       - graphlode_pgsock:/var/run/postgresql
       - graphlode_runtime_archive:/var/lib/graphlode
@@ -124,6 +125,13 @@ services:
       GRAPHLODE_ODOO_UID: ${GRAPHLODE_ODOO_UID:-}
       GRAPHLODE_ODOO_API_KEY: ${GRAPHLODE_ODOO_API_KEY:-}
       GRAPHLODE_ODOO_CA_BUNDLE: ${GRAPHLODE_ODOO_CA_BUNDLE:-}
+      GRAPHLODE_VLLM_ALLOWED_ORIGINS: ${GRAPHLODE_VLLM_ALLOWED_ORIGINS:-}
+      GRAPHLODE_VLLM_BASE_URL: ${GRAPHLODE_VLLM_BASE_URL:-}
+      GRAPHLODE_VLLM_UDS: ${GRAPHLODE_VLLM_UDS:-}
+      GRAPHLODE_VLLM_API_KEY: ${GRAPHLODE_VLLM_API_KEY:-}
+      GRAPHLODE_VLLM_CHAT_MODEL: ${GRAPHLODE_VLLM_CHAT_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}
+      GRAPHLODE_VLLM_EMBED_MODEL: ${GRAPHLODE_VLLM_EMBED_MODEL:-bge-m3}
+      GRAPHLODE_VLLM_CA_BUNDLE: ${GRAPHLODE_VLLM_CA_BUNDLE:-}
     volumes:
       - graphlode_runtime_vlan:/var/lib/graphlode
     command: ["python", "-m", "graphlode.sandbox.api", "--host", "0.0.0.0", "--port", "8000"]

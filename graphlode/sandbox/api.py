@@ -20,6 +20,7 @@ import psycopg
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from graphlode.db.errors import GraphlodeConstraintError, map_psycopg_error
 from graphlode.sandbox.engine import ConnectionCheckoutPool, SandboxEngine
@@ -263,6 +264,8 @@ def create_sandbox_router(
     *,
     pool: ConnectionCheckoutPool | Callable[[], ConnectionCheckoutPool],
     runtime_dir: Path,
+    trajectory_sink: TrajectorySink | None = None,
+    skill_store: SkillProjectionStore | None = None,
     default_grace_seconds: int = 60,
     outbox_transport: OutboxTransport | None = None,
     internal_rpc_token: str | None = None,
@@ -271,8 +274,8 @@ def create_sandbox_router(
     token_dep = _build_token_guard(internal_rpc_token)
     router = APIRouter(prefix="/rpc/v1/sandbox", dependencies=[Depends(token_dep)])
 
-    trajectory_sink = TrajectorySink(runtime_dir=runtime_dir)
-    skill_store = SkillProjectionStore(runtime_dir=runtime_dir)
+    resolved_sink = trajectory_sink or TrajectorySink(runtime_dir=runtime_dir)
+    resolved_skills = skill_store or SkillProjectionStore(runtime_dir=runtime_dir)
     transport = outbox_transport or LocalSpoolTransport(runtime_dir=runtime_dir)
     chain_memo = _ChainIntegrityMemo()
 
@@ -290,14 +293,14 @@ def create_sandbox_router(
             if cached is None:
                 eng = SandboxEngine(
                     pool=p_inst,
-                    trajectory_sink=trajectory_sink,
+                    trajectory_sink=resolved_sink,
                     default_grace_seconds=default_grace_seconds,
                 )
                 prb = BehavioralProbeRunner(pool=p_inst)
                 orc = RuleUndoOrchestrator(
                     pool=p_inst,
                     probe_runner=prb,
-                    skill_store=skill_store,
+                    skill_store=resolved_skills,
                 )
                 cached = (eng, prb, orc)
                 svc_cache[pid] = cached
@@ -315,6 +318,8 @@ def create_sandbox_router(
             return runner.run_probe(request)
         except GraphlodeConstraintError as exc:
             return _constraint_error_json(exc)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @router.post("/rules/promote", response_model=RulePromoteResponse)
     def post_promote_rule(
@@ -325,6 +330,8 @@ def create_sandbox_router(
             return orchestrator.promote_rule(request)
         except GraphlodeConstraintError as exc:
             return _constraint_error_json(exc)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @router.post("/undo", response_model=UndoResponse)
     def post_undo(request: UndoRequest) -> UndoResponse | JSONResponse:
@@ -376,6 +383,8 @@ def create_sandbox_app(
     pool_max_size: int = 8,
     outbox_transport: OutboxTransport | None = None,
     odoo_client: Any | None = None,
+    vllm_client: Any | None = None,
+    embedding_provider: Any | None = None,
     internal_rpc_token: str | None = None,
 ) -> FastAPI:
     """Create standalone FastAPI application with LifoQueue pool lifespan and skill heal."""
@@ -384,6 +393,12 @@ def create_sandbox_app(
         ExternalOdooRpcTransport,
         OdooRpcClient,
         OdooRpcConfig,
+    )
+    from graphlode.runtime.api import create_runtime_router
+    from graphlode.runtime.vllm_client import (
+        VllmConfig,
+        VllmEmbeddingProvider,
+        VllmInferenceClient,
     )
 
     resolved_dsn = (app_dsn or os.environ.get("GRAPHLODE_APP_DSN", "")).strip()
@@ -441,7 +456,18 @@ def create_sandbox_app(
 
     pool_holder: dict[str, ConnectionCheckoutPool] = {}
     pool_lock = threading.Lock()
+    trajectory_sink = TrajectorySink(runtime_dir=resolved_dir)
     skill_store = SkillProjectionStore(runtime_dir=resolved_dir)
+
+    resolved_vllm_client = vllm_client
+    resolved_embedder = embedding_provider
+    if resolved_vllm_client is None or resolved_embedder is None:
+        env_vllm_cfg = VllmConfig.from_env(runtime_dir=resolved_dir)
+        if env_vllm_cfg is not None:
+            if resolved_vllm_client is None:
+                resolved_vllm_client = VllmInferenceClient(env_vllm_cfg)
+            if resolved_embedder is None:
+                resolved_embedder = VllmEmbeddingProvider(env_vllm_cfg)
 
     def _ensure_pool() -> ConnectionCheckoutPool:
         with pool_lock:
@@ -487,6 +513,8 @@ def create_sandbox_app(
         create_sandbox_router(
             pool=_ensure_pool,
             runtime_dir=resolved_dir,
+            trajectory_sink=trajectory_sink,
+            skill_store=skill_store,
             default_grace_seconds=resolved_grace,
             outbox_transport=resolved_transport,
             internal_rpc_token=resolved_token,
@@ -498,6 +526,19 @@ def create_sandbox_app(
             control_dsn=resolved_control_dsn,
             runtime_dir=resolved_dir,
             odoo_client=resolved_odoo_client,
+            embedding_provider=resolved_embedder,
+            internal_rpc_token=resolved_token,
+        )
+    )
+    app.include_router(
+        create_runtime_router(
+            pool=_ensure_pool,
+            runtime_dir=resolved_dir,
+            trajectory_sink=trajectory_sink,
+            skill_store=skill_store,
+            default_grace_seconds=resolved_grace,
+            embedding_provider=resolved_embedder,
+            vllm_client=resolved_vllm_client,
             internal_rpc_token=resolved_token,
         )
     )
