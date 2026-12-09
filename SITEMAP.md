@@ -11,8 +11,9 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - `docs/designs/02_savepoint_sandbox_and_undo_concepts_brief.md` — Phase-2 EGM Brainstorm Concepts Brief (Draft v0.1) for Savepoint Sandbox, Behavioral-Contrast Probe, 60-Second Undo & `mail.mt_note` Outbox.
   - `docs/designs/02_savepoint_sandbox_and_undo.md` — Approved & Implemented (`cb08e80..7fa0bcb`) EGM Specification for Speculative Savepoint Sandbox, Cumulative 50-Ticket Probe, 60-Second Undo & `mail.mt_note` Outbox.
   - `docs/designs/03_odoo_adapter_and_scrubber_concepts_brief.md` — Phase-3 EGM Brainstorm Concepts Brief for External-Odoo & Archive Adapters, Bilingual MSA Parser, PII Scrubber & Planted-Oracle Parity.
-  - `docs/designs/03_odoo_adapter_and_scrubber.md` — Approved EGM Specification for Hexagonal External-Odoo & Archive Adapters, Bilingual MSA Parser, `graphlode_scrub.py` & 300-Ticket Planted-Oracle Parity.
-  - `docs/designs/04_runtime_egm_and_fast_cards.md` — *(Planned)*
+  - `docs/designs/03_odoo_adapter_and_scrubber.md` — Approved & Implemented (`2573dd9..9a87fcb`) EGM Specification for Hexagonal External-Odoo & Archive Adapters, Bilingual MSA Parser, `graphlode_scrub.py` & 300-Ticket Planted-Oracle Parity.
+  - `docs/designs/04_runtime_egm_and_fast_cards_concepts_brief.md` — Phase-4 EGM Brainstorm Concepts Brief for Sub-150ms P1/P2 Fast Runbook Cards, Runtime Elephant-Goldfish Loop & 2-Layer `Harness²` Compiler.
+  - `docs/designs/04_runtime_egm_and_fast_cards.md` — Approved EGM Specification for Sub-150ms Chat-Free P1/P2 Fast Runbook Cards, Zero-Lock Elephant-Goldfish Runtime, 2-Layer `Harness²` Compiler & `graphlode_ops.triage_queue`.
   - `docs/designs/05_workbench_and_dual_scorecard.md` — *(Planned)*
 
 ## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
