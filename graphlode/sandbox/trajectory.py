@@ -155,11 +155,12 @@ class TrajectorySink:
 
 
 def purge_tenant_runtime_artifacts(runtime_dir: Path, tenant_id: str) -> None:
-    """Erase trajectories, outbox_spool, and skills directories for an offboarded tenant."""
+    """Erase trajectories, outbox_spool, staging_archives, and skills for an offboarded tenant."""
     tid = validate_tenant_slug(tenant_id)
     targets = (
         runtime_dir / ".graphlode" / "runtime" / "trajectories" / tid,
         runtime_dir / ".graphlode" / "runtime" / "outbox_spool" / tid,
+        runtime_dir / ".graphlode" / "runtime" / "staging_archives" / tid,
         runtime_dir / ".graphlode" / "skills" / tid,
     )
     for path in targets:

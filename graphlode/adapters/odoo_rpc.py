@@ -634,6 +634,25 @@ class ExternalOdooAdapter:
             )
         return engineers
 
+    def _ensure_staff_roster_cache(self) -> None:
+        if self._staff_partner_to_emp:
+            return
+        rows = self._client.call_model(
+            "hr.employee",
+            "search_read",
+            domain=[],
+            fields=["id", "engineer_slug", "user_partner_id", "work_contact_id"],
+            order="id asc",
+            context={"active_test": False},
+        )
+        for raw in rows if isinstance(rows, list) else []:
+            ext_ref = str(raw["id"])
+            base_slug = str(raw.get("engineer_slug") or f"eng_odoo_{ext_ref}")
+            self._emp_ref_to_eng_id.setdefault(ext_ref, self._prefixed_slug(base_slug))
+            partner_ref = _m2o_id(raw.get("user_partner_id")) or _m2o_id(raw.get("work_contact_id"))
+            if partner_ref is not None:
+                self._staff_partner_to_emp[partner_ref] = ext_ref
+
     def fetch_tenant_delta(
         self,
         tenant_id: str,
@@ -642,6 +661,7 @@ class ExternalOdooAdapter:
         studio_mappings: Mapping[str, StudioMappingSpec] | None = None,
         page_size: int = 200,
     ) -> CanonicalIngestionBundle:
+        self._ensure_staff_roster_cache()
         cursors_map = dict(existing_cursors or {})
         mappings_map = dict(studio_mappings or {})
         diagnostics: list[IngestionDiagnostic] = []

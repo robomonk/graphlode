@@ -94,7 +94,8 @@ class _ChainIntegrityMemo:
             )
 
 
-def _constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
+def constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
+    """Serialize a typed GL001-GL009 exception into a standard HTTP 400 JSONResponse."""
     return JSONResponse(
         status_code=400,
         content={
@@ -104,7 +105,11 @@ def _constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
     )
 
 
-def _build_token_guard(expected_token: str | None) -> Callable[..., None]:
+_constraint_error_json = constraint_error_json
+
+
+def build_internal_token_guard(expected_token: str | None) -> Callable[..., None]:
+    """Build a constant-time X-Graphlode-Internal-Token FastAPI dependency."""
     normalized = expected_token.strip() if expected_token else ""
 
     def _verify_internal_token(
@@ -120,6 +125,9 @@ def _build_token_guard(expected_token: str | None) -> Callable[..., None]:
             )
 
     return _verify_internal_token
+
+
+_build_token_guard = build_internal_token_guard
 
 
 def _query_health(
@@ -361,18 +369,32 @@ def create_sandbox_router(
 def create_sandbox_app(
     *,
     app_dsn: str | None = None,
+    control_dsn: str | None = None,
     runtime_dir: Path | None = None,
     default_grace_seconds: int | None = None,
     pool_min_size: int = 2,
     pool_max_size: int = 8,
     outbox_transport: OutboxTransport | None = None,
+    odoo_client: Any | None = None,
     internal_rpc_token: str | None = None,
 ) -> FastAPI:
     """Create standalone FastAPI application with LifoQueue pool lifespan and skill heal."""
+    from graphlode.adapters.api import create_ingest_router
+    from graphlode.adapters.odoo_rpc import (
+        ExternalOdooRpcTransport,
+        OdooRpcClient,
+        OdooRpcConfig,
+    )
+
     resolved_dsn = (app_dsn or os.environ.get("GRAPHLODE_APP_DSN", "")).strip()
     if not resolved_dsn:
         raise ValueError("GRAPHLODE_APP_DSN is required to initialize sandbox app")
 
+    resolved_control_dsn = (
+        control_dsn
+        if control_dsn is not None
+        else (os.environ.get("GRAPHLODE_CONTROL_DSN", "").strip() or None)
+    )
     resolved_dir = runtime_dir or Path(
         os.environ.get("GRAPHLODE_RUNTIME_DIR", "/var/lib/graphlode")
     )
@@ -385,6 +407,36 @@ def create_sandbox_app(
         internal_rpc_token
         if internal_rpc_token is not None
         else os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip() or None
+    )
+
+    resolved_odoo_client: OdooRpcClient | None = odoo_client
+    if resolved_odoo_client is None:
+        env_odoo_url = os.environ.get("GRAPHLODE_ODOO_BASE_URL", "").strip()
+        if env_odoo_url:
+            raw_origins = os.environ.get("GRAPHLODE_ODOO_ALLOWED_ORIGINS", "")
+            origins = frozenset(
+                part.strip() for part in raw_origins.split(",") if part.strip()
+            )
+            proto_raw = os.environ.get("GRAPHLODE_ODOO_PROTOCOL", "json2").strip().lower()
+            proto = "jsonrpc" if proto_raw == "jsonrpc" else "json2"
+            uid_raw = os.environ.get("GRAPHLODE_ODOO_UID", "").strip()
+            ca_raw = os.environ.get("GRAPHLODE_ODOO_CA_BUNDLE", "").strip()
+            resolved_odoo_client = OdooRpcClient(
+                OdooRpcConfig(
+                    base_url=env_odoo_url,
+                    allowed_origins=origins,
+                    api_key=os.environ.get("GRAPHLODE_ODOO_API_KEY", ""),
+                    protocol=proto,  # type: ignore[arg-type]
+                    db_name=os.environ.get("GRAPHLODE_ODOO_DB", "").strip() or None,
+                    uid=int(uid_raw) if uid_raw else None,
+                    ca_bundle_path=Path(ca_raw) if ca_raw else None,
+                )
+            )
+
+    resolved_transport: OutboxTransport = outbox_transport or (
+        ExternalOdooRpcTransport(resolved_odoo_client)
+        if resolved_odoo_client is not None
+        else LocalSpoolTransport(runtime_dir=resolved_dir)
     )
 
     pool_holder: dict[str, ConnectionCheckoutPool] = {}
@@ -436,7 +488,16 @@ def create_sandbox_app(
             pool=_ensure_pool,
             runtime_dir=resolved_dir,
             default_grace_seconds=resolved_grace,
-            outbox_transport=outbox_transport,
+            outbox_transport=resolved_transport,
+            internal_rpc_token=resolved_token,
+        )
+    )
+    app.include_router(
+        create_ingest_router(
+            pool=_ensure_pool,
+            control_dsn=resolved_control_dsn,
+            runtime_dir=resolved_dir,
+            odoo_client=resolved_odoo_client,
             internal_rpc_token=resolved_token,
         )
     )

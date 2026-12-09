@@ -310,6 +310,20 @@ with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
             ),
         )
 
+        # Seed sync_cursors row in graphlode_ops
+        cur.execute(
+            """
+            INSERT INTO graphlode_ops.sync_cursors (
+                tenant_id, external_system, source_model,
+                last_write_date, last_external_id, synced_count
+            ) VALUES (
+                %s, 'odoo_ext', 'helpdesk.ticket',
+                '2026-06-15T10:20:30Z', '105', 4
+            );
+            """,
+            (tid,),
+        )
+
         cur.execute(
             """
             SELECT * FROM graphlode.exec_cypher(
@@ -373,7 +387,7 @@ import json
 import sys
 from pathlib import Path
 import psycopg
-from graphlode.db.errors import PublicChatterLeakError, map_psycopg_error
+from graphlode.db.errors import PublicChatterLeakError, TenantContextError, map_psycopg_error
 from graphlode.sandbox.skill_store import SkillProjectionStore
 
 sock, app_pw, ctrl_pw, blank_skills_dir = sys.argv[1:5]
@@ -435,6 +449,44 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
             # Verify probe_candidate_batches EXECUTE accepted for graphlode_app
             cur.execute("SELECT * FROM graphlode_ops.probe_candidate_batches('[]'::jsonb);")
             assert cur.fetchall() == []
+
+            # Verify sync_cursors rows & FORCE RLS isolation survived pg_restore
+            cur.execute(
+                """
+                SELECT source_model, last_external_id, synced_count
+                  FROM graphlode_ops.sync_cursors;
+                """
+            )
+            assert cur.fetchall() == [("helpdesk.ticket", "105", 4)]
+
+            # Verify GL007 trigger rejection on sync_cursors survived pg_restore
+            cur.execute("SAVEPOINT sp_gl007_sc_bak;")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode_ops.sync_cursors (
+                        tenant_id, external_system, source_model,
+                        last_write_date, last_external_id, synced_count
+                    ) VALUES (
+                        'tenant_wrong_ctx', 'odoo_ext', 'sale.order',
+                        '2026-06-15T10:00:00Z', '1', 1
+                    );
+                    """
+                )
+                raise SystemExit("Expected GL007 trigger rejection on restored sync_cursors")
+            except psycopg.Error as exc:
+                mapped_sc = map_psycopg_error(exc)
+                assert isinstance(mapped_sc, TenantContextError), f"Expected GL007, got {exc}"
+            cur.execute("ROLLBACK TO SAVEPOINT sp_gl007_sc_bak; RELEASE SAVEPOINT sp_gl007_sc_bak;")
+
+            # Verify DELETE privilege revocation on sync_cursors for graphlode_app
+            cur.execute("SAVEPOINT sp_del_sc_bak;")
+            try:
+                cur.execute("DELETE FROM graphlode_ops.sync_cursors;")
+                raise SystemExit("Expected InsufficientPrivilege on graphlode_app sync_cursors DELETE")
+            except psycopg.errors.InsufficientPrivilege:
+                pass
+            cur.execute("ROLLBACK TO SAVEPOINT sp_del_sc_bak; RELEASE SAVEPOINT sp_del_sc_bak;")
 
             cur.execute(
                 """
@@ -527,6 +579,17 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
             (post_ev, post_agr),
         )
         cur.execute(
+            """
+            INSERT INTO graphlode_ops.sync_cursors (
+                tenant_id, external_system, source_model,
+                last_write_date, last_external_id, synced_count
+            ) VALUES (
+                'tenant_post_restore', 'odoo_ext', 'helpdesk.ticket',
+                '2026-06-01T00:00:00Z', '12', 1
+            );
+            """
+        )
+        cur.execute(
             "SELECT * FROM graphlode.exec_cypher('CREATE (w:Waiver {id: 1}) RETURN w.id');"
         )
         assert cur.fetchone() is not None
@@ -541,6 +604,14 @@ with psycopg.connect(ctrl_dsn, autocommit=False) as cc, cc.cursor() as ccur:
     except psycopg.errors.InsufficientPrivilege:
         pass
     ccur.execute("ROLLBACK TO SAVEPOINT sp_ctrl_probe; RELEASE SAVEPOINT sp_ctrl_probe;")
+
+    ccur.execute("SAVEPOINT sp_ctrl_sc_bak;")
+    try:
+        ccur.execute("SELECT count(*) FROM graphlode_ops.sync_cursors;")
+        raise SystemExit("Expected InsufficientPrivilege on graphlode_control sync_cursors")
+    except psycopg.errors.InsufficientPrivilege:
+        pass
+    ccur.execute("ROLLBACK TO SAVEPOINT sp_ctrl_sc_bak; RELEASE SAVEPOINT sp_ctrl_sc_bak;")
 
     ccur.execute("SELECT graphlode.deprovision_tenant_graph('tenant_post_restore');")
     cc.commit()

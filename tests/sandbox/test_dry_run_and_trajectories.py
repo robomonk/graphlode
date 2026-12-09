@@ -506,7 +506,7 @@ def test_pinned_connection_dry_run_p95_latency_and_trajectory_rotation_and_purge
         for fpath in files:
             assert stat.S_IMODE(fpath.stat().st_mode) == 0o600
 
-        # Seed sibling tenant files + spool + skills, then verify purge_tenant_runtime_artifacts
+        # Seed sibling tenant files + spool + skills + staging_archives, then verify purge
         for slug in (tid, tid_other):
             (tmp_path / ".graphlode" / "runtime" / "outbox_spool" / slug).mkdir(
                 parents=True, exist_ok=True
@@ -515,12 +515,19 @@ def test_pinned_connection_dry_run_p95_latency_and_trajectory_rotation_and_purge
             (tmp_path / ".graphlode" / "runtime" / "trajectories" / slug).mkdir(
                 parents=True, exist_ok=True
             )
+            stage_dir = tmp_path / ".graphlode" / "runtime" / "staging_archives" / slug
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            (stage_dir / "pov.zip").write_bytes(b"PK\x05\x06" + (b"\x00" * 18))
 
         purge_tenant_runtime_artifacts(tmp_path, tid)
         assert not (tmp_path / ".graphlode" / "runtime" / "trajectories" / tid).exists()
         assert not (tmp_path / ".graphlode" / "runtime" / "outbox_spool" / tid).exists()
         assert not (tmp_path / ".graphlode" / "skills" / tid).exists()
+        assert not (tmp_path / ".graphlode" / "runtime" / "staging_archives" / tid).exists()
         assert (tmp_path / ".graphlode" / "skills" / tid_other).exists()
+        assert (
+            tmp_path / ".graphlode" / "runtime" / "staging_archives" / tid_other / "pov.zip"
+        ).exists()
     finally:
         with (
             psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
