@@ -13,8 +13,9 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - `docs/designs/03_odoo_adapter_and_scrubber_concepts_brief.md` — Phase-3 EGM Brainstorm Concepts Brief for External-Odoo & Archive Adapters, Bilingual MSA Parser, PII Scrubber & Planted-Oracle Parity.
   - `docs/designs/03_odoo_adapter_and_scrubber.md` — Approved & Implemented (`2573dd9..9a87fcb`) EGM Specification for Hexagonal External-Odoo & Archive Adapters, Bilingual MSA Parser, `graphlode_scrub.py` & 300-Ticket Planted-Oracle Parity.
   - `docs/designs/04_runtime_egm_and_fast_cards_concepts_brief.md` — Phase-4 EGM Brainstorm Concepts Brief for Sub-150ms P1/P2 Fast Runbook Cards, Runtime Elephant-Goldfish Loop & 2-Layer `Harness²` Compiler.
-  - `docs/designs/04_runtime_egm_and_fast_cards.md` — Approved EGM Specification for Sub-150ms Chat-Free P1/P2 Fast Runbook Cards, Zero-Lock Elephant-Goldfish Runtime, 2-Layer `Harness²` Compiler & `graphlode_ops.triage_queue`.
-  - `docs/designs/05_workbench_and_dual_scorecard.md` — *(Planned)*
+  - `docs/designs/04_runtime_egm_and_fast_cards.md` — Approved & Implemented (`70ad09d..531357e`) EGM Specification for Sub-150ms Chat-Free P1/P2 Fast Runbook Cards, Zero-Lock Elephant-Goldfish Runtime, 2-Layer `Harness²` Compiler & `graphlode_ops.triage_queue`.
+  - `docs/designs/05_workbench_and_dual_scorecard_concepts_brief.md` — Phase-5 EGM Brainstorm Concepts Brief for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery.
+  - `docs/designs/05_workbench_and_dual_scorecard.md` — Approved EGM Specification for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`5 / 24` SBOM preserved).
 
 ## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
 - `founder/CONTEXT.md` & `founder/idea.md` — Scrubbed v4.2 business context and product definition.
