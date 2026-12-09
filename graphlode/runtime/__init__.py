@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from graphlode.runtime.fast_cards import FastCardService
 from graphlode.runtime.models import (
     ClearedResponderSummary,
     ElephantProposal,
@@ -44,6 +45,7 @@ __all__ = [
     "FastCardRequest",
     "FastCardResponse",
     "FastCardRetrievalMode",
+    "FastCardService",
     "GoldfishVerdict",
     "Harness2CompileRequest",
     "Harness2CompileResponse",
