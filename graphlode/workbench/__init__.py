@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from graphlode.workbench.discovery import ProcessDiscoveryMiner
 from graphlode.workbench.models import (
     AgreementEhrSummary,
     AgreementSignOffRequest,
@@ -57,6 +58,7 @@ __all__ = [
     "OnboardingRunbookSummary",
     "OnboardingStateResponse",
     "OnboardingWaiverSummary",
+    "ProcessDiscoveryMiner",
     "ProcessDiscoveryRequest",
     "ProcessDiscoveryResponse",
     "QbrAuditPackResponse",
