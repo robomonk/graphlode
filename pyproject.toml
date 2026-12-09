@@ -13,6 +13,7 @@ dependencies = [
     "pydantic==2.14.4",
     "fastapi==0.165.2",
     "uvicorn==0.56.0",
+    "pypdf==7.3.1",
 ]
 
 [project.optional-dependencies]
@@ -50,7 +51,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["graphlode.db", "graphlode.sandbox"]
+source = ["graphlode.db", "graphlode.sandbox", "graphlode.adapters"]
 data_file = "artifacts/.coverage"
 
 [tool.coverage.report]
