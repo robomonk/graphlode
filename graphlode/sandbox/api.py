@@ -400,6 +400,7 @@ def create_sandbox_app(
         VllmEmbeddingProvider,
         VllmInferenceClient,
     )
+    from graphlode.workbench.api import create_workbench_router
 
     resolved_dsn = (app_dsn or os.environ.get("GRAPHLODE_APP_DSN", "")).strip()
     if not resolved_dsn:
@@ -509,6 +510,11 @@ def create_sandbox_app(
         version="0.2.0",
         lifespan=_lifespan,
     )
+
+    @app.get("/healthz")
+    def get_healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
     app.include_router(
         create_sandbox_router(
             pool=_ensure_pool,
@@ -537,6 +543,19 @@ def create_sandbox_app(
             trajectory_sink=trajectory_sink,
             skill_store=skill_store,
             default_grace_seconds=resolved_grace,
+            embedding_provider=resolved_embedder,
+            vllm_client=resolved_vllm_client,
+            internal_rpc_token=resolved_token,
+        )
+    )
+    app.include_router(
+        create_workbench_router(
+            pool=_ensure_pool,
+            runtime_dir=resolved_dir,
+            trajectory_sink=trajectory_sink,
+            skill_store=skill_store,
+            default_grace_seconds=resolved_grace,
+            outbox_transport=resolved_transport,
             embedding_provider=resolved_embedder,
             vllm_client=resolved_vllm_client,
             internal_rpc_token=resolved_token,

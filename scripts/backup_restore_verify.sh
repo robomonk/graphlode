@@ -170,7 +170,7 @@ else:
     raise SystemExit("Source PostgreSQL failed to start")
 
 expected_count = len(discover_migrations())
-assert expected_count >= 8, f"Expected >= 8 migrations, discovered={expected_count}"
+assert expected_count >= 9, f"Expected >= 9 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
 assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
@@ -413,6 +413,39 @@ ctrl_dsn = f"postgresql://graphlode_control:{ctrl_pw}@/graphlode?host={sock}"
 vec_lit = "[" + ",".join(["0.500000"] + ["0.001000"] * 1023) + "]"
 
 skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
+
+# Verify 0009 list_tenant_directory() ACLs & FORCE RLS non-bypass before tenant_id GUC is bound
+with psycopg.connect(app_dsn, autocommit=False) as dir_ac, dir_ac.cursor() as dcur:
+    dcur.execute(
+        """
+        SELECT tenant_id,
+               unsigned_agreements_count,
+               open_triage_count,
+               pending_outbox_count,
+               active_diagnostics_count
+          FROM graphlode_ops.list_tenant_directory();
+        """
+    )
+    dir_rows = dcur.fetchall()
+    assert [r[0] for r in dir_rows] == ["tenant_bak_au", "tenant_bak_sa"], (
+        f"Unexpected restored directory rows: {dir_rows}"
+    )
+    for drow in dir_rows:
+        assert all(isinstance(v, int) and v >= 0 for v in drow[1:]), (
+            f"Invalid directory badge counts: {drow}"
+        )
+    dcur.execute("SET LOCAL graphlode.directory_lookup = '1';")
+    dcur.execute("SELECT count(*) FROM graphlode.tenants;")
+    assert dcur.fetchone() == (0,), "graphlode_app bypassed FORCE RLS via manual directory_lookup!"
+    dir_ac.rollback()
+
+with psycopg.connect(ctrl_dsn, autocommit=False) as ctrl_dir_c, ctrl_dir_c.cursor() as cdcur:
+    try:
+        cdcur.execute("SELECT * FROM graphlode_ops.list_tenant_directory();")
+        raise SystemExit("Expected graphlode_control EXECUTE denial on list_tenant_directory()")
+    except psycopg.errors.InsufficientPrivilege:
+        pass
+    ctrl_dir_c.rollback()
 
 with psycopg.connect(app_dsn, autocommit=False) as ac:
     with ac.cursor() as cur:
