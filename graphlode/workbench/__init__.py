@@ -36,6 +36,7 @@ from graphlode.workbench.models import (
     WorkbenchUndoRequest,
 )
 from graphlode.workbench.scorecard import ScorecardService
+from graphlode.workbench.service import WorkbenchService
 
 __all__ = [
     "AgreementEhrSummary",
@@ -67,6 +68,7 @@ __all__ = [
     "TriageWorkbenchStateResponse",
     "UndoableRuleSummary",
     "VolumeSpikeStatus",
+    "WorkbenchService",
     "WorkbenchSessionLoginRequest",
     "WorkbenchSessionResponse",
     "WorkbenchUndoRequest",

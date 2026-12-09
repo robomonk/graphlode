@@ -773,3 +773,13 @@ def create_runtime_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     return router
+
+
+list_triage_queue = _list_triage_queue
+resolve_triage_item = _resolve_triage_item
+
+__all__ = [
+    "create_runtime_router",
+    "list_triage_queue",
+    "resolve_triage_item",
+]
