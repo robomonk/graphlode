@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
+from graphlode.runtime.egm_loop import (
+    CriticBackend,
+    DeterministicGoldfishCritic,
+    DeterministicRulePlanner,
+    EgmRuntimeEngine,
+    PlannerBackend,
+    VllmElephantPlanner,
+    VllmGoldfishCritic,
+    compute_unsettled_by_engineer,
+    escape_untrusted_evidence,
+)
 from graphlode.runtime.fast_cards import FastCardService
+from graphlode.runtime.harness2 import Harness2Compiler
 from graphlode.runtime.models import (
     ClearedResponderSummary,
     ElephantProposal,
@@ -41,6 +53,10 @@ from graphlode.runtime.vllm_client import (
 
 __all__ = [
     "ClearedResponderSummary",
+    "CriticBackend",
+    "DeterministicGoldfishCritic",
+    "DeterministicRulePlanner",
+    "EgmRuntimeEngine",
     "ElephantProposal",
     "FastCardRequest",
     "FastCardResponse",
@@ -49,7 +65,9 @@ __all__ = [
     "GoldfishVerdict",
     "Harness2CompileRequest",
     "Harness2CompileResponse",
+    "Harness2Compiler",
     "MatchedRunbookSummary",
+    "PlannerBackend",
     "ProposedSinkLegSpec",
     "RunbookBatchUpsertRequest",
     "RunbookBatchUpsertResponse",
@@ -68,8 +86,12 @@ __all__ = [
     "TriageResolveRequest",
     "TriageResolveResponse",
     "VllmConfig",
+    "VllmElephantPlanner",
     "VllmEmbeddingProvider",
+    "VllmGoldfishCritic",
     "VllmInferenceClient",
     "VllmOriginSecurityError",
     "VllmTransportError",
+    "compute_unsettled_by_engineer",
+    "escape_untrusted_evidence",
 ]
