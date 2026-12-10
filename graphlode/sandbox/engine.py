@@ -345,6 +345,7 @@ class SandboxEngine:
                 )
                 cur.execute("SAVEPOINT sp_branch;")
                 savepoint_opened = True
+                cur.execute("SET CONSTRAINTS ALL DEFERRED;")
 
                 if (
                     request.commit

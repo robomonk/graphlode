@@ -187,7 +187,7 @@ else:
     raise SystemExit("Source PostgreSQL failed to start")
 
 expected_count = len(discover_migrations())
-assert expected_count >= 10, f"Expected >= 10 migrations, discovered={expected_count}"
+assert expected_count >= 11, f"Expected >= 11 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
 assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
@@ -368,7 +368,7 @@ with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
             (json.dumps({"ref": f"evt-{tid}", "code": f"cl-{tid}"}),),
         )
         assert cur.fetchone() is not None
-    ac.commit()
+        ac.commit()
 PY
 
     echo "[3/5] Dumping roles and pg_dump --format=custom snapshot..."
@@ -439,7 +439,7 @@ vec_lit = "[" + ",".join(["0.500000"] + ["0.001000"] * 1023) + "]"
 with psycopg.connect(mig_dsn, autocommit=True) as mc, mc.cursor() as mcur:
     mcur.execute("SELECT count(*) FROM graphlode.schema_migrations;")
     mig_cnt = int(mcur.fetchone()[0])
-    assert mig_cnt >= 10, f"Expected >= 10 restored schema_migrations rows, got {mig_cnt}"
+    assert mig_cnt >= 11, f"Expected >= 11 restored schema_migrations rows, got {mig_cnt}"
 
 skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
 
@@ -525,39 +525,45 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
                 pass
             cur.execute("ROLLBACK TO SAVEPOINT sp_del_bak; RELEASE SAVEPOINT sp_del_bak;")
 
-            # Verify 0010 GL005 server-authoritative economic_value trigger survived pg_restore
+            # Verify 0010/0011 GL005 economic_value trigger survived pg_restore (both DEFERRED and pre-INSERT IMMEDIATE)
             cur.execute(
                 "SELECT entity_uid FROM graphlode.domain_entities "
                 "WHERE entity_type = 'contract_clause' AND tx_superseded_at IS NULL LIMIT 1;"
             )
             cl_uid_bak = cur.fetchone()[0]
-            fab_batch = uuid.uuid4()
-            cur.execute("SAVEPOINT sp_gl005_rate_bak;")
-            try:
+            for imm_before in (False, True):
+                fab_batch = uuid.uuid4()
+                cur.execute("SAVEPOINT sp_gl005_rate_bak;")
+                try:
+                    if imm_before:
+                        cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.conservation_ledger (
+                            tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                            engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                            economic_value, provenance_entity_uid, prev_hash, row_hash
+                        ) VALUES
+                            (%s, %s, 0, %s, %s, 'eng_bak_1', 'ENGINEER_CAPACITY_SOURCE', NULL,
+                             0.00, 1.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
+                            (%s, %s, 0, %s, %s, 'eng_bak_1', 'VARIATION_DRAFT_OR_APPROVED', 'HARD_EXTERNAL_CASH',
+                             1.00, 0.00, 999999.00, %s, repeat('0', 64), repeat('0', 64));
+                        """,
+                        (fab_batch, tid, ev_id, ag_id, fab_batch, tid, ev_id, ag_id, cl_uid_bak),
+                    )
+                    if not imm_before:
+                        cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                    raise SystemExit(
+                        f"Expected GL005 rejection on fabricated economic_value (imm_before={imm_before})"
+                    )
+                except psycopg.Error as exc:
+                    mapped_rate = map_psycopg_error(exc)
+                    assert isinstance(mapped_rate, EntitlementMismatchError), f"Expected GL005, got {exc}"
                 cur.execute(
-                    """
-                    INSERT INTO graphlode.conservation_ledger (
-                        tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
-                        engineer_id, bucket, realization_class, debit_hours, credit_hours,
-                        economic_value, provenance_entity_uid, prev_hash, row_hash
-                    ) VALUES
-                        (%s, %s, 0, %s, %s, 'eng_bak_1', 'ENGINEER_CAPACITY_SOURCE', NULL,
-                         0.00, 1.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
-                        (%s, %s, 0, %s, %s, 'eng_bak_1', 'VARIATION_DRAFT_OR_APPROVED', 'HARD_EXTERNAL_CASH',
-                         1.00, 0.00, 999999.00, %s, repeat('0', 64), repeat('0', 64));
-                    """,
-                    (fab_batch, tid, ev_id, ag_id, fab_batch, tid, ev_id, ag_id, cl_uid_bak),
+                    "ROLLBACK TO SAVEPOINT sp_gl005_rate_bak; "
+                    "RELEASE SAVEPOINT sp_gl005_rate_bak; "
+                    "SET CONSTRAINTS ALL DEFERRED;"
                 )
-                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
-                raise SystemExit("Expected 0010 GL005 rejection on fabricated economic_value after restore")
-            except psycopg.Error as exc:
-                mapped_rate = map_psycopg_error(exc)
-                assert isinstance(mapped_rate, EntitlementMismatchError), f"Expected GL005, got {exc}"
-            cur.execute(
-                "ROLLBACK TO SAVEPOINT sp_gl005_rate_bak; "
-                "RELEASE SAVEPOINT sp_gl005_rate_bak; "
-                "SET CONSTRAINTS ALL DEFERRED;"
-            )
 
             # Verify probe_candidate_batches EXECUTE accepted for graphlode_app
             cur.execute("SELECT * FROM graphlode_ops.probe_candidate_batches('[]'::jsonb);")

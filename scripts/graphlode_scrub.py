@@ -762,6 +762,13 @@ _ZERO_WIDTH_TABLE = str.maketrans(
         "\u00ad": None,
     }
 )
+_NBSP_SPACE_TABLE = str.maketrans(
+    {
+        "\u00a0": " ",
+        "\u2007": " ",
+        "\u202f": " ",
+    }
+)
 _ARABIC_DIGITS_TABLE = str.maketrans(
     "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"
     "\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9",
@@ -830,7 +837,9 @@ _OBF_EMAIL_RE = re.compile(
     r"[ \t]*[A-Za-z]{2,24})+\b"
 )
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){3,7}(?:[ -]?[A-Z0-9]{1,4})?\b")
-_UAE_EID_RE = re.compile(r"(?<![0-9A-Za-z./:-])784[ -]?\d{4}[ -]?\d{7}[ -]?\d(?![0-9A-Za-z./:-])")
+_NUM_LEFT_BOUND = r"(?<![0-9A-Za-z_])(?<!\d[.:/])(?<![0-9A-Za-z]-)"
+_NUM_RIGHT_BOUND = r"(?![0-9A-Za-z_])(?![.:/]\d)(?!-[0-9A-Za-z])"
+_UAE_EID_RE = re.compile(rf"{_NUM_LEFT_BOUND}784[ -]?\d{{4}}[ -]?\d{{7}}[ -]?\d{_NUM_RIGHT_BOUND}")
 _VAT15_RE = re.compile(r"(?<!\d)(?:\d{15}|\d{3}[ -]\d{4}[ -]\d{4}[ -]\d{4})(?!\d)")
 _LABELLED_GOVID_RE = re.compile(
     r"(?i)\b(TFN|ACN|ARBN|IRD|IQAMA|KSA[ \t]+ID|NATIONAL[ \t]+ID|EMIRATES[ \t]+ID|"
@@ -839,30 +848,127 @@ _LABELLED_GOVID_RE = re.compile(
     r"([A-Z0-9][0-9 -]{6,18}\d)\b"
 )
 _PHONE_RE = re.compile(
-    r"(?:(?<!\w)\+(?:61|64|971|966|974|973|965|968)(?:[ -]?\(?\d+\)?){2,6}(?!\d)"
-    r"|\b0(?:4\d{2}|2[012789]\d?|5\d)(?:[ -]?\d){6,8}\b"
-    r"|(?<![0-9A-Za-z./:-])(?:\(0[2378]\)[ \t]*|0[2378][ -])\d{4}[ -]?\d{4}(?![0-9A-Za-z./:-])"
-    r"|\b1[38]00[ -]?\d{3}[ -]?\d{3}\b"
-    r"|(?<![0-9A-Za-z./:-])13[ -]\d{2}[ -]\d{2}(?![0-9A-Za-z./:-])"
-    r"|(?<![0-9A-Za-z./:-])(?:\(0[234679]\)[ \t]*|0[234679][ -])\d{3}[ -]?\d{4}(?![0-9A-Za-z./:-])"
-    r"|\b0(?:800|508)[ -]?\d{3}[ -]?\d{3,4}\b"
-    r"|(?<![0-9A-Za-z./:-])800[ -]\d{4,7}(?![0-9A-Za-z./:-])"
-    r"|(?<![0-9A-Za-z./:-])(?:\(01[1-7]\)[ \t]*|01[1-7][ -])\d{3}[ -]?\d{4}(?![0-9A-Za-z./:-])"
-    r"|\b9200[ -]?\d{5}\b)"
+    rf"(?:(?<!\w)\+(?:61|64|971|966|974|973|965|968)(?:[ -]?\(?\d+\)?){{2,6}}{_NUM_RIGHT_BOUND}"
+    rf"|\b0(?:4\d{{2}}|2[012789]\d?|5\d)(?:[ -]?\d){{6,8}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}(?:\(0[2378]\)[ \t]*|0[2378][ -]?)\d{{4}}[ -]?\d{{4}}{_NUM_RIGHT_BOUND}"
+    rf"|\b1[38]00[ -]?\d{{3}}[ -]?\d{{3}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}13[ -]\d{{2}}[ -]\d{{2}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}(?:\(0[234679]\)[ \t]*|0[234679][ -])\d{{3}}[ -]?\d{{4}}{_NUM_RIGHT_BOUND}"
+    rf"|\b0(?:800|508)[ -]?\d{{3}}[ -]?\d{{3,4}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}800[ -]\d{{4,7}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}(?:\(01[1-7]\)[ \t]*|01[1-7][ -]?)\d{{3}}[ -]?\d{{4}}{_NUM_RIGHT_BOUND}"
+    rf"|\b9200[ -]?\d{{5}}{_NUM_RIGHT_BOUND})"
 )
-_ABN11_RE = re.compile(r"(?<![0-9A-Za-z./:-])\d{2}(?:[ -]?\d{3}){3}(?![0-9A-Za-z./:-])")
-_KSA_ID10_RE = re.compile(r"(?<![0-9A-Za-z./:-])[127]\d{9}(?![0-9A-Za-z./:-])")
-_NZ_IRD_RE = re.compile(r"(?<![0-9A-Za-z./:-])\d{2,3}-\d{3}-\d{3}(?![0-9A-Za-z./:-])")
-_AU_SPACED9_RE = re.compile(r"(?<![0-9A-Za-z./:-])\d{3}[ -]\d{3}[ -]\d{3}(?![0-9A-Za-z./:-])")
+_ABN11_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{2}}(?:[ -]?\d{{3}}){{3}}{_NUM_RIGHT_BOUND}")
+_KSA_ID10_RE = re.compile(rf"{_NUM_LEFT_BOUND}[127]\d{{9}}{_NUM_RIGHT_BOUND}")
+_NZ_IRD_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{2,3}}-\d{{3}}-\d{{3}}{_NUM_RIGHT_BOUND}")
+_AU_SPACED9_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{3}}[ -]\d{{3}}[ -]\d{{3}}{_NUM_RIGHT_BOUND}")
+
+_HTML_BLOCK_BREAK_RE = re.compile(
+    r"(?i)<\s*/?\s*(?:br|p|div|li|tr|td|th|h[1-6]|hr|blockquote|section|article|header|footer)\b[^<>]*>"
+)
+_HTML_INLINE_TAG_RE = re.compile(r"(?i)</?[a-z][a-z0-9:-]*(?:\s+[^<>]*)?>")
+_HONORIFIC_PREFIX_RE = re.compile(r"^(?:Dr|Mr|Mrs|Ms|Mx|Prof|Eng|Sir)\.?\s+")
+_AR_HONORIFIC_PREFIX_RE = re.compile(
+    r"^(?:السيد|السيدة|الأستاذ|الأستاذة|الاستاذ|الاستاذة|المهندس|المهندسة|الدكتور|الدكتورة)\s+"
+)
+_ROLE_TITLE_WORDS = frozenset(
+    {
+        "manager",
+        "director",
+        "engineer",
+        "specialist",
+        "analyst",
+        "administrator",
+        "admin",
+        "consultant",
+        "coordinator",
+        "officer",
+        "lead",
+        "head",
+        "chief",
+        "president",
+        "vp",
+        "supervisor",
+        "technician",
+        "architect",
+        "developer",
+        "operator",
+        "dispatcher",
+        "desk",
+        "team",
+        "department",
+        "dept",
+        "support",
+        "operations",
+        "ops",
+        "facilities",
+        "billing",
+        "accounts",
+        "payable",
+        "receivable",
+        "finance",
+        "helpdesk",
+        "noc",
+        "soc",
+        "customer",
+        "client",
+        "delivery",
+        "infrastructure",
+        "network",
+        "cloud",
+        "staff",
+        "management",
+        "care",
+        "portal",
+        "automated",
+        "notification",
+        "notifications",
+        "senior",
+        "junior",
+        "principal",
+        "associate",
+        "executive",
+        "assistant",
+        "regional",
+        "national",
+        "technical",
+        "it",
+        "ict",
+        "msp",
+        "sla",
+        "sdm",
+        "cfo",
+        "ciso",
+        "cto",
+        "ceo",
+        "coo",
+    }
+)
+_EN_NAME_TOKEN_PAT = r"[A-Z](?:[a-z]*'[A-Z])?[a-z]{1,}(?:-[A-Z][a-z]{1,})?"
+_EN_NAME_LINE_RE = re.compile(rf"^{_EN_NAME_TOKEN_PAT}(?: +{_EN_NAME_TOKEN_PAT}){{0,3}}$")
+_EN_SIGNOFF_LINE_RE = re.compile(
+    r"(?i)^(?:kind\s+regards|best\s+regards|warm(?:est)?\s+regards|regards|best\s+wishes|"
+    r"all\s+the\s+best|best|sincerely|yours\s+(?:sincerely|faithfully|truly)|many\s+thanks|"
+    r"thanks(?:\s+again|\s+so\s+much|\s+a\s+lot)?|thank\s+you|cheers|respectfully|cordially)"
+    r"[,!.:-]*$|^(?:--|\u2014|\u2013|___+)$"
+)
+_AR_SIGNOFF_LINE_RE = re.compile(
+    r"^(?:مع\s+تحيات|مع\s+خالص\s+التحية|مع\s+فائق\s+الاحترام|"
+    r"وتفضلوا\s+بقبول\s+فائق\s+الاحترام|تحياتي|شكراً(?:\s+جزيلاً)?|شكرا(?:\s+جزيلا)?)$"
+)
+_SIG_TITLE_SPLIT_RE = re.compile(r"(?:[,|]|\s+[-\u2013\u2014/]\s+)")
 
 _EMAIL_HEADER_DISPLAY_RE = re.compile(r'^\s*"?([^"<>@]{3,80}?)"?\s*<[^<>@]+@[^<>@]+>')
 _EN_SALUTATION_OR_SIGNOFF_RE = re.compile(
-    r"\b(?:[Kk]ind[ \t]+regards|[Bb]est[ \t]+regards|[Ww]arm[ \t]+regards|[Rr]egards|"
-    r"[Ss]incerely|[Mm]any[ \t]+thanks|[Tt]hank[ \t]+you|[Tt]hanks|[Cc]heers|"
-    r"[Dd]ear|[Hh]i|[Hh]ello|[Aa]ttn|[Aa]ttention|[Ss]igned[ \t]+by|"
-    r"[Aa]pproved[ \t]+by|[Rr]equested[ \t]+by|[Ss]ite[ \t]+contact)"
+    r"(?:(?<=\b)|(?<=^))(?:[Kk]ind[ \t]+regards|[Bb]est[ \t]+regards|[Ww]arm(?:est)?[ \t]+regards|"
+    r"[Rr]egards|[Bb]est[ \t]+wishes|[Bb]est|[Ss]incerely|[Mm]any[ \t]+thanks|"
+    r"[Tt]hank[ \t]+you|[Tt]hanks|[Cc]heers|[Dd]ear|[Hh]i|[Hh]ello|[Aa]ttn|"
+    r"[Aa]ttention|[Ss]igned[ \t]+by|[Aa]pproved[ \t]+by|[Rr]equested[ \t]+by|"
+    r"[Ss]ent[ \t]+by|[Ss]ite[ \t]+contact|--|—)"
     r"[,:]?[ \t]+"
-    r"([A-Z][a-z]{2,}(?:-[A-Z][a-z]{2,})?(?:[ \t]+[A-Z][a-z]{2,}(?:-[A-Z][a-z]{2,})?){0,2})"
+    r"(?:(?:Dr|Mr|Mrs|Ms|Mx|Prof|Eng|Sir)\.?[ \t]+)?"
+    rf"({_EN_NAME_TOKEN_PAT}(?:[ \t]+{_EN_NAME_TOKEN_PAT}){{0,2}})"
 )
 _AR_PERSON_CUE_RE = re.compile(
     r"(?:السيد|السيدة|الأستاذ|الأستاذة|الاستاذ|الاستاذة|"
@@ -932,7 +1038,36 @@ def _decode_non_markup_entities(raw: str) -> str:
             return ent
         return decoded
 
-    return _HTML_ENTITY_RE.sub(_rep, raw)
+    return _HTML_ENTITY_RE.sub(_rep, raw).translate(_NBSP_SPACE_TABLE)
+
+
+def _html_to_logical_text(raw: str) -> str:
+    unent = _decode_non_markup_entities(raw.translate(_ZERO_WIDTH_TABLE))
+    with_breaks = _HTML_BLOCK_BREAK_RE.sub("\n", unent)
+    stripped = _HTML_INLINE_TAG_RE.sub("", with_breaks)
+    return normalize_bilingual_text(stripped)
+
+
+def _is_role_or_stopword_phrase(phrase: str) -> bool:
+    parts = [p.strip(".'\"") for p in re.split(r"[\s-]+", phrase) if p.strip(".'\"")]
+    if not parts:
+        return True
+    return all(
+        (p.casefold() in _ROLE_TITLE_WORDS or p.casefold() in _STEM_STOPWORDS) for p in parts
+    )
+
+
+def _iter_nested_strings(value: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, Mapping):
+        for sub_v in value.values():
+            out.extend(_iter_nested_strings(sub_v))
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        for item in value:
+            out.extend(_iter_nested_strings(item))
+    return out
 
 
 def _hmac_token(salt: bytes, domain_tag: str) -> str:
@@ -1099,9 +1234,7 @@ class _JumpBoxScrubber:
     def _harvest_conversational_names(self, raw_text: str) -> None:
         if not raw_text:
             return
-        norm = normalize_bilingual_text(
-            _decode_non_markup_entities(raw_text.translate(_ZERO_WIDTH_TABLE))
-        )
+        norm = _html_to_logical_text(raw_text)
 
         for m in _EN_SALUTATION_OR_SIGNOFF_RE.finditer(norm):
             cand = m.group(1).strip()
@@ -1109,12 +1242,64 @@ class _JumpBoxScrubber:
             if not words:
                 continue
             phrase = " ".join(words)
-            if len(phrase) >= 4:
+            if len(phrase) >= 4 and not _is_role_or_stopword_phrase(phrase):
                 existing = self._alias_map.get(phrase)
                 ptok = (
                     existing or f"CONTACT_{_hmac_token(self._salt, f'person:{phrase.casefold()}')}"
                 )
                 self._register_person_name(phrase, ptok)
+
+        lines = norm.split("\n")
+        for idx, line in enumerate(lines):
+            stripped_ln = line.strip()
+            if not stripped_ln:
+                continue
+            if _EN_SIGNOFF_LINE_RE.fullmatch(stripped_ln):
+                for nxt in lines[idx + 1 : idx + 4]:
+                    nxt_clean = nxt.strip()
+                    if not nxt_clean:
+                        continue
+                    head_seg = _SIG_TITLE_SPLIT_RE.split(nxt_clean, maxsplit=1)[0].strip(" .,-:")
+                    head_seg = _HONORIFIC_PREFIX_RE.sub("", head_seg).strip()
+                    if (
+                        len(head_seg) >= 4
+                        and _EN_NAME_LINE_RE.fullmatch(head_seg)
+                        and not _is_role_or_stopword_phrase(head_seg)
+                    ):
+                        existing = self._alias_map.get(head_seg)
+                        ptok = existing or (
+                            f"CONTACT_{_hmac_token(self._salt, f'person:{head_seg.casefold()}')}"
+                        )
+                        self._register_person_name(head_seg, ptok)
+                    break
+
+            ar_cue_cand = stripped_ln.strip(".,،؛:!؟- ")
+            if _AR_SIGNOFF_LINE_RE.fullmatch(ar_cue_cand):
+                for nxt in lines[idx + 1 : idx + 4]:
+                    nxt_clean = nxt.strip()
+                    if not nxt_clean:
+                        continue
+                    head_ar = _SIG_TITLE_SPLIT_RE.split(nxt_clean, maxsplit=1)[0].strip()
+                    head_ar = _AR_HONORIFIC_PREFIX_RE.sub("", head_ar).strip()
+                    kept_sig: list[str] = []
+                    for w in head_ar.split()[:4]:
+                        w_clean = w.strip(".,،؛:!؟()[]{}\"'")
+                        if (
+                            not w_clean
+                            or not any(_is_arabic_letter(ord(ch)) for ch in w_clean)
+                            or _is_ar_stopword(w_clean)
+                            or w_clean in _AR_CORP_SUFFIX_WORDS
+                        ):
+                            break
+                        kept_sig.append(w_clean)
+                    if kept_sig:
+                        ar_phrase = " ".join(kept_sig)
+                        existing = self._alias_map.get(ar_phrase)
+                        ptok = existing or (
+                            f"CONTACT_{_hmac_token(self._salt, f'person:{ar_phrase}')}"
+                        )
+                        self._register_person_name(ar_phrase, ptok)
+                    break
 
         for m in _AR_PERSON_CUE_RE.finditer(norm):
             tail_words = m.group(1).split()
@@ -1414,9 +1599,8 @@ class _JumpBoxScrubber:
             if fname == "studio_mappings.jsonl":
                 continue
             for row in rows:
-                for val in row.values():
-                    if isinstance(val, str):
-                        self._harvest_conversational_names(val)
+                for s_val in _iter_nested_strings(row):
+                    self._harvest_conversational_names(s_val)
 
         for ctext in contract_texts.values():
             self._harvest_conversational_names(ctext)

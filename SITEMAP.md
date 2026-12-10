@@ -19,6 +19,7 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - `docs/designs/05_workbench_and_dual_scorecard_concepts_brief.md` — Phase-5 EGM Brainstorm Concepts Brief for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery.
   - `docs/designs/05_workbench_and_dual_scorecard.md` — Approved & Implemented (`8c21b9b..69d4b81`) EGM Specification for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`5 / 24` SBOM preserved).
   - `docs/designs/06_v0_1_1_redteam_hardening.md` — Approved & Implemented (`v0.1.1`) EGM Specification for Enclave C Red-Team Hardening & Board-Gate Remediation (`DEFECT-2026-001`..`004` + `13 / 14` CISO/CFO advisories; `sql/migrations/` `0001`–`0010`; `5 / 24` SBOM, `6 + 3` tables, `FORCE RLS`, and `GL001`–`GL009` preserved).
+  - `docs/designs/07_v0_1_2_immediate_trigger_and_scrubber_hotfix.md` — Approved & Implemented (`v0.1.2`) Surgical Certification Hotfix Specification closing `DEFECT-2026-005` (`0011_immediate_trigger_volatility.sql` `VOLATILE` conservation trigger + `<2`-leg `GL001` guard under `SET CONSTRAINTS ALL IMMEDIATE`) and `DEFECT-2026-006` (punctuation-safe ABN/domestic landline lookarounds + HTML `<br>`/`</p>`/`--` signature-block harvesting in stdlib `scripts/graphlode_scrub.py`; `sql/migrations/` `0001`–`0011`).
 
 ## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
 - `founder/CONTEXT.md` & `founder/idea.md` — Scrubbed v4.2 business context and product definition.

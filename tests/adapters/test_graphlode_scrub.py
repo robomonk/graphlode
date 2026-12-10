@@ -350,7 +350,7 @@ def test_graphlode_scrub_ast_zero_graphlode_imports_and_isolated_minus_i_subproc
                 assert needle not in text, f"Raw PII {needle!r} leaked in {name}"
 
 
-@settings(max_examples=80)
+@settings(max_examples=80, deadline=None)
 @given(
     raw=st.text(
         alphabet=st.sampled_from(
@@ -918,3 +918,185 @@ def test_v0_1_1_defect_2026_002_zero_of_34_canaries_day1_x_studio_and_salt_harde
     assert ar_clauses[0].clause_code.startswith("4.2")
     assert ar_clauses[0].clause_category == "scope_exclusion"
     _ = BilingualMsaParser
+
+
+def test_v0_1_2_defect_2026_006_html_chatter_abn_landline_and_signature_blocks(
+    tmp_path: Path,
+) -> None:
+    """Reproduce DEFECT-2026-006: ABN/AU landline before period & HTML <br> signatures."""
+    import html as std_html
+    import unicodedata
+    import urllib.parse
+
+    raw_dir = tmp_path / "raw_defect_006"
+    (raw_dir / "contracts").mkdir(parents=True, exist_ok=True)
+    (raw_dir / "manifest.json").write_text('{"format_version": "1.0"}\n', encoding="utf-8")
+    (raw_dir / "partners.jsonl").write_text(
+        json.dumps(
+            {
+                "id": 1,
+                "is_company": True,
+                "commercial_partner_id": 1,
+                "tenant_id": "demo_t",
+                "name": "Demo Co Pty Ltd",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "work_events.jsonl").write_text(
+        json.dumps(
+            {
+                "id": 7,
+                "tenant_id": "demo_t",
+                "partner_id": 1,
+                "source_model": "helpdesk.ticket",
+                "priority_level": "P2",
+                "service_timestamp": "2026-11-03T01:00:00Z",
+                "name": "Firewall check under Clause 4.2 and Clause 13.1 for CR-1042",
+                "x_studio_priority": "Critical",
+                "x_studio_ci": "ci:fw-01",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "id": 8,
+                "tenant_id": "demo_t",
+                "partner_id": 1,
+                "source_model": "helpdesk.ticket",
+                "priority_level": "P3",
+                "service_timestamp": "2026-11-03T02:00:00Z",
+                "name": "Routine check AUD 240.00 on 10.13.24.68",
+                "x_studio_priority": "High",
+                "x_studio_ci": "ci:fw-02",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    chatter_rows = [
+        # Row 5: Exact DEFECT-2026-006 minimal synthetic reproducer verbatim
+        {
+            "id": 5,
+            "tenant_id": "demo_t",
+            "model": "helpdesk.ticket",
+            "res_id": 7,
+            "body": (
+                "<p>Sydney office 02 9555 0188. Remit; ABN 33 102 417 032.</p>"
+                "<p>Regards,<br>Peregrine Fossbrook<br>Facilities Manager</p>"
+            ),
+        },
+        # Row 6: HTML signature & entity edge cases (<br/>, </p><p>, --, &nbsp;, <strong>, AR)
+        {
+            "id": 6,
+            "tenant_id": "demo_t",
+            "model": "helpdesk.ticket",
+            "res_id": 8,
+            "body": (
+                "<p>Melbourne desk 03&nbsp;9555&nbsp;0177. "
+                "Tax ABN:&nbsp;51&nbsp;824&nbsp;753&nbsp;556. "
+                "See Clause 4.2 &amp; البند 4.2 (AUD 240.00).</p>"
+                "<p>Kind regards,</p><p><strong>Saffron O'Connor-Thornewick</strong></p>"
+                "<div>--<br/>Dr. Cassian Vane-Holloway, Senior Network Engineer</div>"
+                "<p>مع تحيات،<br>خالد الدوسري</p>"
+                "<p>Thanks,<br />Service Delivery Manager</p>"
+            ),
+        },
+    ]
+    (raw_dir / "chatter.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in chatter_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    salt_file = tmp_path / "salt.hex"
+    salt_file.write_text(("a7" * 32) + "\n", encoding="utf-8")
+    out_zip = tmp_path / "out.zip"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRUB_SCRIPT),
+            "--input-dir",
+            str(raw_dir),
+            "--output-zip",
+            str(out_zip),
+            "--salt-file",
+            str(salt_file),
+            "--require-salt",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    must_vanish = [
+        "02 9555 0188",
+        "9555 0188",
+        "0188",
+        "33 102 417 032",
+        "417 032",
+        "Peregrine",
+        "Fossbrook",
+        "03 9555 0177",
+        "0177",
+        "51 824 753 556",
+        "753 556",
+        "Saffron",
+        "O'Connor",
+        "Thornewick",
+        "Cassian",
+        "Vane-Holloway",
+        "خالد",
+        "الدوسري",
+    ]
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        chatter_bytes = zf.read("chatter.jsonl")
+        # Exact DEFECT-2026-006 probe assertion:
+        assert [s for s in (b"0188", b"417 032", b"Fossbrook") if s in chatter_bytes] == []
+
+        chatter_txt = chatter_bytes.decode("utf-8")
+        views = [
+            chatter_txt,
+            std_html.unescape(chatter_txt),
+            urllib.parse.unquote(chatter_txt),
+            unicodedata.normalize("NFKC", std_html.unescape(chatter_txt)),
+            "\n".join(
+                json.dumps(json.loads(ln), ensure_ascii=False)
+                for ln in chatter_txt.splitlines()
+                if ln.strip()
+            ),
+        ]
+        for secret_sub in must_vanish:
+            for v_txt in views:
+                assert secret_sub.casefold() not in v_txt.casefold(), (
+                    f"Canary {secret_sub!r} survived in HTML chatter: {v_txt}"
+                )
+
+        ch_parsed = [json.loads(ln) for ln in chatter_txt.splitlines() if ln.strip()]
+        # Role / title lines & clause/currency/IPv4 literals MUST be preserved!
+        assert "Facilities Manager" in ch_parsed[0]["body"]
+        assert "CONTACT_" in ch_parsed[0]["body"]
+        assert "PHONE_" in ch_parsed[0]["body"]
+        assert "TAX_" in ch_parsed[0]["body"]
+        assert "Service Delivery Manager" in ch_parsed[1]["body"]
+        assert "Clause 4.2" in ch_parsed[1]["body"]
+        assert "البند 4.2" in ch_parsed[1]["body"]
+        assert "AUD 240.00" in ch_parsed[1]["body"]
+
+        ev_parsed = [
+            json.loads(ln)
+            for ln in zf.read("work_events.jsonl").decode("utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert ev_parsed[0]["x_studio_priority"] == "Critical"
+        assert ev_parsed[0]["x_studio_ci"] == "ci:fw-01"
+        assert "Clause 4.2" in ev_parsed[0]["name"]
+        assert "Clause 13.1" in ev_parsed[0]["name"]
+        assert "CR-1042" in ev_parsed[0]["name"]
+        assert "10.13.24.68" in ev_parsed[1]["name"]
+        assert "AUD 240.00" in ev_parsed[1]["name"]

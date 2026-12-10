@@ -21,9 +21,14 @@ from graphlode.adapters.odoo_rpc import (
 )
 from graphlode.db.errors import (
     _ERROR_BY_CODE,
+    BlockHoursExhaustedError,
+    ClearanceMismatchError,
     ConstraintDetail,
     EntitlementMismatchError,
+    LedgerImbalanceError,
     RulesetUnsignedError,
+    WaiverExpiredError,
+    map_psycopg_error,
 )
 from graphlode.sandbox.engine import ConnectionCheckoutPool, SandboxEngine
 from graphlode.sandbox.models import (
@@ -1743,6 +1748,701 @@ def test_outbox_composite_transport_idempotency_and_undo_window(
             UndoRequest(tenant_id=tid, rule_entity_uid=prom.rule_entity_uid)
         )
         assert not u_ok.already_undone
+    finally:
+        pool.close()
+        _cleanup_tenant(db_endpoints.control_dsn, tid)
+
+
+def test_v0_1_2_defect_2026_005_set_constraints_immediate_cannot_bypass_trigger(
+    db_endpoints: DbEndpoints,
+) -> None:
+    """Reproduce DEFECT-2026-005: SET CONSTRAINTS ALL IMMEDIATE before INSERT enforces GL001-6."""
+    import graphlode
+
+    tid = "t_v012_imm"
+    with (
+        psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
+        cconn.cursor() as ccur,
+    ):
+        seed_engineer(
+            ccur,
+            engineer_id="eng_imm_ok",
+            held_clearances=["NV1"],
+            allowed_tenant_ids=[tid],
+            loaded_hourly_cost="110.00",
+        )
+        seed_engineer(
+            ccur,
+            engineer_id="eng_imm_ok2",
+            held_clearances=["NV1"],
+            allowed_tenant_ids=[tid],
+            loaded_hourly_cost="130.00",
+        )
+        seed_engineer(
+            ccur,
+            engineer_id="eng_imm_noclr",
+            held_clearances=[],
+            allowed_tenant_ids=[tid],
+            loaded_hourly_cost="95.00",
+        )
+
+    pool = ConnectionCheckoutPool(db_endpoints.app_dsn, min_size=1, max_size=2)
+    engine = SandboxEngine(pool)
+    probe = BehavioralProbeRunner(pool)
+
+    try:
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                seed_tenant(
+                    cur,
+                    tenant_id=tid,
+                    currency_code="AUD",
+                    required_clearances=["NV1"],
+                )
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.agreements (
+                        tenant_id, external_system, external_agreement_ref, archetype,
+                        valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
+                        rate_card_matrix, ruleset_status, signed_off_by, signed_off_at
+                    ) VALUES (
+                        %s, 'odoo_ext', 'AGR-IMM-SIGNED', 'PREPAID_BLOCK',
+                        '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange,
+                        0.00, 150.00, 1.50,
+                        '{"STANDARD": "450.00"}'::jsonb,
+                        'SDM_SIGNED_OFF', 'sdm@msp.example', now()
+                    )
+                    RETURNING agreement_id;
+                    """,
+                    (tid,),
+                )
+                row_as = cur.fetchone()
+                assert row_as is not None
+                agr_signed = uuid.UUID(str(row_as[0]))
+
+                agr_unsigned = seed_agreement(
+                    cur,
+                    tenant_id=tid,
+                    external_agreement_ref="AGR-IMM-UNSIGNED",
+                    archetype="TM",
+                    ruleset_status="DRAFT_UNVERIFIED",
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.domain_entities (
+                        tenant_id, external_system, external_entity_ref, entity_type,
+                        schema_version, canonical_payload, valid_window
+                    ) VALUES (
+                        %s, 'odoo_ext', 'AGR-IMM-SIGNED:cl-3.1', 'contract_clause',
+                        '1.0.0', %s::jsonb, '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange
+                    )
+                    RETURNING entity_uid;
+                    """,
+                    (
+                        tid,
+                        json.dumps(
+                            {
+                                "external_agreement_ref": "AGR-IMM-SIGNED",
+                                "clause_code": "3.1",
+                                "clause_category": "rate_card",
+                            }
+                        ),
+                    ),
+                )
+                row_cl = cur.fetchone()
+                assert row_cl is not None
+                clause_uid = uuid.UUID(str(row_cl[0]))
+
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.domain_entities (
+                        tenant_id, external_system, external_entity_ref, entity_type,
+                        schema_version, canonical_payload, valid_window
+                    ) VALUES (
+                        %s, 'odoo_ext', 'AGR-IMM-UNSIGNED:cl-3.1', 'contract_clause',
+                        '1.0.0', %s::jsonb, '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange
+                    )
+                    RETURNING entity_uid;
+                    """,
+                    (
+                        tid,
+                        json.dumps(
+                            {
+                                "external_agreement_ref": "AGR-IMM-UNSIGNED",
+                                "clause_code": "3.1",
+                                "clause_category": "rate_card",
+                            }
+                        ),
+                    ),
+                )
+                row_clu = cur.fetchone()
+                assert row_clu is not None
+                unsigned_clause_uid = uuid.UUID(str(row_clu[0]))
+
+                expired_waiver_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="waiver",
+                    external_entity_ref="waiver:expired-imm",
+                    valid_window="[2026-01-01T00:00:00Z,2026-02-01T00:00:00Z)",
+                )
+                receipt_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="rule_undo_receipt",
+                    external_entity_ref="undo:imm-1",
+                    valid_window="[-infinity,infinity)",
+                )
+
+                ev_signed = seed_work_event(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=agr_signed,
+                    external_event_ref="TKT-IMM-1",
+                    service_timestamp="2026-06-15T01:00:00Z",
+                )
+                _seed_timesheet(
+                    cur,
+                    tenant_id=tid,
+                    event_id=ev_signed,
+                    engineer_id="eng_imm_ok",
+                    hours="1.50",
+                    ext_ref="ts-imm-1",
+                )
+                ev_unsigned = seed_work_event(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=agr_unsigned,
+                    external_event_ref="TKT-IMM-2",
+                    service_timestamp="2026-06-15T01:00:00Z",
+                )
+            conn.commit()
+
+        insert_two_legs_sql = """
+            INSERT INTO graphlode.conservation_ledger (
+                tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                economic_value, provenance_entity_uid, prev_hash, row_hash
+            ) VALUES
+                (%s, %s, 0, %s, %s, %s, 'ENGINEER_CAPACITY_SOURCE', NULL,
+                 0.00, %s, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
+                (%s, %s, 0, %s, %s, %s, %s, %s,
+                 %s, 0.00, %s, %s, repeat('0', 64), repeat('0', 64));
+        """
+
+        for imm_stmt in (
+            "SET CONSTRAINTS ALL IMMEDIATE;",
+            "SET CONSTRAINTS graphlode.trg_verify_conservation_batch IMMEDIATE;",
+        ):
+            with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as iconn:
+                with iconn.cursor() as cur:
+                    set_tenant(cur, tid)
+                    cur.execute(imm_stmt)
+
+                    # 1. DEFECT-2026-005 exact repro: fabricated 999999.00 BEFORE commit -> GL005
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_fab = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_fab:
+                        cur.execute(
+                            insert_two_legs_sql,
+                            (
+                                b_fab,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                Decimal("1.00"),
+                                b_fab,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                "VARIATION_DRAFT_OR_APPROVED",
+                                "HARD_EXTERNAL_CASH",
+                                Decimal("1.00"),
+                                Decimal("999999.00"),
+                                clause_uid,
+                            ),
+                        )
+                    mapped_fab = map_psycopg_error(exc_fab.value)
+                    assert isinstance(mapped_fab, EntitlementMismatchError)
+                    assert mapped_fab.detail.context["reason"] == "economic_value_rate_mismatch"
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 2. Single-leg unbalanced INSERT under IMMEDIATE -> GL001
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_unbal = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_g1:
+                        cur.execute(
+                            """
+                            INSERT INTO graphlode.conservation_ledger (
+                                tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                                engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                                economic_value, provenance_entity_uid, prev_hash, row_hash
+                            ) VALUES (
+                                %s, %s, 0, %s, %s, 'eng_imm_ok',
+                                'ENGINEER_CAPACITY_SOURCE', NULL,
+                                0.00, 1.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)
+                            );
+                            """,
+                            (b_unbal, tid, ev_signed, agr_signed),
+                        )
+                    assert isinstance(map_psycopg_error(exc_g1.value), LedgerImbalanceError)
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 3. Unsigned agreement variation under IMMEDIATE -> GL002
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_g2 = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_g2:
+                        cur.execute(
+                            insert_two_legs_sql,
+                            (
+                                b_g2,
+                                tid,
+                                ev_unsigned,
+                                agr_unsigned,
+                                "eng_imm_ok",
+                                Decimal("1.00"),
+                                b_g2,
+                                tid,
+                                ev_unsigned,
+                                agr_unsigned,
+                                "eng_imm_ok",
+                                "VARIATION_DRAFT_OR_APPROVED",
+                                "HARD_EXTERNAL_CASH",
+                                Decimal("1.00"),
+                                Decimal("220.00"),
+                                unsigned_clause_uid,
+                            ),
+                        )
+                    assert isinstance(map_psycopg_error(exc_g2.value), RulesetUnsignedError)
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 4. Clearance mismatch under IMMEDIATE -> GL003
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_g3 = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_g3:
+                        cur.execute(
+                            insert_two_legs_sql,
+                            (
+                                b_g3,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_noclr",
+                                Decimal("1.00"),
+                                b_g3,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_noclr",
+                                "COVERED_AYCE_DELIVERY",
+                                None,
+                                Decimal("1.00"),
+                                Decimal("0.00"),
+                                None,
+                            ),
+                        )
+                    assert isinstance(map_psycopg_error(exc_g3.value), ClearanceMismatchError)
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 5. Expired waiver under IMMEDIATE -> GL004
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_g4 = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_g4:
+                        cur.execute(
+                            insert_two_legs_sql,
+                            (
+                                b_g4,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                Decimal("1.00"),
+                                b_g4,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                "QBR_GOODWILL_LEDGER",
+                                "QBR_GOODWILL_MEMO",
+                                Decimal("1.00"),
+                                Decimal("450.00"),
+                                expired_waiver_uid,
+                            ),
+                        )
+                    assert isinstance(map_psycopg_error(exc_g4.value), WaiverExpiredError)
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 6. Timesheet hour inflation (2.00h > 1.50h) under IMMEDIATE -> GL005
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_ts = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_ts:
+                        cur.execute(
+                            insert_two_legs_sql,
+                            (
+                                b_ts,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                Decimal("2.00"),
+                                b_ts,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                "COVERED_AYCE_DELIVERY",
+                                None,
+                                Decimal("2.00"),
+                                Decimal("0.00"),
+                                None,
+                            ),
+                        )
+                    mapped_ts = map_psycopg_error(exc_ts.value)
+                    assert isinstance(mapped_ts, EntitlementMismatchError)
+                    assert mapped_ts.detail.context["reason"] == "event_timesheet_hours_exceeded"
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 7. Prepaid block overrun (1.60h > 1.50h cap) under IMMEDIATE -> GL006
+                    cur.execute("SAVEPOINT sp_imm;")
+                    _seed_timesheet(
+                        cur,
+                        tenant_id=tid,
+                        event_id=ev_signed,
+                        engineer_id="eng_imm_ok",
+                        hours="0.50",
+                        ext_ref=f"ts-imm-extra-{uuid.uuid4().hex[:6]}",
+                    )
+                    b_g6 = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_g6:
+                        cur.execute(
+                            insert_two_legs_sql,
+                            (
+                                b_g6,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                Decimal("1.60"),
+                                b_g6,
+                                tid,
+                                ev_signed,
+                                agr_signed,
+                                "eng_imm_ok",
+                                "PREPAID_BLOCK_BURNDOWN",
+                                None,
+                                Decimal("1.60"),
+                                Decimal("0.00"),
+                                None,
+                            ),
+                        )
+                    assert isinstance(map_psycopg_error(exc_g6.value), BlockHoursExhaustedError)
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # 8. CTE INSERT creating domain_entity + conservation_ledger in ONE statement
+                    cur.execute("SAVEPOINT sp_imm;")
+                    b_cte_bad = uuid.uuid4()
+                    with pytest.raises(psycopg.Error) as exc_cte_bad:
+                        cur.execute(
+                            """
+                            WITH new_cl AS (
+                                INSERT INTO graphlode.domain_entities (
+                                    tenant_id, external_system, external_entity_ref, entity_type,
+                                    schema_version, canonical_payload, valid_window
+                                ) VALUES (
+                                    %s, 'odoo_ext', 'AGR-IMM-SIGNED:cl-cte-bad', 'contract_clause',
+                                    '1.0.0',
+                                    '{"external_agreement_ref":"AGR-IMM-SIGNED","rate_overrides":{"STANDARD":"500.00"}}'::jsonb,
+                                    '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange
+                                )
+                                RETURNING entity_uid
+                            ),
+                            legs AS (
+                                SELECT %s::uuid AS bid, 'ENGINEER_CAPACITY_SOURCE'::text AS bkt,
+                                       NULL::text AS rc, 0.00::numeric AS dh, 1.00::numeric AS ch,
+                                       0.00::numeric AS ev, NULL::uuid AS prov
+                                UNION ALL
+                                SELECT %s::uuid, 'VARIATION_DRAFT_OR_APPROVED',
+                                       'HARD_EXTERNAL_CASH', 1.00, 0.00,
+                                       777777.00, new_cl.entity_uid
+                                  FROM new_cl
+                            )
+                            INSERT INTO graphlode.conservation_ledger (
+                                tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                                engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                                economic_value, provenance_entity_uid, prev_hash, row_hash
+                            )
+                            SELECT bid, %s, 0, %s, %s, 'eng_imm_ok', bkt, rc, dh, ch, ev, prov,
+                                   repeat('0', 64), repeat('0', 64)
+                              FROM legs;
+                            """,
+                            (tid, b_cte_bad, b_cte_bad, tid, ev_signed, agr_signed),
+                        )
+                    assert isinstance(
+                        map_psycopg_error(exc_cte_bad.value), EntitlementMismatchError
+                    )
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_imm; RELEASE SAVEPOINT sp_imm;")
+
+                    # Positive-control CTE INSERT creating domain_entity (500.00) + ledger in 1 stmt
+                    cur.execute("SAVEPOINT sp_imm_cte_ok;")
+                    b_cte_ok = uuid.uuid4()
+                    cur.execute(
+                        """
+                        WITH new_cl AS (
+                            INSERT INTO graphlode.domain_entities (
+                                tenant_id, external_system, external_entity_ref, entity_type,
+                                schema_version, canonical_payload, valid_window
+                            ) VALUES (
+                                %s, 'odoo_ext', 'AGR-IMM-SIGNED:cl-cte-ok', 'contract_clause',
+                                '1.0.0',
+                                '{"external_agreement_ref":"AGR-IMM-SIGNED","rate_overrides":{"STANDARD":"500.00"}}'::jsonb,
+                                '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange
+                            )
+                            RETURNING entity_uid
+                        ),
+                        legs AS (
+                            SELECT %s::uuid AS bid, 'ENGINEER_CAPACITY_SOURCE'::text AS bkt,
+                                   NULL::text AS rc, 0.00::numeric AS dh, 1.00::numeric AS ch,
+                                   0.00::numeric AS ev, NULL::uuid AS prov
+                            UNION ALL
+                            SELECT %s::uuid, 'VARIATION_DRAFT_OR_APPROVED',
+                                   'HARD_EXTERNAL_CASH', 1.00, 0.00,
+                                   500.00, new_cl.entity_uid
+                              FROM new_cl
+                        )
+                        INSERT INTO graphlode.conservation_ledger (
+                            tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                            engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                            economic_value, provenance_entity_uid, prev_hash, row_hash
+                        )
+                        SELECT bid, %s, 0, %s, %s, 'eng_imm_ok', bkt, rc, dh, ch, ev, prov,
+                               repeat('0', 64), repeat('0', 64)
+                          FROM legs;
+                        """,
+                        (tid, b_cte_ok, b_cte_ok, tid, ev_signed, agr_signed),
+                    )
+                    cur.execute(
+                        "ROLLBACK TO SAVEPOINT sp_imm_cte_ok; RELEASE SAVEPOINT sp_imm_cte_ok;"
+                    )
+
+                iconn.rollback()
+
+        # 8b. Deferred INSERT followed by GUC tenant switch before COMMIT also fails closed (GL001)
+        with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as gconn:
+            with gconn.cursor() as gcur:
+                set_tenant(gcur, tid)
+                b_guc = uuid.uuid4()
+                gcur.execute(
+                    insert_two_legs_sql,
+                    (
+                        b_guc,
+                        tid,
+                        ev_signed,
+                        agr_signed,
+                        "eng_imm_ok",
+                        Decimal("1.00"),
+                        b_guc,
+                        tid,
+                        ev_signed,
+                        agr_signed,
+                        "eng_imm_ok",
+                        "VARIATION_DRAFT_OR_APPROVED",
+                        "HARD_EXTERNAL_CASH",
+                        Decimal("1.00"),
+                        Decimal("999999.00"),
+                        clause_uid,
+                    ),
+                )
+                set_tenant(gcur, "t_other_ctx")
+                with pytest.raises(psycopg.Error) as exc_guc:
+                    gcur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                assert isinstance(map_psycopg_error(exc_guc.value), LedgerImbalanceError)
+            gconn.rollback()
+
+        # 9. Positive control under SET CONSTRAINTS ALL IMMEDIATE: valid server-rate 450.00 commits,
+        #    mismatched reversal under IMMEDIATE fails GL005, and SandboxEngine + probe succeed!
+        with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as pconn:
+            with pconn.cursor() as cur:
+                set_tenant(cur, tid)
+                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+
+                b_ok = uuid.uuid4()
+                cur.execute(
+                    insert_two_legs_sql,
+                    (
+                        b_ok,
+                        tid,
+                        ev_signed,
+                        agr_signed,
+                        "eng_imm_ok",
+                        Decimal("1.00"),
+                        b_ok,
+                        tid,
+                        ev_signed,
+                        agr_signed,
+                        "eng_imm_ok",
+                        "VARIATION_DRAFT_OR_APPROVED",
+                        "HARD_EXTERNAL_CASH",
+                        Decimal("1.00"),
+                        Decimal("450.00"),
+                        clause_uid,
+                    ),
+                )
+
+                # Mismatched reversal (400.00 != 450.00) under IMMEDIATE -> GL005
+                cur.execute("SAVEPOINT sp_bad_rev;")
+                b_bad_rev = uuid.uuid4()
+                with pytest.raises(psycopg.Error) as exc_rev:
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.conservation_ledger (
+                            tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                            engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                            economic_value, provenance_entity_uid, prev_hash, row_hash
+                        ) VALUES
+                            (%s, %s, 0, %s, %s, 'eng_imm_ok', 'ENGINEER_CAPACITY_SOURCE', NULL,
+                             1.00, 0.00, 0.00, %s, repeat('0', 64), repeat('0', 64)),
+                            (%s, %s, 0, %s, %s, 'eng_imm_ok',
+                             'VARIATION_DRAFT_OR_APPROVED', 'HARD_EXTERNAL_CASH',
+                             0.00, 1.00, 400.00, %s, repeat('0', 64), repeat('0', 64));
+                        """,
+                        (
+                            b_bad_rev,
+                            tid,
+                            ev_signed,
+                            agr_signed,
+                            receipt_uid,
+                            b_bad_rev,
+                            tid,
+                            ev_signed,
+                            agr_signed,
+                            receipt_uid,
+                        ),
+                    )
+                mapped_rev = map_psycopg_error(exc_rev.value)
+                assert isinstance(mapped_rev, EntitlementMismatchError)
+                assert mapped_rev.detail.context["reason"] == "invalid_reversal_economic_value"
+                cur.execute("ROLLBACK TO SAVEPOINT sp_bad_rev; RELEASE SAVEPOINT sp_bad_rev;")
+
+                cur.execute("SELECT * FROM graphlode.verify_chain_integrity(%s);", (tid,))
+                chain_row = cur.fetchone()
+                assert chain_row is not None and chain_row[0] is True and chain_row[1] == 2
+            pconn.commit()
+
+        # SandboxEngine (both 2-leg pipeline and 4-leg multi-engineer) & probe under IMMEDIATE
+        with pool.connection() as pinned_conn:
+            with pinned_conn.cursor() as pcur:
+                set_tenant(pcur, tid)
+                pcur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+
+            r_pipe = engine.dry_run(
+                DryRunRequest(
+                    tenant_id=tid,
+                    commit=False,
+                    ledger_entries=[
+                        LedgerEntrySpec(
+                            event_id=ev_signed,
+                            agreement_id=agr_signed,
+                            engineer_id="eng_imm_ok",
+                            bucket="ENGINEER_CAPACITY_SOURCE",
+                            credit_hours=Decimal("0.50"),
+                        ),
+                        LedgerEntrySpec(
+                            event_id=ev_signed,
+                            agreement_id=agr_signed,
+                            engineer_id="eng_imm_ok",
+                            bucket="VARIATION_DRAFT_OR_APPROVED",
+                            realization_class="HARD_EXTERNAL_CASH",
+                            debit_hours=Decimal("0.50"),
+                            economic_value=None,
+                            provenance_entity_uid=clause_uid,
+                        ),
+                    ],
+                ),
+                conn=pinned_conn,
+            )
+            assert r_pipe.valid
+
+            r_multi = engine.dry_run(
+                DryRunRequest(
+                    tenant_id=tid,
+                    commit=False,
+                    ledger_entries=[
+                        LedgerEntrySpec(
+                            event_id=ev_signed,
+                            agreement_id=agr_signed,
+                            engineer_id="eng_imm_ok",
+                            bucket="ENGINEER_CAPACITY_SOURCE",
+                            credit_hours=Decimal("0.25"),
+                        ),
+                        LedgerEntrySpec(
+                            event_id=ev_signed,
+                            agreement_id=agr_signed,
+                            engineer_id="eng_imm_ok2",
+                            bucket="ENGINEER_CAPACITY_SOURCE",
+                            credit_hours=Decimal("0.25"),
+                        ),
+                        LedgerEntrySpec(
+                            event_id=ev_signed,
+                            agreement_id=agr_signed,
+                            engineer_id="eng_imm_ok",
+                            bucket="COVERED_AYCE_DELIVERY",
+                            debit_hours=Decimal("0.25"),
+                        ),
+                        LedgerEntrySpec(
+                            event_id=ev_signed,
+                            agreement_id=agr_signed,
+                            engineer_id="eng_imm_ok2",
+                            bucket="COVERED_AYCE_DELIVERY",
+                            debit_hours=Decimal("0.25"),
+                        ),
+                    ],
+                ),
+                conn=pinned_conn,
+            )
+            assert r_multi.valid
+
+            with pinned_conn.cursor() as pcur:
+                pcur.execute("SAVEPOINT sp_probe_imm;")
+                pcur.execute(
+                    "SELECT passed FROM graphlode_ops.probe_candidate_batches(%s::jsonb);",
+                    (
+                        json.dumps(
+                            [
+                                {
+                                    "event_id": str(ev_signed),
+                                    "agreement_id": str(agr_signed),
+                                    "baseline_engineer_id": "eng_imm_ok",
+                                    "legs": [
+                                        {
+                                            "event_id": str(ev_signed),
+                                            "agreement_id": str(agr_signed),
+                                            "engineer_id": "eng_imm_ok",
+                                            "bucket": "ENGINEER_CAPACITY_SOURCE",
+                                            "debit_hours": "0.00",
+                                            "credit_hours": "1.00",
+                                        },
+                                        {
+                                            "event_id": str(ev_signed),
+                                            "agreement_id": str(agr_signed),
+                                            "engineer_id": "eng_imm_ok",
+                                            "bucket": "COVERED_AYCE_DELIVERY",
+                                            "debit_hours": "1.00",
+                                            "credit_hours": "0.00",
+                                        },
+                                    ],
+                                }
+                            ]
+                        ),
+                    ),
+                )
+                assert pcur.fetchone() == (True,)
+                pcur.execute("ROLLBACK TO SAVEPOINT sp_probe_imm; RELEASE SAVEPOINT sp_probe_imm;")
+
+        _ = probe
+        assert graphlode.__version__ == "0.1.2"
     finally:
         pool.close()
         _cleanup_tenant(db_endpoints.control_dsn, tid)
