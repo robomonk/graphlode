@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Final
 from uuid import UUID
 
@@ -59,6 +60,56 @@ def _resolve_age_vlabel(entity_type: str) -> str:
 def _format_tstzrange(valid_from: datetime, valid_to: datetime | None) -> str:
     end_str = valid_to.isoformat() if valid_to is not None else "infinity"
     return f"[{valid_from.isoformat()},{end_str})"
+
+
+def format_valid_window_utc(
+    valid_from: datetime | None,
+    valid_to: datetime | None,
+    *,
+    lower_inc: bool = True,
+    upper_inc: bool = False,
+) -> str:
+    """Format a UTC valid_window string bit-identical to SQL graphlode.format_tstzrange_utc."""
+    lb = "[" if lower_inc else "("
+    ub = "]" if upper_inc else ")"
+    lo = (
+        "-infinity"
+        if valid_from is None
+        else valid_from.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    )
+    hi = (
+        "infinity"
+        if valid_to is None
+        else valid_to.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    )
+    return f"{lb}{lo},{hi}{ub}"
+
+
+def compute_clause_terms_sha256(
+    *,
+    clause_code: str,
+    clause_category: str,
+    language: str,
+    sanitized_text: str,
+    rate_overrides: Mapping[str, Decimal | str | int | float],
+    valid_window_utc: str,
+) -> str:
+    """Compute deterministic SHA-256 digest of material clause terms (no metadata/embeddings)."""
+    norm_overrides = [
+        [str(k), str(Decimal(str(v)).quantize(Decimal("0.01")))]
+        for k, v in sorted(rate_overrides.items(), key=lambda kv: str(kv[0]))
+    ]
+    doc = {
+        "clause_category": str(clause_category),
+        "clause_code": str(clause_code),
+        "language": str(language),
+        "rate_overrides": norm_overrides,
+        "sanitized_text": str(sanitized_text),
+        "valid_window": valid_window_utc,
+    }
+    return hashlib.sha256(
+        json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _compute_entity_content_sha256(
@@ -173,10 +224,25 @@ class IngestionCoordinator:
                                         WHEN %s THEN EXCLUDED.loaded_hourly_cost
                                         ELSE graphlode.capacity_allocations.loaded_hourly_cost
                                     END,
-                                    allowed_tenant_ids = COALESCE(
-                                        EXCLUDED.allowed_tenant_ids,
-                                        graphlode.capacity_allocations.allowed_tenant_ids
-                                    );
+                                    allowed_tenant_ids = CASE
+                                        WHEN EXCLUDED.external_system = 'archive_bundle'
+                                             AND graphlode.capacity_allocations
+                                                 .allowed_tenant_ids IS NOT NULL
+                                             AND EXCLUDED.allowed_tenant_ids IS NOT NULL
+                                            THEN ARRAY(
+                                                SELECT DISTINCT x
+                                                  FROM pg_catalog.unnest(
+                                                      graphlode.capacity_allocations
+                                                          .allowed_tenant_ids
+                                                      || EXCLUDED.allowed_tenant_ids
+                                                  ) AS x
+                                                 ORDER BY x
+                                            )
+                                        ELSE COALESCE(
+                                            EXCLUDED.allowed_tenant_ids,
+                                            graphlode.capacity_allocations.allowed_tenant_ids
+                                        )
+                                    END;
                                 """,
                                 (
                                     eng.engineer_id,
@@ -694,9 +760,7 @@ class IngestionCoordinator:
                             external_system="graphlode_local",
                             external_entity_ref="latest_ingest",
                             entity_type="ingestion_diagnostic_report",
-                            payload={
-                                "diagnostics": [d.model_dump(mode="json") for d in remaining]
-                            },
+                            payload={"diagnostics": [d.model_dump(mode="json") for d in remaining]},
                             valid_from_iso="-infinity",
                             valid_to_iso="infinity",
                             valid_window_str="[-infinity,infinity)",
@@ -710,6 +774,59 @@ class IngestionCoordinator:
             raise
         return removed
 
+    def merge_tenant_diagnostics(
+        self,
+        tenant_id: str,
+        new_diagnostics: Sequence[IngestionDiagnostic],
+    ) -> None:
+        """Append/deduplicate diagnostics into active tenant report without erasing prior rows."""
+        if not new_diagnostics:
+            return
+        tid = validate_tenant_slug(tenant_id)
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                self._begin_tenant_tx(cur, tid)
+                cur.execute(
+                    """
+                    SELECT canonical_payload
+                      FROM graphlode.domain_entities
+                     WHERE tenant_id = %s
+                       AND external_system = 'graphlode_local'
+                       AND external_entity_ref = 'latest_ingest'
+                       AND entity_type = 'ingestion_diagnostic_report'
+                       AND tx_superseded_at IS NULL
+                     ORDER BY tx_recorded_at DESC
+                     LIMIT 1
+                     FOR UPDATE;
+                    """,
+                    (tid,),
+                )
+                ex_row = cur.fetchone()
+                existing_diags: list[IngestionDiagnostic] = []
+                if ex_row is not None:
+                    raw_p = json.loads(ex_row[0]) if isinstance(ex_row[0], str) else ex_row[0]
+                    existing_diags = _parse_stored_diagnostics(raw_p)
+                merged = _dedup_diagnostics([*existing_diags, *new_diagnostics])
+                if merged:
+                    self._upsert_domain_entity(
+                        cur,
+                        tenant_id=tid,
+                        external_system="graphlode_local",
+                        external_entity_ref="latest_ingest",
+                        entity_type="ingestion_diagnostic_report",
+                        payload={"diagnostics": [d.model_dump(mode="json") for d in merged]},
+                        valid_from_iso="-infinity",
+                        valid_to_iso="infinity",
+                        valid_window_str="[-infinity,infinity)",
+                        embedding_vec=None,
+                    )
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
     def ingest_bundle(
         self,
         bundle: CanonicalIngestionBundle,
@@ -718,6 +835,7 @@ class IngestionCoordinator:
         sync_engineers: bool = True,
         refresh_hourly_costs: bool = False,
         persist_diagnostics: bool = True,
+        prune_absent_upstream_clauses: bool = True,
     ) -> ArchiveIngestResponse:
         # Stage 1 pre-compute embeddings outside any database transaction (with brownout fallback)
         clause_vecs, clause_model_id = (
@@ -774,15 +892,41 @@ class IngestionCoordinator:
         diagnostics = list(bundle.diagnostics)
         tenants_synced = 0
         agreements_upserted = 0
+        agreements_demoted = 0
         work_events_upserted = 0
         timesheets_upserted = 0
         clauses_extracted = 0
+        clauses_superseded = 0
         waivers_extracted = 0
         chatter_messages_upserted = 0
 
         pool = self._get_pool()
         try:
             for tid in tenant_ids_ordered:
+                # 0. Snapshot pre-ingest SDM_SIGNED_OFF agreements & canonical fingerprints
+                pre_signed_agrs: list[tuple[UUID, str, str]] = []
+                with pool.connection() as conn, conn.cursor() as cur:
+                    self._begin_tenant_tx(cur, tid)
+                    cur.execute(
+                        """
+                        SELECT agreement_id,
+                               external_agreement_ref,
+                               COALESCE(
+                                   NULLIF(pg_catalog.btrim(signed_terms_sha256), ''),
+                                   graphlode.compute_agreement_terms_sha256(%s, agreement_id)
+                               )
+                          FROM graphlode.agreements
+                         WHERE tenant_id = %s
+                           AND ruleset_status = 'SDM_SIGNED_OFF';
+                        """,
+                        (tid, tid),
+                    )
+                    for srow in cur.fetchall():
+                        s_uid = srow[0] if isinstance(srow[0], UUID) else UUID(str(srow[0]))
+                        if srow[2] is not None:
+                            pre_signed_agrs.append((s_uid, str(srow[1]), str(srow[2]).strip()))
+                    conn.rollback()
+
                 # 1. Tenants & studio mappings
                 t_rows = [t for t in bundle.tenants if t.tenant_id == tid]
                 t_maps = [
@@ -861,12 +1005,104 @@ class IngestionCoordinator:
                         with conn.cursor() as cur:
                             self._begin_tenant_tx(cur, tid)
                             for cl_obj, vec in batch_cls:
-                                clauses_extracted += self._upsert_clause(
+                                c_ext, c_sup = self._upsert_clause(
                                     cur,
                                     tid,
                                     cl_obj,
                                     vec,
                                     embedding_model_id=clause_model_id,
+                                )
+                                clauses_extracted += c_ext
+                                clauses_superseded += c_sup
+                        conn.commit()
+
+                # 3b. Prune absent upstream clauses on full archive_bundle re-ingests
+                if prune_absent_upstream_clauses and bundle.external_system == "archive_bundle":
+                    agrs_with_atts = [a for a in t_agrs if a.contract_attachments]
+                    if agrs_with_atts:
+                        with pool.connection() as conn, conn.cursor() as cur:
+                            self._begin_tenant_tx(cur, tid)
+                            for agr_att in agrs_with_atts:
+                                incoming_refs = [
+                                    c.external_clause_ref
+                                    for c, _ in t_clauses
+                                    if c.external_agreement_ref == agr_att.external_agreement_ref
+                                    and c.clause_origin == "upstream"
+                                ]
+                                cur.execute(
+                                    """
+                                    UPDATE graphlode.domain_entities
+                                       SET tx_superseded_at = now()
+                                     WHERE tenant_id = %s
+                                       AND external_system = 'archive_bundle'
+                                       AND entity_type = 'contract_clause'
+                                       AND tx_superseded_at IS NULL
+                                       AND canonical_payload->>'external_agreement_ref' = %s
+                                       AND COALESCE(
+                                               canonical_payload->>'clause_origin',
+                                               'upstream'
+                                           ) = 'upstream'
+                                       AND NOT (
+                                           COALESCE(external_entity_ref, '') = ANY(%s::text[])
+                                       );
+                                    """,
+                                    (tid, agr_att.external_agreement_ref, incoming_refs),
+                                )
+                                clauses_superseded += max(0, cur.rowcount)
+                            conn.commit()
+
+                # 3c. Recompute canonical commercial + clause fingerprint; demote on material drift
+                if pre_signed_agrs:
+                    with pool.connection() as conn, conn.cursor() as cur:
+                        self._begin_tenant_tx(cur, tid)
+                        for s_uid, s_ext_ref, prior_sha in pre_signed_agrs:
+                            cur.execute(
+                                """
+                                SELECT ruleset_status,
+                                       graphlode.compute_agreement_terms_sha256(%s, %s)
+                                  FROM graphlode.agreements
+                                 WHERE tenant_id = %s AND agreement_id = %s
+                                 FOR UPDATE;
+                                """,
+                                (tid, s_uid, tid, s_uid),
+                            )
+                            chk = cur.fetchone()
+                            if chk is None or str(chk[0]) != "SDM_SIGNED_OFF":
+                                continue
+                            new_sha = str(chk[1]).strip() if chk[1] is not None else ""
+                            if new_sha != prior_sha:
+                                cur.execute(
+                                    """
+                                    UPDATE graphlode.agreements
+                                       SET ruleset_status = 'DRAFT_UNVERIFIED',
+                                           signed_off_by = NULL,
+                                           signed_off_at = NULL,
+                                           signed_terms_sha256 = NULL
+                                     WHERE tenant_id = %s AND agreement_id = %s;
+                                    """,
+                                    (tid, s_uid),
+                                )
+                                agreements_demoted += 1
+                                diagnostics.append(
+                                    IngestionDiagnostic(
+                                        code="agreement_sign_off_demoted",
+                                        message=(
+                                            f"Agreement {s_ext_ref} commercial terms or governing "
+                                            "clauses changed on re-ingest; SDM sign-off reset to "
+                                            "DRAFT_UNVERIFIED (GL002 armed)."
+                                        ),
+                                        tenant_id=tid,
+                                        external_record_ref=s_ext_ref,
+                                    )
+                                )
+                            else:
+                                cur.execute(
+                                    """
+                                    UPDATE graphlode.agreements
+                                       SET signed_terms_sha256 = COALESCE(signed_terms_sha256, %s)
+                                     WHERE tenant_id = %s AND agreement_id = %s;
+                                    """,
+                                    (new_sha, tid, s_uid),
                                 )
                         conn.commit()
 
@@ -1042,9 +1278,11 @@ class IngestionCoordinator:
             engineers_synced=eng_count,
             tenants_synced=tenants_synced,
             agreements_upserted=agreements_upserted,
+            agreements_demoted=agreements_demoted,
             work_events_upserted=work_events_upserted,
             timesheets_upserted=timesheets_upserted,
             clauses_extracted=clauses_extracted,
+            clauses_superseded=clauses_superseded,
             waivers_extracted=waivers_extracted,
             chatter_messages_upserted=chatter_messages_upserted,
             diagnostics=diagnostics,
@@ -1189,9 +1427,65 @@ class IngestionCoordinator:
         vec: list[float],
         *,
         embedding_model_id: str | None = None,
-    ) -> int:
+    ) -> tuple[int, int]:
         win_str = _format_tstzrange(cl_obj.valid_from, cl_obj.valid_to)
-        payload = {
+        if cl_obj.clause_origin == "upstream":
+            incoming_sha = compute_clause_terms_sha256(
+                clause_code=cl_obj.clause_code,
+                clause_category=cl_obj.clause_category,
+                language=cl_obj.language,
+                sanitized_text=cl_obj.sanitized_text,
+                rate_overrides=cl_obj.rate_overrides,
+                valid_window_utc=format_valid_window_utc(cl_obj.valid_from, cl_obj.valid_to),
+            )
+            cur.execute(
+                """
+                SELECT canonical_payload
+                  FROM graphlode.domain_entities
+                 WHERE tenant_id = %s
+                   AND external_system = %s
+                   AND entity_type = 'contract_clause'
+                   AND external_entity_ref = %s
+                   AND tx_superseded_at IS NULL
+                 FOR UPDATE;
+                """,
+                (tenant_id, cl_obj.external_system, cl_obj.external_clause_ref),
+            )
+            act_row = cur.fetchone()
+            if act_row is not None:
+                act_p = json.loads(act_row[0]) if isinstance(act_row[0], str) else act_row[0]
+                if (
+                    isinstance(act_p, dict)
+                    and act_p.get("clause_origin") == "workbench_rider"
+                    and act_p.get("overridden_upstream_sha256") == incoming_sha
+                ):
+                    return (0, 0)
+            else:
+                cur.execute(
+                    """
+                    SELECT canonical_payload
+                      FROM graphlode.domain_entities
+                     WHERE tenant_id = %s
+                       AND external_system = %s
+                       AND entity_type = 'contract_clause'
+                       AND external_entity_ref = %s
+                       AND tx_superseded_at IS NOT NULL
+                     ORDER BY tx_superseded_at DESC, tx_recorded_at DESC
+                     LIMIT 1;
+                    """,
+                    (tenant_id, cl_obj.external_system, cl_obj.external_clause_ref),
+                )
+                sup_row = cur.fetchone()
+                if sup_row is not None:
+                    sup_p = json.loads(sup_row[0]) if isinstance(sup_row[0], str) else sup_row[0]
+                    if (
+                        isinstance(sup_p, dict)
+                        and sup_p.get("superseded_by_workbench") is True
+                        and sup_p.get("superseded_upstream_sha256") == incoming_sha
+                    ):
+                        return (0, 0)
+
+        payload: dict[str, Any] = {
             "untrusted_data": True,
             "external_agreement_ref": cl_obj.external_agreement_ref,
             "clause_code": cl_obj.clause_code,
@@ -1199,8 +1493,14 @@ class IngestionCoordinator:
             "language": cl_obj.language,
             "sanitized_text": cl_obj.sanitized_text,
             "rate_overrides": {k: str(v) for k, v in sorted(cl_obj.rate_overrides.items())},
+            "clause_origin": cl_obj.clause_origin,
         }
-        c_uid, _, _, _ = self._upsert_domain_entity(
+        if cl_obj.rider_slug is not None:
+            payload["rider_slug"] = cl_obj.rider_slug
+        if cl_obj.overridden_upstream_sha256 is not None:
+            payload["overridden_upstream_sha256"] = cl_obj.overridden_upstream_sha256
+
+        c_uid, sup_uid, _, _ = self._upsert_domain_entity(
             cur,
             tenant_id=tenant_id,
             external_system=cl_obj.external_system,
@@ -1230,7 +1530,7 @@ class IngestionCoordinator:
                 "RETURN id(c)",
                 {"agr_id": str(agr_id), "uid": str(c_uid), "etype": "contract_clause"},
             )
-        return 1
+        return (1, 1 if sup_uid is not None else 0)
 
     def _upsert_work_event(
         self,
@@ -1548,9 +1848,11 @@ class IngestionCoordinator:
             tenant_id=tid,
             engineers_synced=ing_res.engineers_synced,
             agreements_upserted=ing_res.agreements_upserted,
+            agreements_demoted=ing_res.agreements_demoted,
             work_events_upserted=ing_res.work_events_upserted,
             timesheets_upserted=ing_res.timesheets_upserted,
             clauses_extracted=ing_res.clauses_extracted,
+            clauses_superseded=ing_res.clauses_superseded,
             waivers_extracted=ing_res.waivers_extracted,
             chatter_messages_upserted=ing_res.chatter_messages_upserted,
             cursors=final_cursors,

@@ -9,16 +9,23 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import pq
 
-from graphlode.db.errors import GraphlodeConstraintError, map_psycopg_error
+from graphlode.db.errors import (
+    ConstraintDetail,
+    EntitlementMismatchError,
+    GraphlodeConstraintError,
+    map_psycopg_error,
+)
 from graphlode.sandbox.models import (
     DryRunRequest,
     DryRunResponse,
+    LedgerEntrySpec,
     TrajectoryRecord,
 )
 from graphlode.sandbox.outbox import (
@@ -34,8 +41,27 @@ INSERT INTO graphlode.conservation_ledger (
     engineer_id, bucket, realization_class, debit_hours, credit_hours,
     economic_value, provenance_entity_uid, prev_hash, row_hash
 ) VALUES
-    (%s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, repeat('0', 64), repeat('0', 64)),
-    (%s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, repeat('0', 64), repeat('0', 64));
+    (
+        %s, %s, 0, %s, %s, %s, %s, %s, %s, %s,
+        COALESCE(
+            %s::numeric(14,2),
+            graphlode.compute_expected_ledger_economic_value(
+                %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+        ),
+        %s, repeat('0', 64), repeat('0', 64)
+    ),
+    (
+        %s, %s, 0, %s, %s, %s, %s, %s, %s, %s,
+        COALESCE(
+            %s::numeric(14,2),
+            graphlode.compute_expected_ledger_economic_value(
+                %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+        ),
+        %s, repeat('0', 64), repeat('0', 64)
+    )
+RETURNING entry_id, economic_value;
 """
 
 
@@ -138,10 +164,14 @@ class SandboxEngine:
         *,
         trajectory_sink: TrajectorySink | None = None,
         default_grace_seconds: int = 60,
+        require_timesheets_on_commit: bool = False,
+        forbid_commit_domain_entities: bool = False,
     ) -> None:
         self._pool = pool
         self._trajectory_sink = trajectory_sink
         self._default_grace_seconds = default_grace_seconds
+        self._require_timesheets_on_commit = require_timesheets_on_commit
+        self._forbid_commit_domain_entities = forbid_commit_domain_entities
 
     @staticmethod
     def _serialize_action_payload(request: DryRunRequest) -> dict[str, Any]:
@@ -183,19 +213,26 @@ class SandboxEngine:
         *,
         owns_outer_tx: bool,
         t0: float,
-    ) -> DryRunResponse:
+    ) -> tuple[DryRunResponse, DryRunRequest]:
         tid = request.tenant_id
         inserted_entities: list[UUID] = []
         queued_outbox: list[UUID] = []
         savepoint_opened = False
 
         # Sub-millisecond pipelined fast path for pure 2-leg speculative ledger dry-runs
+        has_auto_monetized_reversal = any(
+            leg.economic_value is None
+            and leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+            and leg.credit_hours > Decimal("0.00")
+            for leg in request.ledger_entries
+        )
         if (
             not request.commit
             and len(request.ledger_entries) == 2
             and not request.domain_entities
             and not request.cypher_calls
             and not request.outbox_notes
+            and not has_auto_monetized_reversal
         ):
             l0, l1 = request.ledger_entries[0], request.ledger_entries[1]
             try:
@@ -223,6 +260,15 @@ class SandboxEngine:
                             l0.debit_hours,
                             l0.credit_hours,
                             l0.economic_value,
+                            tid,
+                            l0.event_id,
+                            l0.agreement_id,
+                            l0.engineer_id,
+                            l0.bucket,
+                            l0.realization_class,
+                            l0.debit_hours,
+                            l0.credit_hours,
+                            l0.provenance_entity_uid,
                             l0.provenance_entity_uid,
                             request.tx_batch_id,
                             tid,
@@ -234,10 +280,20 @@ class SandboxEngine:
                             l1.debit_hours,
                             l1.credit_hours,
                             l1.economic_value,
+                            tid,
+                            l1.event_id,
+                            l1.agreement_id,
+                            l1.engineer_id,
+                            l1.bucket,
+                            l1.realization_class,
+                            l1.debit_hours,
+                            l1.credit_hours,
+                            l1.provenance_entity_uid,
                             l1.provenance_entity_uid,
                         ),
                         prepare=True,
                     )
+                    ret_rows = cur.fetchall()
                     cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
                     cur.execute("SET CONSTRAINTS ALL DEFERRED;")
                     cur.execute("ROLLBACK TO SAVEPOINT sp_branch;")
@@ -245,22 +301,40 @@ class SandboxEngine:
                 savepoint_opened = False
                 if owns_outer_tx:
                     conn.rollback()
+                resolved_req = request
+                if len(ret_rows) == 2 and (l0.economic_value is None or l1.economic_value is None):
+                    resolved_req = request.model_copy(
+                        update={
+                            "ledger_entries": [
+                                l0.model_copy(
+                                    update={"economic_value": Decimal(str(ret_rows[0][1]))}
+                                ),
+                                l1.model_copy(
+                                    update={"economic_value": Decimal(str(ret_rows[1][1]))}
+                                ),
+                            ]
+                        }
+                    )
                 latency_us = max(1, int((time.perf_counter() - t0) * 1_000_000))
-                return DryRunResponse(
-                    valid=True,
-                    committed=False,
-                    episode_id=request.episode_id,
-                    attempt_index=request.attempt_index,
-                    tx_batch_id=request.tx_batch_id,
-                    latency_us=latency_us,
+                return (
+                    DryRunResponse(
+                        valid=True,
+                        committed=False,
+                        episode_id=request.episode_id,
+                        attempt_index=request.attempt_index,
+                        tx_batch_id=request.tx_batch_id,
+                        latency_us=latency_us,
+                    ),
+                    resolved_req,
                 )
-            except psycopg.Error as exc:
+            except (psycopg.Error, GraphlodeConstraintError) as exc:
                 self._recover_failed_branch(
                     conn, owns_outer_tx=owns_outer_tx, sp_open=savepoint_opened
                 )
-                return self._build_error_response(request, exc, t0)
+                return self._build_error_response(request, exc, t0), request
 
         try:
+            resolved_legs: list[LedgerEntrySpec] = []
             with conn.cursor() as cur:
                 if owns_outer_tx:
                     cur.execute("SET LOCAL lock_timeout = '250ms';")
@@ -271,6 +345,24 @@ class SandboxEngine:
                 )
                 cur.execute("SAVEPOINT sp_branch;")
                 savepoint_opened = True
+
+                if (
+                    request.commit
+                    and self._forbid_commit_domain_entities
+                    and request.domain_entities
+                ):
+                    raise EntitlementMismatchError(
+                        ConstraintDetail(
+                            code="GL005",
+                            error="EntitlementMismatchError",
+                            tenant_id=tid,
+                            tx_batch_id=request.tx_batch_id,
+                            context={
+                                "domain_entities_count": len(request.domain_entities),
+                                "reason": "untrusted_commit_domain_entities",
+                            },
+                        )
+                    )
 
                 for ent in request.domain_entities:
                     ent_uid = ent.entity_uid or uuid4()
@@ -308,6 +400,54 @@ class SandboxEngine:
                     _ = cur.fetchall()
 
                 for leg in request.ledger_entries:
+                    leg_econ = leg.economic_value
+                    if (
+                        leg_econ is None
+                        and leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                        and leg.credit_hours > Decimal("0.00")
+                        and leg.debit_hours == Decimal("0.00")
+                    ):
+                        cur.execute(
+                            """
+                            SELECT cl.economic_value
+                              FROM graphlode.conservation_ledger cl
+                             WHERE cl.tenant_id = %s
+                               AND cl.event_id = %s
+                               AND cl.agreement_id = %s
+                               AND cl.bucket = %s
+                               AND COALESCE(cl.realization_class, '') = %s
+                               AND (
+                                   (cl.debit_hours = %s AND cl.credit_hours = 0.00)
+                                   OR (cl.credit_hours = %s AND cl.debit_hours = 0.00)
+                               )
+                             GROUP BY cl.economic_value
+                            HAVING COUNT(*) FILTER (
+                                       WHERE cl.debit_hours = %s AND cl.credit_hours = 0.00
+                                   )
+                                 > COUNT(*) FILTER (
+                                       WHERE cl.credit_hours = %s AND cl.debit_hours = 0.00
+                                   )
+                             ORDER BY cl.economic_value ASC
+                             LIMIT 1;
+                            """,
+                            (
+                                tid,
+                                leg.event_id,
+                                leg.agreement_id,
+                                leg.bucket,
+                                leg.realization_class or "",
+                                leg.credit_hours,
+                                leg.credit_hours,
+                                leg.credit_hours,
+                                leg.credit_hours,
+                            ),
+                        )
+                        unrev_row = cur.fetchone()
+                        if unrev_row is not None:
+                            leg_econ = Decimal(str(unrev_row[0])).quantize(Decimal("0.01"))
+                        else:
+                            leg_econ = Decimal("0.00")
+
                     cur.execute(
                         """
                         INSERT INTO graphlode.conservation_ledger (
@@ -317,8 +457,15 @@ class SandboxEngine:
                         ) VALUES (
                             %s, %s, 0, %s, %s,
                             %s, %s, %s, %s, %s,
-                            %s, %s, repeat('0', 64), repeat('0', 64)
-                        );
+                            COALESCE(
+                                %s::numeric(14,2),
+                                graphlode.compute_expected_ledger_economic_value(
+                                    %s, %s, %s, %s, %s, %s, %s, %s, %s
+                                )
+                            ),
+                            %s, repeat('0', 64), repeat('0', 64)
+                        )
+                        RETURNING economic_value;
                         """,
                         (
                             request.tx_batch_id,
@@ -330,10 +477,26 @@ class SandboxEngine:
                             leg.realization_class,
                             leg.debit_hours,
                             leg.credit_hours,
-                            leg.economic_value,
+                            leg_econ,
+                            tid,
+                            leg.event_id,
+                            leg.agreement_id,
+                            leg.engineer_id,
+                            leg.bucket,
+                            leg.realization_class,
+                            leg.debit_hours,
+                            leg.credit_hours,
+                            leg.provenance_entity_uid,
                             leg.provenance_entity_uid,
                         ),
                     )
+                    ins_econ = cur.fetchone()
+                    resolved_val = (
+                        Decimal(str(ins_econ[0])).quantize(Decimal("0.01"))
+                        if ins_econ is not None
+                        else Decimal("0.00")
+                    )
+                    resolved_legs.append(leg.model_copy(update={"economic_value": resolved_val}))
 
                 for note in request.outbox_notes:
                     obx_id = insert_outbox_note_on_cursor(
@@ -347,6 +510,64 @@ class SandboxEngine:
 
                 cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
                 cur.execute("SET CONSTRAINTS ALL DEFERRED;")
+
+                if request.commit and self._require_timesheets_on_commit:
+                    src_net_by_event: dict[UUID, Decimal] = {}
+                    for leg in resolved_legs:
+                        if leg.bucket == "ENGINEER_CAPACITY_SOURCE":
+                            src_net_by_event[leg.event_id] = src_net_by_event.get(
+                                leg.event_id, Decimal("0.00")
+                            ) + (leg.credit_hours - leg.debit_hours)
+                    for ev_id, net_src in src_net_by_event.items():
+                        if net_src <= Decimal("0.00"):
+                            continue
+                        cur.execute(
+                            """
+                            SELECT COUNT(*),
+                                   COALESCE(
+                                       SUM(
+                                           CASE
+                                               WHEN pg_catalog.btrim(
+                                                        COALESCE(canonical_payload->>'hours', '')
+                                                    ) ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                                   THEN pg_catalog.btrim(
+                                                            canonical_payload->>'hours'
+                                                        )::NUMERIC(14,2)
+                                               ELSE 0.00
+                                           END
+                                       ),
+                                       0.00
+                                   )
+                              FROM graphlode.domain_entities
+                             WHERE tenant_id = %s
+                               AND entity_type = 'timesheet_entry'
+                               AND tx_superseded_at IS NULL
+                               AND canonical_payload->>'event_id' = %s;
+                            """,
+                            (tid, str(ev_id)),
+                        )
+                        ts_row = cur.fetchone()
+                        ts_cnt = int(ts_row[0]) if ts_row is not None else 0
+                        ts_hrs = (
+                            Decimal(str(ts_row[1])).quantize(Decimal("0.01"))
+                            if ts_row is not None
+                            else Decimal("0.00")
+                        )
+                        if ts_cnt == 0 or ts_hrs <= Decimal("0.00"):
+                            raise EntitlementMismatchError(
+                                ConstraintDetail(
+                                    code="GL005",
+                                    error="EntitlementMismatchError",
+                                    tenant_id=tid,
+                                    tx_batch_id=request.tx_batch_id,
+                                    context={
+                                        "event_id": str(ev_id),
+                                        "timesheet_count": ts_cnt,
+                                        "timesheet_hours": f"{ts_hrs:.2f}",
+                                        "reason": "awaiting_recorded_timesheets",
+                                    },
+                                )
+                            )
 
                 if request.commit:
                     cur.execute("RELEASE SAVEPOINT sp_branch;")
@@ -364,22 +585,28 @@ class SandboxEngine:
                 else:
                     conn.rollback()
 
+            resolved_req = (
+                request.model_copy(update={"ledger_entries": resolved_legs})
+                if resolved_legs
+                else request
+            )
             latency_us = max(1, int((time.perf_counter() - t0) * 1_000_000))
-            return DryRunResponse(
-                valid=True,
-                committed=request.commit,
-                episode_id=request.episode_id,
-                attempt_index=request.attempt_index,
-                tx_batch_id=request.tx_batch_id,
-                inserted_entity_uids=inserted_entities,
-                queued_outbox_ids=queued_outbox,
-                latency_us=latency_us,
+            return (
+                DryRunResponse(
+                    valid=True,
+                    committed=request.commit,
+                    episode_id=request.episode_id,
+                    attempt_index=request.attempt_index,
+                    tx_batch_id=request.tx_batch_id,
+                    inserted_entity_uids=inserted_entities,
+                    queued_outbox_ids=queued_outbox,
+                    latency_us=latency_us,
+                ),
+                resolved_req,
             )
-        except psycopg.Error as exc:
-            self._recover_failed_branch(
-                conn, owns_outer_tx=owns_outer_tx, sp_open=savepoint_opened
-            )
-            return self._build_error_response(request, exc, t0)
+        except (psycopg.Error, GraphlodeConstraintError) as exc:
+            self._recover_failed_branch(conn, owns_outer_tx=owns_outer_tx, sp_open=savepoint_opened)
+            return self._build_error_response(request, exc, t0), request
 
     @staticmethod
     def _recover_failed_branch(
@@ -464,24 +691,24 @@ class SandboxEngine:
 
         if conn is not None:
             owns_outer = conn.info.transaction_status == pq.TransactionStatus.IDLE
-            resp = self._execute_on_connection(
+            resp, rec_req = self._execute_on_connection(
                 conn,
                 request,
                 owns_outer_tx=owns_outer,
                 t0=t0,
             )
-            self._record_trajectory(request, resp)
+            self._record_trajectory(rec_req, resp)
             return resp
 
         if self._pool is None:
             raise RuntimeError("SandboxEngine requires either a ConnectionCheckoutPool or conn")
 
         with self._pool.connection() as pooled_conn:
-            resp = self._execute_on_connection(
+            resp, rec_req = self._execute_on_connection(
                 pooled_conn,
                 request,
                 owns_outer_tx=True,
                 t0=t0,
             )
-        self._record_trajectory(request, resp)
+        self._record_trajectory(rec_req, resp)
         return resp

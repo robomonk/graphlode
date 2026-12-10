@@ -3,7 +3,8 @@
 
 Zero top-level third-party imports and zero graphlode.* imports. Applies allowlist-inverted
 HMAC-SHA256 pseudonymization anchored on commercial_partner_id across structured JSON/JSONL,
-HTML chatter, and bilingual EN/AR contracts while preserving relational/temporal joins.
+HTML chatter, custom x_* Odoo Studio fields, and bilingual EN/AR contracts while preserving
+relational/temporal joins, operational picklists, and contract clause structure.
 """
 
 from __future__ import annotations
@@ -19,10 +20,12 @@ import re
 import secrets
 import sys
 import unicodedata
+import urllib.parse
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _ALLOWED_ROOT_FILES = frozenset(
     {
@@ -37,17 +40,243 @@ _ALLOWED_ROOT_FILES = frozenset(
     }
 )
 
+_MODEL_TO_JSONL: dict[str, tuple[str, ...]] = {
+    "res.partner": ("partners.jsonl",),
+    "hr.employee": ("employees.jsonl",),
+    "sale.order": ("agreements.jsonl",),
+    "helpdesk.ticket": ("work_events.jsonl",),
+    "project.task": ("work_events.jsonl",),
+    "account.analytic.line": ("timesheets.jsonl",),
+    "mail.message": ("chatter.jsonl",),
+}
+
+_CANONICAL_FILE_KEYS: dict[str, frozenset[str]] = {
+    "manifest.json": frozenset(
+        {
+            "format_version",
+            "exported_at",
+            "tenants",
+            "contract_files",
+            "scrubbed",
+            "scrubber_version",
+        }
+    ),
+    "partners.jsonl": frozenset(
+        {
+            "id",
+            "tenant_id",
+            "tenant_slug",
+            "external_tenant_ref",
+            "name",
+            "display_name",
+            "commercial_company_name",
+            "parent_name",
+            "is_company",
+            "commercial_partner_id",
+            "parent_id",
+            "email",
+            "phone",
+            "mobile",
+            "vat",
+            "iban",
+            "street",
+            "street2",
+            "city",
+            "zip",
+            "country_code",
+            "currency_code",
+            "currency_id",
+            "work_calendar_code",
+            "timezone_iana",
+            "tz",
+            "holiday_dates",
+            "regulatory_profile",
+            "required_clearances",
+            "write_date",
+        }
+    ),
+    "employees.jsonl": frozenset(
+        {
+            "id",
+            "engineer_id",
+            "engineer_slug",
+            "external_engineer_ref",
+            "name",
+            "active",
+            "hourly_cost",
+            "loaded_hourly_cost",
+            "partner_id",
+            "user_partner_id",
+            "work_contact_id",
+            "work_email",
+            "email",
+            "mobile_phone",
+            "work_phone",
+            "phone",
+            "held_clearances",
+            "skill_tags",
+            "shift_minutes_free",
+            "allowed_tenant_ids",
+            "write_date",
+        }
+    ),
+    "agreements.jsonl": frozenset(
+        {
+            "id",
+            "tenant_id",
+            "partner_id",
+            "name",
+            "agreement_ref",
+            "external_agreement_ref",
+            "client_order_ref",
+            "note",
+            "terms",
+            "archetype",
+            "date_start",
+            "date_order",
+            "valid_from",
+            "date_end",
+            "validity_date",
+            "valid_to",
+            "monthly_mrr",
+            "amount_untaxed",
+            "target_ehr_floor",
+            "prepaid_hours_cap",
+            "rate_card_matrix",
+            "contract_attachments",
+            "write_date",
+        }
+    ),
+    "work_events.jsonl": frozenset(
+        {
+            "id",
+            "tenant_id",
+            "partner_id",
+            "source_model",
+            "external_source_model",
+            "external_event_ref",
+            "agreement_ref",
+            "external_agreement_ref",
+            "sale_order_id",
+            "name",
+            "subject",
+            "description",
+            "priority",
+            "priority_level",
+            "escalation_tier",
+            "service_timestamp",
+            "create_date",
+            "authoritative_sla_due_at",
+            "sla_deadline",
+            "date_deadline",
+            "ci_asset_refs",
+            "write_date",
+        }
+    ),
+    "timesheets.jsonl": frozenset(
+        {
+            "id",
+            "tenant_id",
+            "partner_id",
+            "source_model",
+            "external_source_model",
+            "external_timesheet_ref",
+            "event_ref",
+            "external_event_ref",
+            "helpdesk_ticket_id",
+            "task_id",
+            "employee_id",
+            "engineer_id",
+            "name",
+            "description",
+            "hours",
+            "unit_amount",
+            "service_timestamp",
+            "date",
+            "write_date",
+        }
+    ),
+    "chatter.jsonl": frozenset(
+        {
+            "id",
+            "tenant_id",
+            "model",
+            "external_source_model",
+            "external_message_ref",
+            "res_id",
+            "event_ref",
+            "external_event_ref",
+            "agreement_ref",
+            "external_agreement_ref",
+            "author_id",
+            "partner_id",
+            "author_name",
+            "author_employee_ref",
+            "author_is_internal_staff",
+            "email_from",
+            "reply_to",
+            "record_name",
+            "subject",
+            "body",
+            "sanitized_text",
+            "subtype_xmlid",
+            "partner_ids",
+            "recipient_partner_ids",
+            "service_timestamp",
+            "date",
+            "valid_from",
+            "valid_to",
+            "write_date",
+        }
+    ),
+    "studio_mappings.jsonl": frozenset(
+        {
+            "tenant_id",
+            "source_model",
+            "field_aliases",
+            "value_maps",
+            "defaults",
+        }
+    ),
+}
+
+_STRUCTURAL_REF_KEYS_BY_FILE: dict[str, frozenset[str]] = {
+    "agreements.jsonl": frozenset(
+        {"name", "agreement_ref", "external_agreement_ref", "client_order_ref"}
+    ),
+    "work_events.jsonl": frozenset(
+        {"external_event_ref", "agreement_ref", "external_agreement_ref"}
+    ),
+    "timesheets.jsonl": frozenset({"external_timesheet_ref", "event_ref", "external_event_ref"}),
+    "chatter.jsonl": frozenset(
+        {
+            "external_message_ref",
+            "res_id",
+            "event_ref",
+            "external_event_ref",
+            "agreement_ref",
+            "external_agreement_ref",
+        }
+    ),
+}
+
 _STRUCTURAL_SKIP_KEYS = frozenset(
     {
         "id",
         "parent_id",
         "commercial_partner_id",
         "partner_id",
+        "user_partner_id",
+        "work_contact_id",
+        "sale_order_id",
+        "helpdesk_ticket_id",
+        "task_id",
         "tenant_id",
         "tenant_slug",
         "agreement_id",
         "agreement_ref",
         "external_agreement_ref",
+        "client_order_ref",
         "event_id",
         "event_ref",
         "external_event_ref",
@@ -68,10 +297,15 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
         "author_id",
         "author_employee_ref",
         "author_is_internal_staff",
+        "partner_ids",
+        "recipient_partner_ids",
+        "subtype_xmlid",
         "is_company",
         "active",
         "archetype",
+        "country_code",
         "currency_code",
+        "currency_id",
         "work_calendar_code",
         "timezone_iana",
         "tz",
@@ -94,6 +328,8 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
         "tenants",
         "format_version",
         "exported_at",
+        "scrubbed",
+        "scrubber_version",
         "date",
         "date_start",
         "date_end",
@@ -108,6 +344,7 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
         "sla_deadline",
         "date_deadline",
         "monthly_mrr",
+        "amount_untaxed",
         "target_ehr_floor",
         "prepaid_hours_cap",
         "hours",
@@ -124,11 +361,48 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
 
 _STEM_STOPWORDS = frozenset(
     {
+        "active",
+        "directory",
+        "clause",
+        "section",
+        "article",
+        "schedule",
+        "item",
+        "scope",
+        "included",
+        "excluded",
+        "exclusion",
+        "coverage",
         "standard",
+        "after",
+        "hours",
+        "weekend",
+        "holiday",
+        "friday",
+        "prayer",
+        "window",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "urgent",
+        "normal",
+        "minor",
+        "major",
+        "variation",
+        "waiver",
         "support",
         "service",
         "services",
         "managed",
+        "delivery",
+        "manager",
+        "engineer",
+        "agreement",
+        "contract",
+        "retainer",
+        "prepaid",
+        "block",
         "security",
         "global",
         "group",
@@ -138,20 +412,329 @@ _STEM_STOPWORDS = frozenset(
         "financial",
         "company",
         "enterprise",
-        "clause",
-        "section",
-        "schedule",
-        "article",
-        "agreement",
-        "waiver",
-        "contract",
-        "scope",
+        "enterprises",
+        "logistics",
+        "technologies",
+        "technology",
+        "consulting",
+        "international",
+        "trading",
+        "partners",
+        "associates",
+        "ventures",
+        "capital",
+        "digital",
+        "cloud",
+        "network",
+        "networks",
+        "telecom",
+        "communications",
+        "firewall",
+        "server",
+        "router",
+        "switch",
+        "ticket",
+        "incident",
+        "request",
+        "change",
+        "project",
+        "task",
+        "billing",
+        "invoice",
+        "notices",
+        "notice",
+        "rate",
+        "card",
+        "tier",
+        "floor",
+        "monthly",
+        "annual",
+        "team",
+        "client",
+        "customer",
+        "desk",
+        "admin",
+        "portal",
+        "sydney",
+        "melbourne",
+        "brisbane",
+        "perth",
+        "auckland",
+        "wellington",
+        "dubai",
+        "riyadh",
+        "jeddah",
+        "doha",
+        "manama",
+        "muscat",
+        "kuwait",
+        "australia",
+        "zealand",
+        "emirates",
+        "arabia",
+        "البند",
+        "المادة",
+        "الملحق",
+        "خارج",
+        "النطاق",
+        "مشمول",
+        "مشمولة",
+        "ساعة",
+        "ساعات",
+        "استثناء",
+        "الأساسي",
+        "الاساسي",
+        "إضافية",
+        "اضافية",
+        "رسوم",
+        "أعمال",
+        "اعمال",
+        "الترحيل",
+        "شركة",
+        "مؤسسة",
+        "مجموعة",
+        "للخدمات",
+        "للتجارة",
+        "للتقنية",
+        "القابضة",
+        "الدولية",
+        "العالمية",
+        "المحدودة",
     }
 )
 
-_LEGAL_SUFFIX_RE = re.compile(
-    r"(?i)\s+(?:pty\.?\s+ltd\.?|limited|ltd\.?|fz-llc|llc|pjsc|psc|inc\.?|corp\.?|"
-    r"financial\s+holdings|holdings|ش\.ذ\.م\.م|ذ\.م\.م|ش\.م\.ع)\s*$"
+_NAME_PARTICLE_STOPWORDS = frozenset(
+    {
+        "al",
+        "el",
+        "bin",
+        "ibn",
+        "binti",
+        "bint",
+        "abu",
+        "umm",
+        "van",
+        "von",
+        "der",
+        "den",
+        "del",
+        "della",
+        "the",
+        "and",
+        "for",
+        "from",
+        "with",
+        "بن",
+        "بنت",
+        "أبو",
+        "ابو",
+        "أم",
+        "ام",
+        "آل",
+        "ال",
+    }
+)
+
+_AR_BOUNDARY_STOPWORDS = frozenset(
+    {
+        "من",
+        "في",
+        "على",
+        "إلى",
+        "الى",
+        "عن",
+        "مع",
+        "لدى",
+        "لصالح",
+        "بإشراف",
+        "باشراف",
+        "تحت",
+        "خلال",
+        "حول",
+        "قبل",
+        "بعد",
+        "عند",
+        "بين",
+        "ضد",
+        "أو",
+        "او",
+        "ثم",
+        "بل",
+        "لكن",
+        "حتى",
+        "إلا",
+        "الا",
+        "تعتبر",
+        "يعتبر",
+        "تكون",
+        "يكون",
+        "تخضع",
+        "يخضع",
+        "تشمل",
+        "يشمل",
+        "تتضمن",
+        "يتضمن",
+        "يجب",
+        "يلتزم",
+        "تلتزم",
+        "تم",
+        "تتم",
+        "يتم",
+        "خارج",
+        "النطاق",
+        "مشمول",
+        "مشمولة",
+        "استثناء",
+        "البند",
+        "المادة",
+        "الملحق",
+        "الأساسي",
+        "الاساسي",
+        "إضافية",
+        "اضافية",
+        "رسوم",
+        "ساعة",
+        "ساعات",
+        "أعمال",
+        "اعمال",
+        "الترحيل",
+        "شركة",
+        "مؤسسة",
+        "مجموعة",
+        "بخصوص",
+        "بشأن",
+        "وفق",
+        "وفقا",
+        "بموجب",
+        "حسب",
+    }
+)
+
+_AR_CORP_SUFFIX_WORDS = frozenset(
+    {
+        "للخدمات",
+        "للتجارة",
+        "للتقنية",
+        "القابضة",
+        "الدولية",
+        "العالمية",
+        "المحدودة",
+        "اللوجستية",
+        "التقنية",
+        "المالية",
+        "العقارية",
+        "الصناعية",
+    }
+)
+
+_LEGAL_OR_DESCRIPTOR_SUFFIX_RE = re.compile(
+    r"(?i)\s+(?:pty\.?\s+ltd\.?|proprietary\s+limited|limited|ltd\.?|fz-llc|fzco|fze|"
+    r"llc|l\.l\.c\.?|pjsc|p\.j\.s\.c\.?|psc|inc\.?|incorporated|corp\.?|corporation|plc|gmbh|"
+    r"financial\s+holdings|holdings|logistics|technologies|technology|consulting|"
+    r"international|trading|solutions|systems|services|enterprises|enterprise|"
+    r"communications|networks|ش\.ذ\.م\.م|ذ\.م\.م|ش\.م\.ع|ش\.م\.م|"
+    r"للخدمات(?:\s+اللوجستية|\s+التقنية)?|للتجارة(?:\s+العامة)?|للتقنية|"
+    r"القابضة|الدولية|العالمية|المحدودة)\s*$"
+)
+_AR_CORP_PREFIX_RE = re.compile(r"^\s*(?:شركة|مؤسسة|مجموعة)\s+")
+
+_PII_KEY_DENYLIST_RE = re.compile(
+    r"(?i)(?:^|_)(?:name|contact|phone|mobile|tel|fax|email|mail|note|notes|"
+    r"comment|comments|desc|description|body|summary|subject|addr|address|"
+    r"street|city|national|iqama|tfn|abn|acn|trn|crn|vat|tax|iban|bank|"
+    r"secret|passphrase|password|token|key|user|author|partner|requester|"
+    r"caller|sponsor|owner|manager|approver|poc|lead|vip)(?:$|_)"
+)
+
+_SAFE_OPERATIONAL_LITERALS = frozenset(
+    {
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "p0",
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+        "l1",
+        "l2",
+        "l3",
+        "l4",
+        "sev0",
+        "sev1",
+        "sev2",
+        "sev3",
+        "sev4",
+        "sev-0",
+        "sev-1",
+        "sev-2",
+        "sev-3",
+        "sev-4",
+        "0_low",
+        "1_low",
+        "1_normal",
+        "2_normal",
+        "2_medium",
+        "2_high",
+        "3_normal",
+        "3_high",
+        "3_urgent",
+        "4_critical",
+        "critical",
+        "urgent",
+        "high",
+        "medium",
+        "normal",
+        "low",
+        "minor",
+        "major",
+        "ayce",
+        "prepaid_block",
+        "retainer",
+        "tm",
+        "standard",
+        "after_hours",
+        "weekend_holiday",
+        "friday_prayer_window",
+        "anz_mon_fri",
+        "uae_mon_fri_fri_prayer",
+        "ksa_sun_thu",
+        "aud",
+        "nzd",
+        "aed",
+        "sar",
+        "qar",
+        "bhd",
+        "kwd",
+        "omr",
+        "usd",
+        "eur",
+        "gbp",
+        "disp",
+        "irap",
+        "agsva_nv1",
+        "agsva_nv2",
+        "nca_cleared",
+        "adhics",
+        "nesa",
+        "sama",
+        "open",
+        "new",
+        "in_progress",
+        "pending",
+        "on_hold",
+        "resolved",
+        "closed",
+        "cancelled",
+        "draft",
+        "active",
+        "approved",
+        "true",
+        "false",
+    }
 )
 
 _BIDI_AND_TATWEEL_TABLE = str.maketrans(
@@ -170,6 +753,15 @@ _BIDI_AND_TATWEEL_TABLE = str.maketrans(
         "\u2069": None,
     }
 )
+_ZERO_WIDTH_TABLE = str.maketrans(
+    {
+        "\u200b": None,
+        "\u200c": None,
+        "\u200d": None,
+        "\ufeff": None,
+        "\u00ad": None,
+    }
+)
 _ARABIC_DIGITS_TABLE = str.maketrans(
     "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"
     "\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9",
@@ -181,30 +773,104 @@ _LTR_ISLAND_RE = re.compile(
 )
 _HORIZ_SPACE_RE = re.compile(r"[ \t]+")
 
+_HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]{1,31});")
+_PROTECTED_HTML_ENTITIES = frozenset(
+    {
+        "&lt;",
+        "&gt;",
+        "&amp;",
+        "&quot;",
+        "&apos;",
+        "&#39;",
+        "&#x27;",
+        "&#60;",
+        "&#x3c;",
+        "&#62;",
+        "&#x3e;",
+        "&#38;",
+        "&#x26;",
+        "&#34;",
+        "&#x22;",
+    }
+)
+
 _ISO_DATE_OR_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?\b"
+)
+_ISO_FULL_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
+_CI_TAG_FULL_RE = re.compile(r"^ci:[a-z0-9._:-]{1,48}$")
+_LOW_CARD_LOWER_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]{0,23}$")
+_LOW_CARD_UPPER_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_/-]{1,15}$")
+_FIVE_CONSEC_DIGITS_RE = re.compile(r"\d{5,}")
+_MINTED_TOKEN_FULL_RE = re.compile(
+    r"^(?:ORG|CONTACT|ENG|EMAIL|PHONE|TAX|IBAN|GOVID|REF|CUSTOM)_[0-9A-F]{10}$"
+)
+_OPAQUE_STRUCTURAL_REF_RE = re.compile(r"^[A-Z0-9_.:/-]{1,64}$|^[a-z0-9_.:/-]{1,64}$")
+
+_CLAUSE_KEEP_RE = re.compile(
+    r"(?i)\b(?:Clause|Section|Article|Schedule|Item)\s+[0-9]+(?:\.[0-9A-Za-z]+)*\b"
+    r"|(?:البند|المادة|الملحق)\s+[0-9]+(?:\.[0-9A-Za-z]+)*"
 )
 _CURR_CODES = r"(?:AUD|NZD|AED|SAR|QAR|BHD|KWD|OMR|USD|EUR|GBP)"
 _CURRENCY_PREFIX_RE = re.compile(
     rf"(?:(?<![A-Za-z0-9]){_CURR_CODES}|NZ\$|A\$|\$)\s*\d[\d,]*(?:\.\d{{1,3}})?\b"
 )
-_CURRENCY_SUFFIX_RE = re.compile(
-    rf"\b\d[\d,]*(?:\.\d{{1,3}})?\s*{_CURR_CODES}\b"
-)
+_CURRENCY_SUFFIX_RE = re.compile(rf"\b\d[\d,]*(?:\.\d{{1,3}})?\s*{_CURR_CODES}\b")
 
 _MAILTO_RE = re.compile(r"(?i)mailto:([^\s\"'<>?]+)")
 _TEL_RE = re.compile(r"(?i)tel:([+\d][\d\s().-]{5,22})")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}")
-_IBAN_RE = re.compile(
-    r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){3,7}(?:[ -]?[A-Z0-9]{1,4})?\b"
+_PCT_EMAIL_RE = re.compile(r"(?i)[A-Za-z0-9._+-]+%40[A-Za-z0-9.-]+(?:\.|%2e)[A-Za-z]{2,24}")
+_OBF_EMAIL_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9._%+-]+[ \t]*(?:\[[ \t]*at[ \t]*\]|\([ \t]*at[ \t]*\)|\{[ \t]*at[ \t]*\})"
+    r"[ \t]*[A-Za-z0-9.-]+(?:[ \t]*(?:\.|(?:\[[ \t]*dot[ \t]*\]"
+    r"|\([ \t]*dot[ \t]*\)|\{[ \t]*dot[ \t]*\}))"
+    r"[ \t]*[A-Za-z]{2,24})+\b"
 )
-_VAT15_RE = re.compile(
-    r"(?<!\d)(?:\d{15}|\d{3}[ -]\d{4}[ -]\d{4}[ -]\d{4})(?!\d)"
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){3,7}(?:[ -]?[A-Z0-9]{1,4})?\b")
+_UAE_EID_RE = re.compile(r"(?<![0-9A-Za-z./:-])784[ -]?\d{4}[ -]?\d{7}[ -]?\d(?![0-9A-Za-z./:-])")
+_VAT15_RE = re.compile(r"(?<!\d)(?:\d{15}|\d{3}[ -]\d{4}[ -]\d{4}[ -]\d{4})(?!\d)")
+_LABELLED_GOVID_RE = re.compile(
+    r"(?i)\b(TFN|ACN|ARBN|IRD|IQAMA|KSA[ \t]+ID|NATIONAL[ \t]+ID|EMIRATES[ \t]+ID|"
+    r"CRN|CR|TRN|PASSPORT)\b"
+    r"([ \t]*(?:no\.?|number|#|:|-)?[ \t]*)"
+    r"([A-Z0-9][0-9 -]{6,18}\d)\b"
 )
-_ABN11_RE = re.compile(r"(?<!\d)\d{2}(?:[ -]?\d{3}){3}(?!\d)")
 _PHONE_RE = re.compile(
-    r"(?:(?<!\w)\+(?:61|64|971|966)(?:[ -]?\d){7,11}(?!\d)"
-    r"|\b0(?:4\d{2}|5\d)(?:[ -]?\d){6,8}\b)"
+    r"(?:(?<!\w)\+(?:61|64|971|966|974|973|965|968)(?:[ -]?\(?\d+\)?){2,6}(?!\d)"
+    r"|\b0(?:4\d{2}|2[012789]\d?|5\d)(?:[ -]?\d){6,8}\b"
+    r"|(?<![0-9A-Za-z./:-])(?:\(0[2378]\)[ \t]*|0[2378][ -])\d{4}[ -]?\d{4}(?![0-9A-Za-z./:-])"
+    r"|\b1[38]00[ -]?\d{3}[ -]?\d{3}\b"
+    r"|(?<![0-9A-Za-z./:-])13[ -]\d{2}[ -]\d{2}(?![0-9A-Za-z./:-])"
+    r"|(?<![0-9A-Za-z./:-])(?:\(0[234679]\)[ \t]*|0[234679][ -])\d{3}[ -]?\d{4}(?![0-9A-Za-z./:-])"
+    r"|\b0(?:800|508)[ -]?\d{3}[ -]?\d{3,4}\b"
+    r"|(?<![0-9A-Za-z./:-])800[ -]\d{4,7}(?![0-9A-Za-z./:-])"
+    r"|(?<![0-9A-Za-z./:-])(?:\(01[1-7]\)[ \t]*|01[1-7][ -])\d{3}[ -]?\d{4}(?![0-9A-Za-z./:-])"
+    r"|\b9200[ -]?\d{5}\b)"
+)
+_ABN11_RE = re.compile(r"(?<![0-9A-Za-z./:-])\d{2}(?:[ -]?\d{3}){3}(?![0-9A-Za-z./:-])")
+_KSA_ID10_RE = re.compile(r"(?<![0-9A-Za-z./:-])[127]\d{9}(?![0-9A-Za-z./:-])")
+_NZ_IRD_RE = re.compile(r"(?<![0-9A-Za-z./:-])\d{2,3}-\d{3}-\d{3}(?![0-9A-Za-z./:-])")
+_AU_SPACED9_RE = re.compile(r"(?<![0-9A-Za-z./:-])\d{3}[ -]\d{3}[ -]\d{3}(?![0-9A-Za-z./:-])")
+
+_EMAIL_HEADER_DISPLAY_RE = re.compile(r'^\s*"?([^"<>@]{3,80}?)"?\s*<[^<>@]+@[^<>@]+>')
+_EN_SALUTATION_OR_SIGNOFF_RE = re.compile(
+    r"\b(?:[Kk]ind[ \t]+regards|[Bb]est[ \t]+regards|[Ww]arm[ \t]+regards|[Rr]egards|"
+    r"[Ss]incerely|[Mm]any[ \t]+thanks|[Tt]hank[ \t]+you|[Tt]hanks|[Cc]heers|"
+    r"[Dd]ear|[Hh]i|[Hh]ello|[Aa]ttn|[Aa]ttention|[Ss]igned[ \t]+by|"
+    r"[Aa]pproved[ \t]+by|[Rr]equested[ \t]+by|[Ss]ite[ \t]+contact)"
+    r"[,:]?[ \t]+"
+    r"([A-Z][a-z]{2,}(?:-[A-Z][a-z]{2,})?(?:[ \t]+[A-Z][a-z]{2,}(?:-[A-Z][a-z]{2,})?){0,2})"
+)
+_AR_PERSON_CUE_RE = re.compile(
+    r"(?:السيد|السيدة|الأستاذ|الأستاذة|الاستاذ|الاستاذة|"
+    r"المهندس|المهندسة|الدكتور|الدكتورة|مع[ \t]+تحيات)"
+    r"[ \t]+([\u0600-\u06FF]{2,}(?:[ \t]+[\u0600-\u06FF]{2,}){0,3})"
+)
+_AR_CORP_CUE_RE = re.compile(
+    r"((?:شركة|مؤسسة|مجموعة)[ \t]+[\u0600-\u06FF]{2,}(?:[ \t]+[\u0600-\u06FF]{2,}){0,4})"
 )
 
 
@@ -219,11 +885,7 @@ def _is_arabic_letter(cp: int) -> bool:
 
 
 def _is_non_lam_alef_presentation_form(cp: int) -> bool:
-    return (
-        (0xFB50 <= cp <= 0xFDFF)
-        or (0xFE70 <= cp <= 0xFEF4)
-        or (0xFEFD <= cp <= 0xFEFF)
-    )
+    return (0xFB50 <= cp <= 0xFDFF) or (0xFE70 <= cp <= 0xFEF4) or (0xFEFD <= cp <= 0xFEFF)
 
 
 def _reverse_visual_rtl_line(line: str) -> str:
@@ -260,6 +922,19 @@ def normalize_bilingual_text(raw_text: str) -> str:
     return "\n".join(out_lines).strip()
 
 
+def _decode_non_markup_entities(raw: str) -> str:
+    def _rep(m: re.Match[str]) -> str:
+        ent = m.group(0)
+        if ent.casefold() in _PROTECTED_HTML_ENTITIES:
+            return ent
+        decoded = html.unescape(ent)
+        if decoded in {"<", ">", "&", '"', "'"}:
+            return ent
+        return decoded
+
+    return _HTML_ENTITY_RE.sub(_rep, raw)
+
+
 def _hmac_token(salt: bytes, domain_tag: str) -> str:
     return hmac.new(salt, domain_tag.encode("utf-8"), hashlib.sha256).hexdigest()[:10].upper()
 
@@ -269,22 +944,77 @@ def _normalize_compact_id(raw: str) -> str:
     return re.sub(r"[\s().-]+", "", digits).upper()
 
 
+def _is_all_stopwords(phrase: str) -> bool:
+    words = [w.strip(".,،؛:&()[]{}\"'") for w in phrase.split() if w.strip(".,،؛:&()[]{}\"'")]
+    if not words:
+        return True
+    return all(w.casefold() in _STEM_STOPWORDS for w in words)
+
+
 def _extract_company_stems(full_name: str) -> list[str]:
     norm = normalize_bilingual_text(full_name).strip()
     if not norm:
         return []
     candidates: list[str] = [norm]
+    seen = {norm}
+
+    def _maybe_add(candidate: str) -> None:
+        cleaned = candidate.strip(" ,.-،؛:")
+        if len(cleaned) < 4 or cleaned in seen:
+            return
+        if _is_all_stopwords(cleaned):
+            return
+        seen.add(cleaned)
+        candidates.append(cleaned)
+
     cur = norm
     while True:
-        stripped = _LEGAL_SUFFIX_RE.sub("", cur).strip(" ,.-")
+        stripped = _LEGAL_OR_DESCRIPTOR_SUFFIX_RE.sub("", cur).strip(" ,.-،؛:")
         if not stripped or stripped == cur:
             break
         cur = stripped
-        if len(cur) >= 4:
-            words = cur.split()
-            if len(words) > 1 or cur.casefold() not in _STEM_STOPWORDS:
-                candidates.append(cur)
+        _maybe_add(cur)
+
+    for item in list(candidates):
+        ar_stripped = _AR_CORP_PREFIX_RE.sub("", item).strip(" ,.-،؛:")
+        if ar_stripped and ar_stripped != item:
+            _maybe_add(ar_stripped)
+
     return candidates
+
+
+def _extract_person_tokens(full_name: str) -> list[str]:
+    norm = normalize_bilingual_text(full_name).strip()
+    if not norm:
+        return []
+    tokens: list[str] = []
+    for raw_word in re.split(r"[\s,،؛:/()]+", norm):
+        word = raw_word.strip(".'\"-")
+        if not word:
+            continue
+        subparts = [word]
+        if "-" in word:
+            subparts.extend(p for p in word.split("-") if p)
+        for part in subparts:
+            cf = part.casefold()
+            if cf in _STEM_STOPWORDS or cf in _NAME_PARTICLE_STOPWORDS:
+                continue
+            has_ar = any(_is_arabic_letter(ord(c)) for c in part)
+            min_len = 3 if has_ar else 4
+            if len(part) >= min_len and not part.isdigit():
+                tokens.append(part)
+    return tokens
+
+
+def _is_ar_stopword(word: str) -> bool:
+    cleaned = word.strip(".,،؛:!؟()[]{}\"'")
+    if not cleaned:
+        return True
+    if cleaned in _AR_BOUNDARY_STOPWORDS:
+        return True
+    return bool(
+        cleaned.startswith("و") and len(cleaned) > 3 and cleaned[1:] in _AR_BOUNDARY_STOPWORDS
+    )
 
 
 def _compile_alias_regex(alias: str) -> re.Pattern[str]:
@@ -296,30 +1026,48 @@ def _compile_alias_regex(alias: str) -> re.Pattern[str]:
     )
 
 
+def _is_valid_iana_tz(val: str) -> bool:
+    if "/" not in val or " " in val or len(val) > 48:
+        return False
+    try:
+        ZoneInfo(val)
+        return True
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        return False
+
+
 class _JumpBoxScrubber:
     """Two-pass commercial_partner_id-consistent HMAC-SHA256 scrubber."""
 
     def __init__(self, salt: bytes) -> None:
         self._salt = salt
         self._nonce = secrets.token_hex(16)
-        self._sentinel_split_re = re.compile(
-            rf"(__GL_(?:KEEP|TOK)_{self._nonce}_\d+__)"
-        )
+        self._sentinel_split_re = re.compile(rf"(__GL_(?:KEEP|TOK)_{self._nonce}_\d+__)")
         self.escrow_reverse_map: dict[str, str] = {}
         self._alias_map: dict[str, str] = {}
         self._compiled_aliases: list[tuple[re.Pattern[str], str]] = []
         self._partner_tokens: dict[str, dict[str, str]] = {}
         self._employee_tokens: dict[str, dict[str, str]] = {}
+        self._harvested_substrings: set[str] = set()
+        self._structural_ref_map: dict[str, str] = {}
+        self._mapped_studio_keys: set[tuple[str, str]] = set()
+        self._mapped_studio_enum_values: dict[tuple[str, str], set[str]] = {}
+        self._safe_low_card_code_cols: set[tuple[str, str]] = set()
 
     def _record_token(self, token: str, raw_original: str) -> str:
         if raw_original and token not in self.escrow_reverse_map:
             self.escrow_reverse_map[token] = raw_original
         return token
 
-    def _add_alias(self, surface: str, replacement: str) -> None:
+    def _add_alias(self, surface: str, replacement: str, *, track_substring: bool = True) -> None:
         cleaned = surface.strip()
         if len(cleaned) < 3:
             return
+        if track_substring and len(cleaned) >= 4:
+            self._harvested_substrings.add(cleaned.casefold())
+            compact = re.sub(r"[\s_-]+", "", cleaned.casefold())
+            if len(compact) >= 4:
+                self._harvested_substrings.add(compact)
         variants = {
             cleaned,
             normalize_bilingual_text(cleaned),
@@ -330,6 +1078,94 @@ class _JumpBoxScrubber:
             v_clean = var.strip()
             if len(v_clean) >= 3 and v_clean not in self._alias_map:
                 self._alias_map[v_clean] = replacement
+
+    def _register_person_name(self, raw_name: str, person_tok: str) -> None:
+        cleaned = raw_name.strip()
+        if not cleaned:
+            return
+        self._record_token(person_tok, cleaned)
+        self._add_alias(cleaned, person_tok)
+        for ptok in _extract_person_tokens(cleaned):
+            self._add_alias(ptok, person_tok)
+
+    def _register_company_name(self, raw_name: str, org_tok: str) -> None:
+        cleaned = raw_name.strip()
+        if not cleaned:
+            return
+        self._record_token(org_tok, cleaned)
+        for stem in _extract_company_stems(cleaned):
+            self._add_alias(stem, org_tok)
+
+    def _harvest_conversational_names(self, raw_text: str) -> None:
+        if not raw_text:
+            return
+        norm = normalize_bilingual_text(
+            _decode_non_markup_entities(raw_text.translate(_ZERO_WIDTH_TABLE))
+        )
+
+        for m in _EN_SALUTATION_OR_SIGNOFF_RE.finditer(norm):
+            cand = m.group(1).strip()
+            words = [w for w in cand.split() if w.casefold() not in _STEM_STOPWORDS]
+            if not words:
+                continue
+            phrase = " ".join(words)
+            if len(phrase) >= 4:
+                existing = self._alias_map.get(phrase)
+                ptok = (
+                    existing or f"CONTACT_{_hmac_token(self._salt, f'person:{phrase.casefold()}')}"
+                )
+                self._register_person_name(phrase, ptok)
+
+        for m in _AR_PERSON_CUE_RE.finditer(norm):
+            tail_words = m.group(1).split()
+            kept: list[str] = []
+            for w in tail_words:
+                w_clean = w.strip(".,،؛:!؟()[]{}\"'")
+                if not w_clean or _is_ar_stopword(w_clean) or w_clean in _AR_CORP_SUFFIX_WORDS:
+                    break
+                kept.append(w_clean)
+            if kept:
+                phrase = " ".join(kept)
+                existing = self._alias_map.get(phrase)
+                ptok = existing or f"CONTACT_{_hmac_token(self._salt, f'person:{phrase}')}"
+                self._register_person_name(phrase, ptok)
+
+        for m in _AR_CORP_CUE_RE.finditer(norm):
+            words = m.group(1).split()
+            if len(words) < 2:
+                continue
+            kept_corp = [words[0]]
+            for w in words[1:]:
+                w_clean = w.strip(".,،؛:!؟()[]{}\"'")
+                if not w_clean or _is_ar_stopword(w_clean):
+                    break
+                kept_corp.append(w_clean)
+                if w_clean in _AR_CORP_SUFFIX_WORDS:
+                    break
+            if len(kept_corp) >= 2:
+                corp_phrase = " ".join(kept_corp)
+                if not _is_all_stopwords(corp_phrase):
+                    existing = self._alias_map.get(corp_phrase)
+                    otok = existing or f"ORG_{_hmac_token(self._salt, f'org_phrase:{corp_phrase}')}"
+                    self._register_company_name(corp_phrase, otok)
+
+    def _should_tokenize_structural_ref(self, ref_val: str) -> bool:
+        cleaned = ref_val.strip()
+        if not cleaned or _MINTED_TOKEN_FULL_RE.fullmatch(cleaned):
+            return False
+        if cleaned.isdigit():
+            return False
+        cf = cleaned.casefold()
+        for sub in self._harvested_substrings:
+            if len(sub) >= 4 and sub in cf:
+                return True
+        if any(_is_arabic_letter(ord(c)) for c in cleaned):
+            return True
+        if " " in cleaned or "@" in cleaned:
+            return True
+        if re.search(r"[A-Z][a-z]{2,}", cleaned):
+            return True
+        return not bool(_OPAQUE_STRUCTURAL_REF_RE.fullmatch(cleaned))
 
     def index_entities(
         self,
@@ -368,16 +1204,17 @@ class _JumpBoxScrubber:
             if is_comp:
                 name_tok = self._record_token(org_tok, raw_name)
                 email_tok = f"billing@{org_domain}" if prow.get("email") else ""
-                for stem in _extract_company_stems(raw_name):
-                    self._add_alias(stem, org_tok)
+                self._register_company_name(raw_name, org_tok)
             else:
                 c_hex = _hmac_token(self._salt, f"contact:{root_comm}:{pid}")
                 name_tok = self._record_token(f"CONTACT_{c_hex}", raw_name)
-                email_tok = (
-                    f"contact-{c_hex.lower()}@{org_domain}" if prow.get("email") else ""
-                )
-                if raw_name:
-                    self._add_alias(raw_name, name_tok)
+                email_tok = f"contact-{c_hex.lower()}@{org_domain}" if prow.get("email") else ""
+                self._register_person_name(raw_name, name_tok)
+
+            for comp_field in ("commercial_company_name", "parent_name"):
+                cval = str(prow.get(comp_field) or "").strip()
+                if cval:
+                    self._register_company_name(cval, org_tok)
 
             raw_email = str(prow.get("email") or "").strip()
             if raw_email:
@@ -392,8 +1229,19 @@ class _JumpBoxScrubber:
                     f"PHONE_{_hmac_token(self._salt, f'phone:{norm_ph}')}",
                     raw_phone,
                 )
-                self._add_alias(raw_phone, phone_tok)
-                self._add_alias(norm_ph, phone_tok)
+                self._add_alias(raw_phone, phone_tok, track_substring=False)
+                self._add_alias(norm_ph, phone_tok, track_substring=False)
+
+            raw_mobile = str(prow.get("mobile") or "").strip()
+            mobile_tok = ""
+            if raw_mobile:
+                norm_mob = _normalize_compact_id(raw_mobile)
+                mobile_tok = self._record_token(
+                    f"PHONE_{_hmac_token(self._salt, f'phone:{norm_mob}')}",
+                    raw_mobile,
+                )
+                self._add_alias(raw_mobile, mobile_tok, track_substring=False)
+                self._add_alias(norm_mob, mobile_tok, track_substring=False)
 
             raw_vat = str(prow.get("vat") or "").strip()
             vat_tok = ""
@@ -403,8 +1251,8 @@ class _JumpBoxScrubber:
                     f"TAX_{_hmac_token(self._salt, f'tax:{norm_vat}')}",
                     raw_vat,
                 )
-                self._add_alias(raw_vat, vat_tok)
-                self._add_alias(norm_vat, vat_tok)
+                self._add_alias(raw_vat, vat_tok, track_substring=False)
+                self._add_alias(norm_vat, vat_tok, track_substring=False)
 
             raw_iban = str(prow.get("iban") or "").strip()
             iban_tok = ""
@@ -414,26 +1262,36 @@ class _JumpBoxScrubber:
                     f"IBAN_{_hmac_token(self._salt, f'iban:{norm_ib}')}",
                     raw_iban,
                 )
-                self._add_alias(raw_iban, iban_tok)
-                self._add_alias(norm_ib, iban_tok)
+                self._add_alias(raw_iban, iban_tok, track_substring=False)
+                self._add_alias(norm_ib, iban_tok, track_substring=False)
 
-            self._partner_tokens[pid] = {
+            tok_dict: dict[str, str] = {
                 "name": name_tok,
                 "email": email_tok,
                 "phone": phone_tok,
                 "vat": vat_tok,
                 "iban": iban_tok,
             }
+            if "display_name" in prow:
+                tok_dict["display_name"] = name_tok
+            if "commercial_company_name" in prow:
+                tok_dict["commercial_company_name"] = (
+                    org_tok if prow.get("commercial_company_name") else ""
+                )
+            if "parent_name" in prow:
+                tok_dict["parent_name"] = org_tok if prow.get("parent_name") else ""
+            if "mobile" in prow:
+                tok_dict["mobile"] = mobile_tok
+            self._partner_tokens[pid] = tok_dict
 
         for erow in employees:
             eid = str(erow["id"])
             e_hex = _hmac_token(self._salt, f"emp:{eid}")
-            eng_tok = self._record_token(f"ENG_{e_hex}", str(erow.get("name") or ""))
             raw_name = str(erow.get("name") or "").strip()
-            if raw_name:
-                self._add_alias(raw_name, eng_tok)
+            eng_tok = self._record_token(f"ENG_{e_hex}", raw_name)
+            self._register_person_name(raw_name, eng_tok)
 
-            raw_email = str(erow.get("email") or "").strip()
+            raw_email = str(erow.get("email") or erow.get("work_email") or "").strip()
             email_tok = ""
             if raw_email:
                 email_tok = self._record_token(
@@ -442,7 +1300,7 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_email, email_tok)
 
-            raw_phone = str(erow.get("phone") or "").strip()
+            raw_phone = str(erow.get("phone") or erow.get("work_phone") or "").strip()
             phone_tok = ""
             if raw_phone:
                 norm_ph = _normalize_compact_id(raw_phone)
@@ -450,15 +1308,36 @@ class _JumpBoxScrubber:
                     f"PHONE_{_hmac_token(self._salt, f'phone:{norm_ph}')}",
                     raw_phone,
                 )
-                self._add_alias(raw_phone, phone_tok)
-                self._add_alias(norm_ph, phone_tok)
+                self._add_alias(raw_phone, phone_tok, track_substring=False)
+                self._add_alias(norm_ph, phone_tok, track_substring=False)
 
-            self._employee_tokens[eid] = {
+            raw_mob = str(erow.get("mobile_phone") or "").strip()
+            mob_tok = ""
+            if raw_mob:
+                norm_m = _normalize_compact_id(raw_mob)
+                mob_tok = self._record_token(
+                    f"PHONE_{_hmac_token(self._salt, f'phone:{norm_m}')}",
+                    raw_mob,
+                )
+                self._add_alias(raw_mob, mob_tok, track_substring=False)
+                self._add_alias(norm_m, mob_tok, track_substring=False)
+
+            emp_dict: dict[str, str] = {
                 "name": eng_tok,
                 "email": email_tok,
                 "phone": phone_tok,
             }
+            if "work_email" in erow:
+                emp_dict["work_email"] = email_tok if erow.get("work_email") else ""
+            if "work_phone" in erow:
+                emp_dict["work_phone"] = phone_tok if erow.get("work_phone") else ""
+            if "mobile_phone" in erow:
+                emp_dict["mobile_phone"] = mob_tok
+            self._employee_tokens[eid] = emp_dict
 
+        self._rebuild_compiled_aliases()
+
+    def _rebuild_compiled_aliases(self) -> None:
         ordered_aliases = sorted(
             self._alias_map.items(),
             key=lambda kv: (-len(kv[0]), kv[0]),
@@ -466,6 +1345,234 @@ class _JumpBoxScrubber:
         self._compiled_aliases = [
             (_compile_alias_regex(surface), token) for surface, token in ordered_aliases
         ]
+
+    def harvest_bundle_context(
+        self,
+        *,
+        jsonl_rows_by_file: Mapping[str, Sequence[Mapping[str, Any]]],
+        contract_texts: Mapping[str, str],
+    ) -> None:
+        """Pass-1 cross-file harvesting of Studio mappings, headers, salutations, and REF_ joins."""
+        # 1. Optional studio_mappings.jsonl bidirectional field_aliases + value_maps
+        for mrow in jsonl_rows_by_file.get("studio_mappings.jsonl", ()):
+            src_model = str(mrow.get("source_model") or "").strip()
+            target_files = _MODEL_TO_JSONL.get(src_model, ())
+            f_aliases = mrow.get("field_aliases")
+            v_maps = mrow.get("value_maps")
+            canonical_to_x: dict[str, list[str]] = {}
+            if isinstance(f_aliases, Mapping):
+                for raw_k, raw_v in f_aliases.items():
+                    k_str = str(raw_k).strip()
+                    v_str = str(raw_v).strip() if isinstance(raw_v, str) else ""
+                    if k_str.startswith("x_"):
+                        for tf in target_files:
+                            self._mapped_studio_keys.add((tf, k_str))
+                        if v_str:
+                            canonical_to_x.setdefault(v_str, []).append(k_str)
+                    if v_str.startswith("x_"):
+                        for tf in target_files:
+                            self._mapped_studio_keys.add((tf, v_str))
+                        if k_str:
+                            canonical_to_x.setdefault(k_str, []).append(v_str)
+            if isinstance(v_maps, Mapping):
+                for vm_key, vm_dict in v_maps.items():
+                    if not isinstance(vm_dict, Mapping):
+                        continue
+                    allowed_vals = {str(raw_enum) for raw_enum in vm_dict}
+                    x_candidates = list(canonical_to_x.get(str(vm_key), []))
+                    if str(vm_key).startswith("x_"):
+                        x_candidates.append(str(vm_key))
+                    for xk in x_candidates:
+                        for tf in target_files:
+                            self._mapped_studio_enum_values.setdefault((tf, xk), set()).update(
+                                allowed_vals
+                            )
+
+        # 2. Structured chatter headers & conversational salutation/sign-off/Arabic cues
+        for crow in jsonl_rows_by_file.get("chatter.jsonl", ()):
+            a_name = str(crow.get("author_name") or "").strip()
+            if a_name and not _is_all_stopwords(a_name):
+                existing = self._alias_map.get(a_name)
+                ptok = (
+                    existing or f"CONTACT_{_hmac_token(self._salt, f'person:{a_name.casefold()}')}"
+                )
+                self._register_person_name(a_name, ptok)
+            for hdr_field in ("email_from", "reply_to"):
+                hdr_val = str(crow.get(hdr_field) or "").strip()
+                if hdr_val:
+                    m_disp = _EMAIL_HEADER_DISPLAY_RE.match(hdr_val)
+                    if m_disp:
+                        dname = m_disp.group(1).strip()
+                        if dname and "@" not in dname and not _is_all_stopwords(dname):
+                            existing = self._alias_map.get(dname)
+                            ptok = existing or (
+                                f"CONTACT_{_hmac_token(self._salt, f'person:{dname.casefold()}')}"
+                            )
+                            self._register_person_name(dname, ptok)
+
+        for fname, rows in jsonl_rows_by_file.items():
+            if fname == "studio_mappings.jsonl":
+                continue
+            for row in rows:
+                for val in row.values():
+                    if isinstance(val, str):
+                        self._harvest_conversational_names(val)
+
+        for ctext in contract_texts.values():
+            self._harvest_conversational_names(ctext)
+
+        # 3. Structural reference join map (REF_<HMAC10>) across agreements/events/chatter
+        for fname, ref_keys in _STRUCTURAL_REF_KEYS_BY_FILE.items():
+            for row in jsonl_rows_by_file.get(fname, ()):
+                for rk in ref_keys:
+                    rval = row.get(rk)
+                    if isinstance(rval, str) and rval.strip():
+                        raw_ref = rval.strip()
+                        if (
+                            raw_ref not in self._structural_ref_map
+                            and self._should_tokenize_structural_ref(raw_ref)
+                        ):
+                            ref_tok = self._record_token(
+                                f"REF_{_hmac_token(self._salt, f'ref:{raw_ref}')}",
+                                raw_ref,
+                            )
+                            self._structural_ref_map[raw_ref] = ref_tok
+                            self._add_alias(raw_ref, ref_tok, track_substring=False)
+
+        self._rebuild_compiled_aliases()
+
+        # 4. Pass-1 low-cardinality code gate for unmapped non-denylisted x_* columns
+        for fname, rows in jsonl_rows_by_file.items():
+            allowed_keys = _CANONICAL_FILE_KEYS.get(fname, frozenset())
+            col_values: dict[str, list[str]] = {}
+            col_invalid: set[str] = set()
+            for row in rows:
+                for k, v in row.items():
+                    if k in allowed_keys or (fname, k) in self._mapped_studio_keys:
+                        continue
+                    if _PII_KEY_DENYLIST_RE.search(k):
+                        col_invalid.add(k)
+                        continue
+                    if v is None or isinstance(v, (bool, int, float)):
+                        continue
+                    if isinstance(v, str):
+                        s_val = v.strip()
+                        if s_val:
+                            col_values.setdefault(k, []).append(s_val)
+                    else:
+                        col_invalid.add(k)
+
+            for k, vals in col_values.items():
+                if k in col_invalid or not vals:
+                    continue
+                distinct = set(vals)
+                if len(distinct) > 16:
+                    continue
+                if len(vals) > 16 and len(distinct) >= len(vals):
+                    continue
+                all_code_safe = True
+                for dv in distinct:
+                    if self._is_closed_operational_scalar_str(dv):
+                        continue
+                    if _FIVE_CONSEC_DIGITS_RE.search(dv):
+                        all_code_safe = False
+                        break
+                    is_lower_code = bool(
+                        _LOW_CARD_LOWER_CODE_RE.fullmatch(dv)
+                        and any(ch in "_/-0123456789" for ch in dv)
+                    )
+                    is_upper_code = bool(_LOW_CARD_UPPER_CODE_RE.fullmatch(dv))
+                    if not (is_lower_code or is_upper_code):
+                        all_code_safe = False
+                        break
+                    if self._contains_harvested_or_pii(dv):
+                        all_code_safe = False
+                        break
+                if all_code_safe:
+                    self._safe_low_card_code_cols.add((fname, k))
+
+    def _contains_harvested_or_pii(self, val: str) -> bool:
+        cf = val.casefold()
+        for sub in self._harvested_substrings:
+            if len(sub) >= 4 and sub in cf:
+                return True
+        return self.scrub_free_text(val) != val
+
+    def _is_closed_operational_scalar_str(self, s_val: str) -> bool:
+        if not s_val:
+            return True
+        if _MINTED_TOKEN_FULL_RE.fullmatch(s_val):
+            return True
+        if _ISO_FULL_RE.fullmatch(s_val):
+            return True
+        if _CI_TAG_FULL_RE.fullmatch(s_val) and not self._contains_harvested_or_pii(s_val):
+            return True
+        if s_val.casefold() in _SAFE_OPERATIONAL_LITERALS:
+            return True
+        return _is_valid_iana_tz(s_val)
+
+    def _mint_custom_token(self, key: str, raw_val: Any) -> str:
+        raw_str = str(raw_val)
+        if not raw_str.strip():
+            return ""
+        tok = f"CUSTOM_{_hmac_token(self._salt, f'custom:{key}:{raw_str}')}"
+        return self._record_token(tok, raw_str)
+
+    def _scrub_custom_field_value(self, filename: str, key: str, value: Any) -> Any:
+        if value is None or isinstance(value, bool):
+            return value
+
+        # Mapped Studio fields preserve declared value_maps enum keys and scrub safe scalars
+        if (filename, key) in self._mapped_studio_keys:
+            if _PII_KEY_DENYLIST_RE.search(key):
+                return self._mint_custom_token(key, value)
+            if isinstance(value, str):
+                allowed_enums = self._mapped_studio_enum_values.get((filename, key), set())
+                if value in allowed_enums and not self._contains_harvested_or_pii(value):
+                    return value
+                if self._is_closed_operational_scalar_str(value.strip()):
+                    return value
+                return self._mint_custom_token(key, value)
+            if isinstance(value, (int, float)):
+                digits_only = re.sub(r"[^0-9]", "", str(abs(value)))
+                return value if len(digits_only) <= 5 else self._mint_custom_token(key, value)
+            if isinstance(value, list):
+                return [self._scrub_custom_field_value(filename, key, it) for it in value]
+            return self._mint_custom_token(key, json.dumps(value, sort_keys=True))
+
+        # Gate 1: PII / secret key-name denylist -> unconditional CUSTOM_<HMAC10>
+        if _PII_KEY_DENYLIST_RE.search(key):
+            if isinstance(value, list):
+                return [self._mint_custom_token(key, it) for it in value]
+            if isinstance(value, dict):
+                return {
+                    sub_k: self._mint_custom_token(f"{key}.{sub_k}", sub_v)
+                    for sub_k, sub_v in value.items()
+                }
+            return self._mint_custom_token(key, value)
+
+        # Gate 2: Closed zero-PII operational scalar & Pass-1 low-cardinality code gate
+        if isinstance(value, (int, float)):
+            digits_only = re.sub(r"[^0-9]", "", str(abs(value)))
+            return value if len(digits_only) <= 5 else self._mint_custom_token(key, value)
+        if isinstance(value, str):
+            s_val = value.strip()
+            if self._is_closed_operational_scalar_str(s_val):
+                return value
+            if (
+                filename,
+                key,
+            ) in self._safe_low_card_code_cols and not self._contains_harvested_or_pii(s_val):
+                return value
+            return self._mint_custom_token(key, value)
+        if isinstance(value, list):
+            return [self._scrub_custom_field_value(filename, key, it) for it in value]
+        if isinstance(value, dict):
+            return {
+                sub_k: self._scrub_custom_field_value(filename, f"{key}_{sub_k}", sub_v)
+                for sub_k, sub_v in value.items()
+            }
+        return self._mint_custom_token(key, value)
 
     def scrub_free_text(self, text: str) -> str:
         if not text:
@@ -502,8 +1609,15 @@ class _JumpBoxScrubber:
                     out.append(fn(part))
             return "".join(out)
 
-        # Step 1: Protect ISO-8601 timestamps/dates and multi-currency decimal amounts
-        working = _ISO_DATE_OR_TS_RE.sub(lambda m: _mint_keep(m.group(0)), text)
+        # Pre-pass: strip zero-width chars and decode non-markup HTML character references
+        working = _decode_non_markup_entities(text.translate(_ZERO_WIDTH_TABLE))
+
+        # Step 1: Protect ISO-8601 dates/timestamps, bilingual clause headers, and currency amounts
+        working = _ISO_DATE_OR_TS_RE.sub(lambda m: _mint_keep(m.group(0)), working)
+        working = _transform_non_sentinels(
+            working,
+            lambda chunk: _CLAUSE_KEEP_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
+        )
         working = _transform_non_sentinels(
             working,
             lambda chunk: _CURRENCY_PREFIX_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
@@ -513,10 +1627,10 @@ class _JumpBoxScrubber:
             lambda chunk: _CURRENCY_SUFFIX_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
         )
 
-        # Step 2: Scrub mailto:/tel: URIs and longest-first entity/contact/employee aliases
+        # Step 2: Scrub mailto:/tel: URIs and longest-first entity/contact/employee/ref aliases
         def _scrub_mailto(chunk: str) -> str:
             def _rep(m: re.Match[str]) -> str:
-                addr = html.unescape(m.group(1)).strip()
+                addr = urllib.parse.unquote(html.unescape(m.group(1))).strip()
                 mapped = self._alias_map.get(addr)
                 if mapped is None:
                     mapped = f"EMAIL_{_hmac_token(self._salt, f'email:{addr.casefold()}')}"
@@ -547,13 +1661,15 @@ class _JumpBoxScrubber:
         for pat, tok in self._compiled_aliases:
             working = _apply_alias_pattern(pat, tok, working)
 
-        # Step 3: Arabic-Indic-normalized residual PII sweeps without Mod-97/89 checksum skipping
+        # Step 3: Arabic-Indic-normalized residual PII sweeps
         def _sweep_pattern(
             chunk: str,
             pattern: re.Pattern[str],
             prefix: str,
             tag_prefix: str,
             casefold_only: bool = False,
+            unquote_first: bool = False,
+            min_digits: int = 0,
         ) -> str:
             digit_norm = chunk.translate(_ARABIC_DIGITS_TABLE)
             matches = list(pattern.finditer(digit_norm))
@@ -563,16 +1679,41 @@ class _JumpBoxScrubber:
             cursor = 0
             for m in matches:
                 s_idx, e_idx = m.span()
-                rebuilt.append(chunk[cursor:s_idx])
                 orig_slice = chunk[s_idx:e_idx]
-                key_mat = (
-                    orig_slice.casefold()
-                    if casefold_only
-                    else _normalize_compact_id(orig_slice)
-                )
+                if min_digits > 0:
+                    d_count = sum(ch.isdigit() for ch in orig_slice.translate(_ARABIC_DIGITS_TABLE))
+                    if d_count < min_digits:
+                        continue
+                rebuilt.append(chunk[cursor:s_idx])
+                basis = urllib.parse.unquote(orig_slice) if unquote_first else orig_slice
+                key_mat = basis.casefold() if casefold_only else _normalize_compact_id(basis)
                 minted = f"{prefix}_{_hmac_token(self._salt, f'{tag_prefix}:{key_mat}')}"
                 rebuilt.append(_mint_tok(minted, orig_slice))
                 cursor = e_idx
+            rebuilt.append(chunk[cursor:])
+            return "".join(rebuilt)
+
+        def _sweep_labelled_govid(chunk: str) -> str:
+            digit_norm = chunk.translate(_ARABIC_DIGITS_TABLE)
+            matches = list(_LABELLED_GOVID_RE.finditer(digit_norm))
+            if not matches:
+                return chunk
+            rebuilt: list[str] = []
+            cursor = 0
+            for m in matches:
+                id_s, id_e = m.span(3)
+                id_digits = sum(ch.isdigit() for ch in digit_norm[id_s:id_e])
+                if not (8 <= id_digits <= 15):
+                    continue
+                rebuilt.append(chunk[cursor:id_s])
+                orig_id = chunk[id_s:id_e]
+                norm_id = _normalize_compact_id(orig_id)
+                label_cf = m.group(1).strip().upper()
+                prefix = "TAX" if label_cf == "TRN" else "GOVID"
+                tag_p = "tax" if label_cf == "TRN" else "govid"
+                minted = f"{prefix}_{_hmac_token(self._salt, f'{tag_p}:{norm_id}')}"
+                rebuilt.append(_mint_tok(minted, orig_id))
+                cursor = id_e
             rebuilt.append(chunk[cursor:])
             return "".join(rebuilt)
 
@@ -582,11 +1723,35 @@ class _JumpBoxScrubber:
         )
         working = _transform_non_sentinels(
             working,
+            lambda c: _sweep_pattern(
+                c,
+                _PCT_EMAIL_RE,
+                "EMAIL",
+                "email",
+                casefold_only=True,
+                unquote_first=True,
+            ),
+        )
+        working = _transform_non_sentinels(
+            working,
+            lambda c: _sweep_pattern(c, _OBF_EMAIL_RE, "EMAIL", "email", casefold_only=True),
+        )
+        working = _transform_non_sentinels(
+            working,
             lambda c: _sweep_pattern(c, _IBAN_RE, "IBAN", "iban"),
         )
         working = _transform_non_sentinels(
             working,
+            lambda c: _sweep_pattern(c, _UAE_EID_RE, "GOVID", "govid"),
+        )
+        working = _transform_non_sentinels(
+            working,
             lambda c: _sweep_pattern(c, _VAT15_RE, "TAX", "tax"),
+        )
+        working = _transform_non_sentinels(working, _sweep_labelled_govid)
+        working = _transform_non_sentinels(
+            working,
+            lambda c: _sweep_pattern(c, _PHONE_RE, "PHONE", "phone", min_digits=6),
         )
         working = _transform_non_sentinels(
             working,
@@ -594,7 +1759,15 @@ class _JumpBoxScrubber:
         )
         working = _transform_non_sentinels(
             working,
-            lambda c: _sweep_pattern(c, _PHONE_RE, "PHONE", "phone"),
+            lambda c: _sweep_pattern(c, _KSA_ID10_RE, "GOVID", "govid"),
+        )
+        working = _transform_non_sentinels(
+            working,
+            lambda c: _sweep_pattern(c, _NZ_IRD_RE, "GOVID", "govid"),
+        )
+        working = _transform_non_sentinels(
+            working,
+            lambda c: _sweep_pattern(c, _AU_SPACED9_RE, "GOVID", "govid"),
         )
 
         # Step 4: Single-pass sentinel restoration
@@ -625,14 +1798,26 @@ class _JumpBoxScrubber:
         rec_id = str(record.get("id", ""))
         p_toks = self._partner_tokens.get(rec_id) if filename == "partners.jsonl" else None
         e_toks = self._employee_tokens.get(rec_id) if filename == "employees.jsonl" else None
+        allowed_keys = _CANONICAL_FILE_KEYS.get(filename, frozenset())
+        ref_keys = _STRUCTURAL_REF_KEYS_BY_FILE.get(filename, frozenset())
 
         for k, v in record.items():
             if p_toks is not None and k in p_toks:
                 out[k] = p_toks[k]
+            elif (
+                filename == "partners.jsonl"
+                and k in {"street", "street2", "city", "zip"}
+                and isinstance(v, str)
+            ):
+                out[k] = self._mint_custom_token(k, v) if v.strip() else ""
             elif e_toks is not None and k in e_toks:
                 out[k] = e_toks[k]
             elif k in {"contract_attachments", "contract_files"} and isinstance(v, list):
                 out[k] = [pdf_rewrite_map.get(str(item), str(item)) for item in v]
+            elif k in ref_keys and isinstance(v, str) and v.strip() in self._structural_ref_map:
+                out[k] = self._structural_ref_map[v.strip()]
+            elif k not in allowed_keys:
+                out[k] = self._scrub_custom_field_value(filename, k, v)
             else:
                 out[k] = self._scrub_json_value(k, v)
         return out
@@ -709,19 +1894,48 @@ def _validate_input_allowlist(
     return all_files, violations
 
 
-def _resolve_salt(salt_file: Path | None) -> bytes:
+def _decode_validated_hex_salt(raw_hex: str, source_label: str) -> bytes:
+    if len(raw_hex) < 32 or len(raw_hex) % 2 != 0 or not re.fullmatch(r"[0-9A-Fa-f]+", raw_hex):
+        raise ValueError(
+            f"{source_label} must be an even-length hexadecimal secret of "
+            ">= 32 hex chars (>= 128 bits)"
+        )
+    decoded = bytes.fromhex(raw_hex)
+    if len(decoded) < 16:
+        raise ValueError(f"{source_label} decoded to fewer than 16 bytes")
+    return decoded
+
+
+def _resolve_salt(salt_file: Path | None, *, require_salt: bool = False) -> bytes:
+    has_env_salt = "GRAPHLODE_SCRUB_SALT" in os.environ
+    has_env_pepper = "GRAPHLODE_SCRUB_PEPPER" in os.environ
+    env_salt = os.environ.get("GRAPHLODE_SCRUB_SALT", "").strip()
+    env_pepper = os.environ.get("GRAPHLODE_SCRUB_PEPPER", "").strip()
+
+    if has_env_salt and has_env_pepper and env_salt.casefold() != env_pepper.casefold():
+        raise ValueError(
+            "Conflicting GRAPHLODE_SCRUB_SALT and GRAPHLODE_SCRUB_PEPPER environment variables"
+        )
+
     if salt_file is not None:
         raw_hex = salt_file.read_text(encoding="utf-8").strip()
-    else:
-        raw_hex = os.environ.get("GRAPHLODE_SCRUB_SALT", "").strip()
-    if raw_hex:
-        try:
-            decoded = bytes.fromhex(raw_hex)
-        except ValueError:
-            decoded = hashlib.sha256(raw_hex.encode("utf-8")).digest()
-        if len(decoded) < 16:
-            decoded = hashlib.sha256(decoded).digest()
-        return decoded
+        return _decode_validated_hex_salt(raw_hex, f"--salt-file ({salt_file})")
+
+    if has_env_salt:
+        return _decode_validated_hex_salt(env_salt, "GRAPHLODE_SCRUB_SALT")
+
+    if has_env_pepper:
+        return _decode_validated_hex_salt(env_pepper, "GRAPHLODE_SCRUB_PEPPER")
+
+    if require_salt:
+        raise ValueError(
+            "--require-salt requires --salt-file, GRAPHLODE_SCRUB_SALT, or GRAPHLODE_SCRUB_PEPPER"
+        )
+
+    print(
+        "NOTE: No explicit salt supplied; generated ephemeral 256-bit random salt.",
+        file=sys.stderr,
+    )
     return secrets.token_bytes(32)
 
 
@@ -750,6 +1964,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Optional 256-bit hex secret key file for deterministic HMAC-SHA256 tokens",
+    )
+    parser.add_argument(
+        "--require-salt",
+        action="store_true",
+        help="Fail closed (exit code 2) when no explicit salt file or env var is provided",
     )
     parser.add_argument(
         "--allow-pdf-text-convert",
@@ -790,24 +2009,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        salt = _resolve_salt(args.salt_file)
+        salt = _resolve_salt(args.salt_file, require_salt=bool(args.require_salt))
         scrubber = _JumpBoxScrubber(salt)
-        partners = _load_jsonl_file(input_dir / "partners.jsonl")
-        employees = _load_jsonl_file(input_dir / "employees.jsonl")
-        scrubber.index_entities(partners, employees)
 
+        jsonl_rows_by_file: dict[str, list[dict[str, Any]]] = {}
+        raw_contracts: dict[str, str] = {}
         pdf_rewrite_map: dict[str, str] = {}
-        converted_contracts: dict[str, str] = {}
+
         for fpath in files:
             rel = fpath.relative_to(input_dir).as_posix()
-            if rel.startswith("contracts/") and rel.lower().endswith(".pdf"):
+            if rel.endswith(".jsonl"):
+                jsonl_rows_by_file[rel] = _load_jsonl_file(fpath)
+            elif rel.startswith("contracts/") and rel.lower().endswith(".pdf"):
                 txt_rel = f"contracts/{fpath.stem}.txt"
                 pdf_rewrite_map[rel] = txt_rel
-                extracted = _convert_pdf_to_normalized_text(fpath.read_bytes(), rel)
-                converted_contracts[txt_rel] = scrubber.scrub_free_text(extracted) + "\n"
+                raw_contracts[txt_rel] = _convert_pdf_to_normalized_text(fpath.read_bytes(), rel)
             elif rel.startswith("contracts/") and rel.lower().endswith((".txt", ".md")):
-                norm_txt = normalize_bilingual_text(fpath.read_text(encoding="utf-8"))
-                converted_contracts[rel] = scrubber.scrub_free_text(norm_txt) + "\n"
+                raw_contracts[rel] = normalize_bilingual_text(fpath.read_text(encoding="utf-8"))
+
+        scrubber.index_entities(
+            jsonl_rows_by_file.get("partners.jsonl", ()),
+            jsonl_rows_by_file.get("employees.jsonl", ()),
+        )
+        scrubber.harvest_bundle_context(
+            jsonl_rows_by_file=jsonl_rows_by_file,
+            contract_texts=raw_contracts,
+        )
+
+        converted_contracts = {
+            c_rel: scrubber.scrub_free_text(c_txt) + "\n" for c_rel, c_txt in raw_contracts.items()
+        }
 
         zip_entries: dict[str, bytes] = {}
         for fpath in files:
@@ -825,7 +2056,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json.dumps(scrubbed_manifest, indent=2, sort_keys=True) + "\n"
                 ).encode("utf-8")
             elif rel.endswith(".jsonl"):
-                rows = _load_jsonl_file(fpath)
+                rows = jsonl_rows_by_file.get(rel, [])
                 scrubbed_lines = [
                     json.dumps(
                         scrubber.scrub_record(rel, row, pdf_rewrite_map=pdf_rewrite_map),

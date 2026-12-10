@@ -24,6 +24,7 @@ from graphlode.adapters.models import (
     ArchiveIngestResponse,
     OdooSyncRequest,
     OdooSyncResponse,
+    StudioMappingSpec,
     StudioMappingUpsertRequest,
     StudioMappingUpsertResponse,
     SyncCursorsResponse,
@@ -35,6 +36,7 @@ from graphlode.adapters.odoo_rpc import (
     OdooRpcClient,
     OdooRpcError,
 )
+from graphlode.adapters.studio_mapper import load_tenant_mappings
 from graphlode.db.errors import GraphlodeConstraintError
 from graphlode.sandbox.api import build_internal_token_guard, constraint_error_json
 from graphlode.sandbox.engine import ConnectionCheckoutPool
@@ -49,9 +51,13 @@ def create_ingest_router(
     odoo_client: OdooRpcClient | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     internal_rpc_token: str | None = None,
+    allow_unauthenticated: bool = False,
 ) -> APIRouter:
     """Build composable /rpc/v1/ingest/* FastAPI router for standalone or Module 05 mounting."""
-    token_dep = build_internal_token_guard(internal_rpc_token)
+    token_dep = build_internal_token_guard(
+        internal_rpc_token,
+        allow_unauthenticated=allow_unauthenticated,
+    )
     router = APIRouter(prefix="/rpc/v1/ingest", dependencies=[Depends(token_dep)])
 
     staging_root = runtime_dir / ".graphlode" / "runtime" / "staging_archives"
@@ -76,10 +82,27 @@ def create_ingest_router(
                 staging_root=staging_root,
                 tenant_id=expected_tid,
             )
+            p_inst = pool() if callable(pool) else pool
+            existing_mappings: dict[tuple[str, str], StudioMappingSpec] = {}
+            with p_inst.connection() as conn:
+                if expected_tid is not None:
+                    target_tids = [expected_tid]
+                else:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT tenant_id FROM graphlode_ops.list_tenant_directory();")
+                        target_tids = [str(r[0]) for r in cur.fetchall()]
+                    conn.rollback()
+                for m_tid in target_tids:
+                    t_map = load_tenant_mappings(conn, m_tid)
+                    conn.rollback()
+                    for src_model, m_spec in t_map.items():
+                        existing_mappings[(m_tid, src_model)] = m_spec
+
             bundle = archive_adapter.load_bundle(
                 verified_path,
                 staging_root=staging_root,
                 expected_tenant_id=expected_tid,
+                existing_studio_mappings=existing_mappings,
             )
             if request.sync_engineers and bundle.engineers and not control_dsn:
                 return JSONResponse(

@@ -19,11 +19,15 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from graphlode.adapters.embeddings import EmbeddingProvider
-from graphlode.adapters.ingestion import IngestionCoordinator
+from graphlode.adapters.ingestion import (
+    IngestionCoordinator,
+    compute_clause_terms_sha256,
+)
 from graphlode.adapters.models import (
     AgreementArchetype,
     CanonicalContractClause,
     CanonicalIngestionBundle,
+    IngestionDiagnostic,
     StudioMappingSpec,
     StudioMappingUpsertRequest,
     StudioMappingUpsertResponse,
@@ -110,6 +114,7 @@ class WorkbenchService:
         outbox_transport: OutboxTransport | None = None,
         embedding_provider: EmbeddingProvider | None = None,
         vllm_client: VllmInferenceClient | None = None,
+        max_undo_window_seconds: int | None = None,
     ) -> None:
         self._pool = pool
         self._runtime_dir = runtime_dir
@@ -119,6 +124,7 @@ class WorkbenchService:
         self._outbox_transport = outbox_transport or LocalSpoolTransport(runtime_dir=runtime_dir)
         self._embedding_provider = embedding_provider
         self._vllm_client = vllm_client
+        self._max_undo_window_seconds = max_undo_window_seconds
         self._msa_parser = BilingualMsaParser()
         self._svc_lock = threading.Lock()
         self._svc_cache: dict[
@@ -158,12 +164,15 @@ class WorkbenchService:
                     pool=p_inst,
                     trajectory_sink=self._trajectory_sink,
                     default_grace_seconds=self._default_grace_seconds,
+                    require_timesheets_on_commit=True,
+                    forbid_commit_domain_entities=True,
                 )
                 prb = BehavioralProbeRunner(pool=p_inst)
                 orc = RuleUndoOrchestrator(
                     pool=p_inst,
                     probe_runner=prb,
                     skill_store=self._skill_store,
+                    max_undo_window_seconds=self._max_undo_window_seconds,
                 )
                 fc_svc = FastCardService(
                     p_inst,
@@ -331,7 +340,9 @@ class WorkbenchService:
                                   AND de.tx_superseded_at IS NULL
                                   AND de.canonical_payload->>'external_agreement_ref'
                                       = a.external_agreement_ref
-                           ) AS clause_count
+                           ) AS clause_count,
+                           NULLIF(pg_catalog.btrim(a.signed_terms_sha256), '')
+                               AS signed_terms_sha256
                       FROM graphlode.agreements a
                      WHERE a.tenant_id = %s
                      ORDER BY a.external_agreement_ref ASC, a.agreement_id ASC;
@@ -393,6 +404,7 @@ class WorkbenchService:
                     ),
                     signed_off_by=str(a_row[11]) if a_row[11] is not None else None,
                     signed_off_at=a_row[12],
+                    signed_terms_sha256=str(a_row[14]) if a_row[14] is not None else None,
                     clause_count=int(a_row[13]),
                 )
             )
@@ -529,13 +541,39 @@ class WorkbenchService:
                                  OR pg_catalog.upper(valid_window) = 'infinity'::timestamptz
                                THEN NULL
                                ELSE pg_catalog.upper(valid_window)
-                           END AS valid_to
+                           END AS valid_to,
+                           ruleset_status,
+                           COALESCE(
+                               NULLIF(pg_catalog.btrim(signed_terms_sha256), ''),
+                               graphlode.compute_agreement_terms_sha256(%s, agreement_id)
+                           ) AS prior_sha
                       FROM graphlode.agreements
                      WHERE tenant_id = %s AND agreement_id = %s;
                     """,
-                    (tid, request.agreement_id),
+                    (tid, tid, request.agreement_id),
                 )
                 agr_row = cur.fetchone()
+                active_clause_rows: list[tuple[UUID, str, dict[str, Any], str]] = []
+                if agr_row is not None:
+                    cur.execute(
+                        """
+                        SELECT entity_uid,
+                               COALESCE(external_entity_ref, ''),
+                               canonical_payload,
+                               graphlode.format_tstzrange_utc(valid_window)
+                          FROM graphlode.domain_entities
+                         WHERE tenant_id = %s
+                           AND entity_type = 'contract_clause'
+                           AND tx_superseded_at IS NULL
+                           AND canonical_payload->>'external_agreement_ref' = %s;
+                        """,
+                        (tid, str(agr_row[1])),
+                    )
+                    for crow in cur.fetchall():
+                        cuid = crow[0] if isinstance(crow[0], UUID) else UUID(str(crow[0]))
+                        active_clause_rows.append(
+                            (cuid, str(crow[1]), _decode_json_dict(crow[2]), str(crow[3]))
+                        )
                 conn.rollback()
         except psycopg.Error as exc:
             mapped = map_psycopg_error(exc)
@@ -552,8 +590,32 @@ class WorkbenchService:
             agr_row[2] if agr_row[2] is not None else datetime(2026, 1, 1, tzinfo=UTC)
         )
         agr_valid_to: datetime | None = agr_row[3]
+        was_signed_off = str(agr_row[4]) == "SDM_SIGNED_OFF"
+        prior_signed_sha = str(agr_row[5]).strip() if agr_row[5] is not None else ""
+
+        def _row_upstream_sha(payload_dict: dict[str, Any], win_utc: str) -> str:
+            existing_ovr = payload_dict.get("overridden_upstream_sha256")
+            if isinstance(existing_ovr, str) and existing_ovr.strip():
+                return existing_ovr.strip()
+            ro_raw = payload_dict.get("rate_overrides")
+            ro_dict = ro_raw if isinstance(ro_raw, dict) else {}
+            return compute_clause_terms_sha256(
+                clause_code=str(payload_dict.get("clause_code", "")),
+                clause_category=str(payload_dict.get("clause_category", "general")),
+                language=str(payload_dict.get("language", "en")),
+                sanitized_text=str(payload_dict.get("sanitized_text", "")),
+                rate_overrides=ro_dict,
+                valid_window_utc=win_utc,
+            )
+
+        active_by_code: dict[str, tuple[str, str]] = {}
+        for _, ext_cref, c_payload, c_win_utc in active_clause_rows:
+            ccode = str(c_payload.get("clause_code", ""))
+            if ccode and ccode not in active_by_code:
+                active_by_code[ccode] = (ext_cref, _row_upstream_sha(c_payload, c_win_utc))
 
         clauses_extracted = 0
+        clauses_superseded = 0
         if request.raw_text.strip():
             parsed_clauses, _ = self._msa_parser.parse_text(
                 raw_text=request.raw_text,
@@ -568,7 +630,23 @@ class WorkbenchService:
             prepared: list[CanonicalContractClause] = []
             for c_obj in parsed_clauses:
                 if request.override_matching_clause_codes:
-                    prepared.append(c_obj)
+                    matched_prior = active_by_code.get(c_obj.clause_code)
+                    prepared.append(
+                        c_obj.model_copy(
+                            update={
+                                "external_clause_ref": (
+                                    matched_prior[0]
+                                    if matched_prior is not None and matched_prior[0]
+                                    else c_obj.external_clause_ref
+                                ),
+                                "clause_origin": "workbench_rider",
+                                "rider_slug": request.rider_slug,
+                                "overridden_upstream_sha256": (
+                                    matched_prior[1] if matched_prior is not None else None
+                                ),
+                            }
+                        )
+                    )
                 else:
                     prepared.append(
                         c_obj.model_copy(
@@ -576,7 +654,9 @@ class WorkbenchService:
                                 "external_clause_ref": (
                                     f"{agr_ext_ref}:rider:{request.rider_slug}"
                                     f":clause:{c_obj.clause_code}"
-                                )
+                                ),
+                                "clause_origin": "workbench_rider",
+                                "rider_slug": request.rider_slug,
                             }
                         )
                     )
@@ -592,10 +672,11 @@ class WorkbenchService:
                     ),
                     sync_engineers=False,
                     persist_diagnostics=False,
+                    prune_absent_upstream_clauses=False,
                 )
                 clauses_extracted = ing_res.clauses_extracted
+                clauses_superseded += ing_res.clauses_superseded
 
-        clauses_superseded = 0
         if request.supersede_clause_uids:
             try:
                 with p_inst.connection() as conn, conn.cursor() as cur:
@@ -612,23 +693,109 @@ class WorkbenchService:
                     )
                     cur.execute(
                         """
-                        UPDATE graphlode.domain_entities
-                           SET tx_superseded_at = now()
+                        SELECT entity_uid,
+                               canonical_payload,
+                               graphlode.format_tstzrange_utc(valid_window)
+                          FROM graphlode.domain_entities
                          WHERE tenant_id = %s
                            AND entity_type = 'contract_clause'
                            AND tx_superseded_at IS NULL
                            AND canonical_payload->>'external_agreement_ref' = %s
-                           AND entity_uid = ANY(%s::uuid[]);
+                           AND entity_uid = ANY(%s::uuid[])
+                         FOR UPDATE;
                         """,
                         (tid, agr_ext_ref, list(request.supersede_clause_uids)),
                     )
-                    clauses_superseded = max(0, cur.rowcount)
+                    to_tombstone = cur.fetchall()
+                    for trow in to_tombstone:
+                        t_uid = trow[0] if isinstance(trow[0], UUID) else UUID(str(trow[0]))
+                        t_payload = _decode_json_dict(trow[1])
+                        t_win_utc = str(trow[2])
+                        t_up_sha = _row_upstream_sha(t_payload, t_win_utc)
+                        cur.execute(
+                            """
+                            UPDATE graphlode.domain_entities
+                               SET tx_superseded_at = now(),
+                                   canonical_payload = canonical_payload
+                                       || pg_catalog.jsonb_build_object(
+                                       'superseded_by_workbench', true,
+                                       'superseded_upstream_sha256', %s::text
+                                   )
+                             WHERE tenant_id = %s AND entity_uid = %s;
+                            """,
+                            (t_up_sha, tid, t_uid),
+                        )
+                        clauses_superseded += max(0, cur.rowcount)
                     conn.commit()
             except psycopg.Error as exc:
                 mapped = map_psycopg_error(exc)
                 if mapped is not None:
                     raise mapped from exc
                 raise
+
+        sign_off_demoted = False
+        if was_signed_off:
+            try:
+                with p_inst.connection() as conn, conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '250ms';")
+                    cur.execute("SET LOCAL statement_timeout = '2s';")
+                    cur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tid,),
+                    )
+                    cur.execute(
+                        "SELECT pg_catalog.pg_advisory_xact_lock("
+                        "pg_catalog.hashtextextended(%s, 0));",
+                        (tid,),
+                    )
+                    cur.execute(
+                        """
+                        SELECT ruleset_status,
+                               graphlode.compute_agreement_terms_sha256(%s, %s)
+                          FROM graphlode.agreements
+                         WHERE tenant_id = %s AND agreement_id = %s
+                         FOR UPDATE;
+                        """,
+                        (tid, request.agreement_id, tid, request.agreement_id),
+                    )
+                    post_row = cur.fetchone()
+                    if post_row is not None and str(post_row[0]) == "SDM_SIGNED_OFF":
+                        post_sha = str(post_row[1]).strip() if post_row[1] is not None else ""
+                        if post_sha != prior_signed_sha:
+                            cur.execute(
+                                """
+                                UPDATE graphlode.agreements
+                                   SET ruleset_status = 'DRAFT_UNVERIFIED',
+                                       signed_off_by = NULL,
+                                       signed_off_at = NULL,
+                                       signed_terms_sha256 = NULL
+                                 WHERE tenant_id = %s AND agreement_id = %s;
+                                """,
+                                (tid, request.agreement_id),
+                            )
+                            sign_off_demoted = True
+                    conn.commit()
+            except psycopg.Error as exc:
+                mapped = map_psycopg_error(exc)
+                if mapped is not None:
+                    raise mapped from exc
+                raise
+
+            if sign_off_demoted:
+                coord.merge_tenant_diagnostics(
+                    tid,
+                    [
+                        IngestionDiagnostic(
+                            code="agreement_sign_off_demoted",
+                            message=(
+                                f"Agreement {agr_ext_ref} governing clauses modified on Screen B "
+                                f"rider {request.rider_slug!r}; SDM re-sign-off required."
+                            ),
+                            tenant_id=tid,
+                            external_record_ref=agr_ext_ref,
+                        )
+                    ],
+                )
 
         diagnostics_cleared = 0
         if request.clear_pdf_diagnostics:
@@ -650,6 +817,7 @@ class WorkbenchService:
             clauses_extracted=clauses_extracted,
             clauses_superseded=clauses_superseded,
             diagnostics_cleared=diagnostics_cleared,
+            sign_off_demoted=sign_off_demoted,
             latency_us=elapsed_us,
         )
 
@@ -713,13 +881,16 @@ class WorkbenchService:
                     (tid,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock("
-                    "pg_catalog.hashtextextended(%s, 0));",
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
                     (tid,),
                 )
                 cur.execute(
                     """
-                    SELECT external_agreement_ref, ruleset_status, signed_off_by, signed_off_at
+                    SELECT external_agreement_ref,
+                           ruleset_status,
+                           signed_off_by,
+                           signed_off_at,
+                           NULLIF(pg_catalog.btrim(signed_terms_sha256), '')
                       FROM graphlode.agreements
                      WHERE tenant_id = %s AND agreement_id = %s
                      FOR UPDATE;
@@ -733,32 +904,43 @@ class WorkbenchService:
 
                 ext_ref = str(row[0])
                 already = str(row[1]) == "SDM_SIGNED_OFF"
-                if already and row[2] is not None and row[3] is not None:
+                if already and row[2] is not None and row[3] is not None and row[4] is not None:
                     signed_by = str(row[2])
                     signed_at: datetime = row[3]
+                    signed_sha = str(row[4])
                     conn.rollback()
                 else:
                     cur.execute(
                         """
                         UPDATE graphlode.agreements
                            SET ruleset_status = 'SDM_SIGNED_OFF',
-                               signed_off_by = %s,
-                               signed_off_at = COALESCE(signed_off_at, now())
+                               signed_off_by = COALESCE(signed_off_by, %s),
+                               signed_off_at = COALESCE(signed_off_at, now()),
+                               signed_terms_sha256 =
+                                   graphlode.compute_agreement_terms_sha256(%s, %s)
                          WHERE tenant_id = %s AND agreement_id = %s
-                        RETURNING signed_off_by, signed_off_at;
+                        RETURNING signed_off_by, signed_off_at, signed_terms_sha256;
                         """,
-                        (actor, tid, agreement_id),
+                        (actor, tid, agreement_id, tid, agreement_id),
                     )
                     upd = cur.fetchone()
                     assert upd is not None
                     signed_by = str(upd[0])
                     signed_at = upd[1]
+                    signed_sha = str(upd[2]).strip() if upd[2] is not None else ""
                     conn.commit()
         except psycopg.Error as exc:
             mapped = map_psycopg_error(exc)
             if mapped is not None:
                 raise mapped from exc
             raise
+
+        if not already:
+            _, coord, _, _, _, _ = self._get_components()
+            coord.clear_tenant_diagnostics(
+                tid,
+                codes=("agreement_sign_off_demoted",),
+            )
 
         elapsed_us = max(1, (time.perf_counter_ns() - t0) // 1000)
         return AgreementSignOffResponse(
@@ -769,6 +951,7 @@ class WorkbenchService:
             already_signed_off=already,
             signed_off_by=signed_by,
             signed_off_at=signed_at,
+            signed_terms_sha256=signed_sha or None,
             latency_us=elapsed_us,
         )
 
@@ -953,9 +1136,7 @@ class WorkbenchService:
             stddev_val = 0.0
 
         spike_thresh = max(10, math.ceil(mean_val + (2.0 * stddev_val)))
-        is_spike = bool(
-            b_days >= 7 and today_cnt >= spike_thresh and today_cnt > mean_val
-        )
+        is_spike = bool(b_days >= 7 and today_cnt >= spike_thresh and today_cnt > mean_val)
         spike_status = VolumeSpikeStatus(
             timezone_iana=tz_iana,
             anchor_local_date=resolved_anchor.isoformat(),

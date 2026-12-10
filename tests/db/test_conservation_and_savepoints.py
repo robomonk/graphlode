@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import psycopg
@@ -490,6 +490,13 @@ def test_gl001_to_gl008_precedence_and_json_detail_contracts(
             )
 
             # Append double-entry reversal of 2.00h (credit PREPAID_BLOCK_BURNDOWN, debit source)
+            b6_receipt = seed_domain_entity(
+                cur,
+                tenant_id=tid,
+                entity_type="rule_undo_receipt",
+                external_entity_ref="undo:b6-rev",
+                valid_window="[-infinity,infinity)",
+            )
             b6_rev = uuid.uuid4()
             _insert_ledger_row(
                 cur,
@@ -500,6 +507,7 @@ def test_gl001_to_gl008_precedence_and_json_detail_contracts(
                 engineer_id="eng_cleared_me",
                 bucket="ENGINEER_CAPACITY_SOURCE",
                 debit_hours="2.00",
+                provenance_entity_uid=b6_receipt,
             )
             _insert_ledger_row(
                 cur,
@@ -510,6 +518,7 @@ def test_gl001_to_gl008_precedence_and_json_detail_contracts(
                 engineer_id="eng_cleared_me",
                 bucket="PREPAID_BLOCK_BURNDOWN",
                 credit_hours="2.00",
+                provenance_entity_uid=b6_receipt,
             )
             # Now net burndown is 1.50h, so adding 2.50h (total net 4.00h <= 4.00h cap) succeeds!
             b6_after_rev = uuid.uuid4()
@@ -674,11 +683,11 @@ def test_ledger_immutability_composite_fk_and_batch_row_count_reverification(
     delta_cents=st.integers(min_value=-200, max_value=200),
     sink_choice=st.sampled_from(
         [
-            ("COVERED_AYCE_DELIVERY", None, "0.00"),
-            ("PREPAID_BLOCK_BURNDOWN", None, "0.00"),
-            ("VARIATION_DRAFT_OR_APPROVED", "HARD_EXTERNAL_CASH", "350.00"),
-            ("VARIATION_DRAFT_OR_APPROVED", "INTERCEPTED_SALARIED_HOURS", "190.00"),
-            ("QBR_GOODWILL_LEDGER", "QBR_GOODWILL_MEMO", "220.00"),
+            ("COVERED_AYCE_DELIVERY", None, Decimal("0.00")),
+            ("PREPAID_BLOCK_BURNDOWN", None, Decimal("0.00")),
+            ("VARIATION_DRAFT_OR_APPROVED", "HARD_EXTERNAL_CASH", Decimal("220.00")),
+            ("VARIATION_DRAFT_OR_APPROVED", "INTERCEPTED_SALARIED_HOURS", Decimal("95.00")),
+            ("QBR_GOODWILL_LEDGER", "QBR_GOODWILL_MEMO", Decimal("220.00")),
         ]
     ),
 )
@@ -687,7 +696,7 @@ def test_hypothesis_savepoint_conservation_and_zero_sequence_gap_residue(
     app_conn: psycopg.Connection[Any],
     hours_cents: int,
     delta_cents: int,
-    sink_choice: tuple[str, str | None, str],
+    sink_choice: tuple[str, str | None, Decimal],
 ) -> None:
     tid = "tenant_hyp_cons"
     with (
@@ -726,7 +735,9 @@ def test_hypothesis_savepoint_conservation_and_zero_sequence_gap_residue(
         src_hours = Decimal(hours_cents) / Decimal(100)
         sink_cents = max(1, hours_cents + delta_cents)
         sink_hours = Decimal(sink_cents) / Decimal(100)
-        bucket, rclass, econ_val = sink_choice
+        bucket, rclass, unit_rate = sink_choice
+        econ_dec = (sink_hours * unit_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        econ_val = f"{econ_dec:.2f}"
 
         cur.execute("SAVEPOINT sp_hyp_branch;")
         batch_id = uuid.uuid4()

@@ -67,7 +67,7 @@ def _seed_settled_ticket(
     hours: Decimal = Decimal("1.00"),
     bucket: str = "COVERED_AYCE_DELIVERY",
     realization_class: str | None = None,
-    economic_value: Decimal = Decimal("100.00"),
+    economic_value: Decimal = Decimal("0.00"),
     provenance_uid: uuid.UUID | None = None,
 ) -> tuple[uuid.UUID, uuid.UUID]:
     ev_id = seed_work_event(
@@ -271,9 +271,7 @@ def test_promote_rule_regression_gate_override_and_age_supersedes_lineage(
             target_realization_class="HARD_EXTERNAL_CASH",
             markdown_doc="# P2 Variation v1",
         )
-        blocked = orchestrator.promote_rule(
-            RulePromoteRequest(tenant_id=tid, rule=cash_flip_rule)
-        )
+        blocked = orchestrator.promote_rule(RulePromoteRequest(tenant_id=tid, rule=cash_flip_rule))
         assert blocked.promoted is False
         assert blocked.rule_entity_uid is None
         assert blocked.skill_md_path is None
@@ -301,9 +299,7 @@ def test_promote_rule_regression_gate_override_and_age_supersedes_lineage(
             target_realization_class="QBR_GOODWILL_MEMO",
             markdown_doc="# P2 Goodwill v2",
         )
-        promoted_v2 = orchestrator.promote_rule(
-            RulePromoteRequest(tenant_id=tid, rule=goodwill_v2)
-        )
+        promoted_v2 = orchestrator.promote_rule(RulePromoteRequest(tenant_id=tid, rule=goodwill_v2))
         assert promoted_v2.promoted is True
         assert promoted_v2.rule_entity_uid is not None
         assert promoted_v2.parent_entity_uid == promoted_v1.rule_entity_uid
@@ -401,6 +397,33 @@ def test_undo_rule_whole_batch_mirroring_outbox_modes_idempotency_and_latency(
                     external_event_ref="tkt-undo-dispatched",
                     service_timestamp="2026-06-16T02:00:00Z",
                 )
+                for ts_ref, ts_ev, ts_hrs in (
+                    ("ts-undo-pending", ev_pending, "7.00"),
+                    ("ts-undo-dispatched", ev_dispatched, "1.50"),
+                ):
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.domain_entities (
+                            tenant_id, external_system, external_entity_ref, entity_type,
+                            schema_version, canonical_payload, valid_window
+                        ) VALUES (
+                            %s, 'odoo_ext', %s, 'timesheet_entry',
+                            '1.0.0', %s::jsonb, '[2026-06-15T00:00:00Z,infinity)'::tstzrange
+                        );
+                        """,
+                        (
+                            tid,
+                            ts_ref,
+                            json.dumps(
+                                {
+                                    "event_id": str(ts_ev),
+                                    "agreement_id": str(agr_id),
+                                    "engineer_id": eng_old,
+                                    "hours": ts_hrs,
+                                }
+                            ),
+                        ),
+                    )
                 # Waiver that will later be superseded BEFORE undo_rule runs (testing GL004 safety!)
                 waiver_uid = seed_domain_entity(
                     cur,
@@ -478,7 +501,7 @@ def test_undo_rule_whole_batch_mirroring_outbox_modes_idempotency_and_latency(
                         bucket="PREPAID_BLOCK_BURNDOWN",
                         realization_class=None,
                         debit_hours=Decimal("5.00"),
-                        economic_value=Decimal("475.00"),
+                        economic_value=Decimal("0.00"),
                         provenance_entity_uid=waiver_uid,
                     ),
                     LedgerEntrySpec(
@@ -624,7 +647,7 @@ def test_undo_rule_whole_batch_mirroring_outbox_modes_idempotency_and_latency(
                         bucket="PREPAID_BLOCK_BURNDOWN",
                         realization_class=None,
                         debit_hours=Decimal("5.00"),
-                        economic_value=Decimal("475.00"),
+                        economic_value=Decimal("0.00"),
                     ),
                 ],
             )
@@ -643,6 +666,17 @@ def test_undo_rule_whole_batch_mirroring_outbox_modes_idempotency_and_latency(
                 cur.execute("SELECT * FROM graphlode.verify_chain_integrity(%s);", (tid,))
                 chain_row = cur.fetchone()
                 assert chain_row is not None and chain_row[0] is True
+
+                cur.execute(
+                    """
+                    SELECT DISTINCT provenance_entity_uid
+                      FROM graphlode.conservation_ledger
+                     WHERE tenant_id = %s
+                       AND tx_batch_id = ANY(%s::uuid[]);
+                    """,
+                    (tid, undo_res.reversal_tx_batch_ids),
+                )
+                assert cur.fetchall() == [(undo_res.rule_undo_receipt_uid,)]
 
                 cur.execute(
                     """
@@ -758,6 +792,7 @@ def test_undo_rule_concurrent_advisory_lock_serialization_and_latency_benchmark(
 
         lock_acquired = threading.Event()
         with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as lock_conn:
+
             def _hold_lock_briefly() -> None:
                 with lock_conn.cursor() as lcur:
                     lcur.execute(
@@ -882,6 +917,39 @@ def test_fastapi_sandbox_routes_auth_memoized_health_cli_and_5ms_asgi_p95(
                 agreement_id=agr_draft,
                 external_event_ref="tkt-api-draft",
             )
+            ev_no_ts = seed_work_event(
+                cur,
+                tenant_id=tid,
+                agreement_id=agr_id,
+                external_event_ref="tkt-api-nots",
+            )
+            for ts_ref, ts_ev, ts_ag, ts_hrs in (
+                ("ts-api-001", ev_id, agr_id, "3.00"),
+                ("ts-api-draft", ev_draft, agr_draft, "1.00"),
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.domain_entities (
+                        tenant_id, external_system, external_entity_ref, entity_type,
+                        schema_version, canonical_payload, valid_window
+                    ) VALUES (
+                        %s, 'odoo_ext', %s, 'timesheet_entry',
+                        '1.0.0', %s::jsonb, '[2026-06-15T00:00:00Z,infinity)'::tstzrange
+                    );
+                    """,
+                    (
+                        tid,
+                        ts_ref,
+                        json.dumps(
+                            {
+                                "event_id": str(ts_ev),
+                                "agreement_id": str(ts_ag),
+                                "engineer_id": eng_id,
+                                "hours": ts_hrs,
+                            }
+                        ),
+                    ),
+                )
         sconn.commit()
 
     # Seed a skill directory before app boot so lifespan startup reconciliation exercises it
@@ -908,9 +976,83 @@ def test_fastapi_sandbox_routes_auth_memoized_health_cli_and_5ms_asgi_p95(
 
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # 1. Missing or wrong X-Graphlode-Internal-Token -> HTTP 401
+                # 1. Missing or wrong X-Graphlode-Internal-Token -> HTTP 401; OpenAPI -> HTTP 404
                 r_unauth = await client.get("/rpc/v1/sandbox/health")
                 assert r_unauth.status_code == 401
+                for schema_path in ("/docs", "/redoc", "/openapi.json"):
+                    assert (await client.get(schema_path)).status_code == 404
+
+                # HTTP commit guards: caller domain_entities & 0-timesheet commits fail GL005
+                r_untrusted_de = await client.post(
+                    "/rpc/v1/sandbox/dry_run",
+                    headers=headers,
+                    json={
+                        "tenant_id": tid,
+                        "commit": True,
+                        "domain_entities": [
+                            {
+                                "external_system": "odoo_ext",
+                                "external_entity_ref": "spoof-ts",
+                                "entity_type": "timesheet_entry",
+                                "canonical_payload": {"event_id": str(ev_no_ts), "hours": "9.00"},
+                            }
+                        ],
+                        "ledger_entries": [
+                            {
+                                "event_id": str(ev_no_ts),
+                                "agreement_id": str(agr_id),
+                                "engineer_id": eng_id,
+                                "bucket": "ENGINEER_CAPACITY_SOURCE",
+                                "credit_hours": "1.00",
+                            },
+                            {
+                                "event_id": str(ev_no_ts),
+                                "agreement_id": str(agr_id),
+                                "engineer_id": eng_id,
+                                "bucket": "COVERED_AYCE_DELIVERY",
+                                "debit_hours": "1.00",
+                            },
+                        ],
+                    },
+                )
+                assert r_untrusted_de.status_code == 200
+                assert r_untrusted_de.json()["valid"] is False
+                assert r_untrusted_de.json()["gl_code"] == "GL005"
+                assert (
+                    r_untrusted_de.json()["detail"]["context"]["reason"]
+                    == "untrusted_commit_domain_entities"
+                )
+
+                r_no_ts = await client.post(
+                    "/rpc/v1/sandbox/dry_run",
+                    headers=headers,
+                    json={
+                        "tenant_id": tid,
+                        "commit": True,
+                        "ledger_entries": [
+                            {
+                                "event_id": str(ev_no_ts),
+                                "agreement_id": str(agr_id),
+                                "engineer_id": eng_id,
+                                "bucket": "ENGINEER_CAPACITY_SOURCE",
+                                "credit_hours": "1.00",
+                            },
+                            {
+                                "event_id": str(ev_no_ts),
+                                "agreement_id": str(agr_id),
+                                "engineer_id": eng_id,
+                                "bucket": "COVERED_AYCE_DELIVERY",
+                                "debit_hours": "1.00",
+                            },
+                        ],
+                    },
+                )
+                assert r_no_ts.status_code == 200
+                assert r_no_ts.json()["valid"] is False
+                assert r_no_ts.json()["gl_code"] == "GL005"
+                assert (
+                    r_no_ts.json()["detail"]["context"]["reason"] == "awaiting_recorded_timesheets"
+                )
 
                 # 2. Zero-tenant GET /rpc/v1/sandbox/health -> HTTP 200 ok
                 r_boot = await client.get("/rpc/v1/sandbox/health", headers=headers)
@@ -1034,17 +1176,13 @@ def test_fastapi_sandbox_routes_auth_memoized_health_cli_and_5ms_asgi_p95(
 
                 # Tenant health (first call populates 60s memo cache; second call hits cache;
                 # force_verify_chain=true bypasses cache)
-                r_h1 = await client.get(
-                    f"/rpc/v1/sandbox/health?tenant_id={tid}", headers=headers
-                )
+                r_h1 = await client.get(f"/rpc/v1/sandbox/health?tenant_id={tid}", headers=headers)
                 assert r_h1.status_code == 200
                 assert r_h1.json()["pending_outbox_count"] == 1
                 assert r_h1.json()["active_rules_count"] == 1
                 assert r_h1.json()["chain_valid"] is True
 
-                r_h2 = await client.get(
-                    f"/rpc/v1/sandbox/health?tenant_id={tid}", headers=headers
-                )
+                r_h2 = await client.get(f"/rpc/v1/sandbox/health?tenant_id={tid}", headers=headers)
                 assert r_h2.status_code == 200 and r_h2.json()["chain_valid"] is True
 
                 r_h3 = await client.get(
@@ -1170,7 +1308,7 @@ def test_fastapi_sandbox_routes_auth_memoized_health_cli_and_5ms_asgi_p95(
                             "engineer_id": eng_id,
                             "bucket": "COVERED_AYCE_DELIVERY",
                             "debit_hours": "1.00",
-                            "economic_value": "95.00",
+                            "economic_value": "0.00",
                         },
                     ],
                 }
@@ -1405,6 +1543,7 @@ def test_phase4_edge_cases_and_cli_branches(
     monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
     monkeypatch.setenv("GRAPHLODE_APP_DSN", db_endpoints.app_dsn)
     monkeypatch.setenv("GRAPHLODE_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("GRAPHLODE_INTERNAL_RPC_TOKEN", "cli-valid-token-" + ("k" * 32))
 
     sock_target = tmp_path / "cli_test.sock"
     assert sandbox_cli_main(["--uds", str(sock_target)]) == 0

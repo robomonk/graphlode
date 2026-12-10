@@ -142,6 +142,13 @@ def test_step_a_settled_filter_multi_leg_splits_and_lock_free_snapshot(
                         ("COVERED_AYCE_DELIVERY", None, Decimal("2.00"), Decimal("0.00"), None)
                     ],
                 )
+                rev_receipt_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="rule_undo_receipt",
+                    external_entity_ref="undo:evt-rev",
+                    valid_window="[-infinity,infinity)",
+                )
                 rev_batch = uuid.uuid4()
                 cur.execute(
                     """
@@ -151,13 +158,23 @@ def test_step_a_settled_filter_multi_leg_splits_and_lock_free_snapshot(
                         economic_value, provenance_entity_uid, prev_hash, row_hash
                     ) VALUES
                         (%s, %s, 0, %s, %s, %s, 'ENGINEER_CAPACITY_SOURCE', NULL,
-                         2.00, 0.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
+                         2.00, 0.00, 0.00, %s, repeat('0', 64), repeat('0', 64)),
                         (%s, %s, 0, %s, %s, %s, 'COVERED_AYCE_DELIVERY', NULL,
-                         0.00, 2.00, 0.00, NULL, repeat('0', 64), repeat('0', 64));
+                         0.00, 2.00, 0.00, %s, repeat('0', 64), repeat('0', 64));
                     """,
                     (
-                        rev_batch, tid, evt_rev, agr_id, eng_id,
-                        rev_batch, tid, evt_rev, agr_id, eng_id,
+                        rev_batch,
+                        tid,
+                        evt_rev,
+                        agr_id,
+                        eng_id,
+                        rev_receipt_uid,
+                        rev_batch,
+                        tid,
+                        evt_rev,
+                        agr_id,
+                        eng_id,
+                        rev_receipt_uid,
                     ),
                 )
 
@@ -513,9 +530,7 @@ def test_50_ticket_cumulative_gl006_prepaid_neutralization_active_slug_and_p95_l
         assert last_rep.delta_hard_cash == Decimal("2200.00")  # 10 * 1.00h * 220.00 STANDARD rate
 
         p95_probe = sorted(probe_ms)[int(len(probe_ms) * 0.95)]
-        probe_budget = (
-            50.0 if (os.cpu_count() or 2) >= 8 and sys.gettrace() is None else 95.0
-        )
+        probe_budget = 50.0 if (os.cpu_count() or 2) >= 8 and sys.gettrace() is None else 95.0
         assert p95_probe < probe_budget, (
             f"50-ticket probe p95={p95_probe:.2f}ms >= {probe_budget}ms"
         )

@@ -18,6 +18,7 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - `docs/designs/04_runtime_egm_and_fast_cards.md` — Approved & Implemented (`70ad09d..531357e`) EGM Specification for Sub-150ms Chat-Free P1/P2 Fast Runbook Cards, Zero-Lock Elephant-Goldfish Runtime, 2-Layer `Harness²` Compiler & `graphlode_ops.triage_queue`.
   - `docs/designs/05_workbench_and_dual_scorecard_concepts_brief.md` — Phase-5 EGM Brainstorm Concepts Brief for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery.
   - `docs/designs/05_workbench_and_dual_scorecard.md` — Approved & Implemented (`8c21b9b..69d4b81`) EGM Specification for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`5 / 24` SBOM preserved).
+  - `docs/designs/06_v0_1_1_redteam_hardening.md` — Approved & Implemented (`v0.1.1`) EGM Specification for Enclave C Red-Team Hardening & Board-Gate Remediation (`DEFECT-2026-001`..`004` + `13 / 14` CISO/CFO advisories; `sql/migrations/` `0001`–`0010`; `5 / 24` SBOM, `6 + 3` tables, `FORCE RLS`, and `GL001`–`GL009` preserved).
 
 ## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
 - `founder/CONTEXT.md` & `founder/idea.md` — Scrubbed v4.2 business context and product definition.

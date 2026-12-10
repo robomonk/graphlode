@@ -529,13 +529,13 @@ def test_cuj2_gl006_backtrack_cuj3_spoofed_waiver_gl003_substitution_undo_sha16_
                     external_event_ref="TKT-NEG-DRIFT",
                     priority_level="P4",
                 )
-                ts_neg_uid = _seed_timesheet(
+                ts_neg_init_uid = _seed_timesheet(
                     cur,
                     tenant_id=tid,
                     event_id=ev_neg,
                     engineer_id=eng_cleared,
-                    hours="1.00",
-                    ext_ref="ts-neg-1",
+                    hours="3.00",
+                    ext_ref="ts-neg-init",
                 )
                 b_neg = uuid4()
                 cur.execute(
@@ -562,6 +562,21 @@ def test_cuj2_gl006_backtrack_cuj3_spoofed_waiver_gl003_substitution_undo_sha16_
                         agr_ayce,
                         eng_cleared,
                     ),
+                )
+                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                cur.execute("SET CONSTRAINTS ALL DEFERRED;")
+                cur.execute(
+                    "UPDATE graphlode.domain_entities SET tx_superseded_at = now() "
+                    "WHERE tenant_id = %s AND entity_uid = %s;",
+                    (tid, ts_neg_init_uid),
+                )
+                ts_neg_uid = _seed_timesheet(
+                    cur,
+                    tenant_id=tid,
+                    event_id=ev_neg,
+                    engineer_id=eng_cleared,
+                    hours="1.00",
+                    ext_ref="ts-neg-1",
                 )
                 _ = ts_neg_uid
             aconn.commit()

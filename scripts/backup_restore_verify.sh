@@ -108,8 +108,25 @@ cleanup_roundtrip() {
     fi
     if [[ -n "${ROUNDTRIP_WORK_DIR:-}" && -d "${ROUNDTRIP_WORK_DIR}" ]]; then
         docker run --rm --network none -v "${ROUNDTRIP_WORK_DIR}:/w" \
-            graphlode-db:latest rm -rf /w/sock_src /w/sock_dst >/dev/null 2>&1 || true
+            graphlode-db:latest rm -rf /w/sock_src /w/sock_dst /w/skills_blank >/dev/null 2>&1 || true
         rm -rf "${ROUNDTRIP_WORK_DIR}" >/dev/null 2>&1 || true
+    fi
+}
+
+run_python_verify() {
+    local work_dir_mount="$1"
+    shift
+    if "${PYTHON_BIN}" -c "import psycopg, graphlode" >/dev/null 2>&1; then
+        "${PYTHON_BIN}" - "$@"
+    else
+        docker run --rm -i --network none \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "${work_dir_mount}:${work_dir_mount}" \
+            -v "${ROOT_DIR}/sql/migrations:/app/sql/migrations:ro" \
+            -v "${ROOT_DIR}/graphlode:/app/graphlode:ro" \
+            --entrypoint python \
+            graphlode-app:latest - "$@"
     fi
 }
 
@@ -119,7 +136,7 @@ verify_roundtrip() {
     local work_dir="${ROUNDTRIP_WORK_DIR}"
     chmod 0777 "${work_dir}"
     mkdir -p "${work_dir}/sock_src" "${work_dir}/sock_dst" "${work_dir}/skills_blank"
-    chmod 0777 "${work_dir}/sock_src" "${work_dir}/sock_dst"
+    chmod 0777 "${work_dir}/sock_src" "${work_dir}/sock_dst" "${work_dir}/skills_blank"
 
     ROUNDTRIP_SRC_CID="graphlode-bak-src-$$"
     ROUNDTRIP_DST_CID="graphlode-bak-dst-$$"
@@ -140,7 +157,7 @@ verify_roundtrip() {
         graphlode-db:latest >/dev/null
 
     echo "[2/5] Applying all migrations and seeding relational, outbox_queue, rule_revision, vector, and AGE state..."
-    "${PYTHON_BIN}" - "${work_dir}/sock_src" "${mig_pw}" "${ctrl_pw}" "${app_pw}" <<'PY'
+    run_python_verify "${work_dir}" "${work_dir}/sock_src" "${mig_pw}" "${ctrl_pw}" "${app_pw}" <<'PY'
 import json
 import sys
 import time
@@ -170,7 +187,7 @@ else:
     raise SystemExit("Source PostgreSQL failed to start")
 
 expected_count = len(discover_migrations())
-assert expected_count >= 9, f"Expected >= 9 migrations, discovered={expected_count}"
+assert expected_count >= 10, f"Expected >= 10 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
 assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
@@ -368,7 +385,7 @@ PY
         -v "${work_dir}/sock_dst:/var/run/postgresql" \
         graphlode-db:latest >/dev/null
 
-    "${PYTHON_BIN}" - "${work_dir}/sock_dst" "${mig_pw}" <<'PY'
+    run_python_verify "${work_dir}" "${work_dir}/sock_dst" "${mig_pw}" <<'PY'
 import sys, time, psycopg
 sock, mig_pw = sys.argv[1:3]
 dsn = f"postgresql://graphlode_migrator:{mig_pw}@/graphlode?host={sock}"
@@ -398,19 +415,31 @@ PY
     resync_age_post_restore_sql | docker exec -i -e PGPASSWORD="${mig_pw}" "${dst_cid}" \
         psql -v ON_ERROR_STOP=1 -h /var/run/postgresql -U graphlode_migrator -d graphlode >/dev/null
 
-    echo "[5/5] Verifying restored hash chains, outbox_queue RLS/GL009, probe ACLs, .md skill recovery, and offboarding..."
-    "${PYTHON_BIN}" - "${work_dir}/sock_dst" "${app_pw}" "${ctrl_pw}" "${work_dir}/skills_blank" <<'PY'
+    echo "[5/5] Verifying restored hash chains, outbox_queue RLS/GL009, 0010 GL005 rate trigger, probe ACLs, .md skill recovery, and offboarding..."
+    run_python_verify "${work_dir}" "${work_dir}/sock_dst" "${app_pw}" "${ctrl_pw}" "${work_dir}/skills_blank" "${mig_pw}" <<'PY'
 import json
 import sys
+import uuid
 from pathlib import Path
 import psycopg
-from graphlode.db.errors import PublicChatterLeakError, TenantContextError, map_psycopg_error
+from graphlode.db.errors import (
+    EntitlementMismatchError,
+    PublicChatterLeakError,
+    TenantContextError,
+    map_psycopg_error,
+)
 from graphlode.sandbox.skill_store import SkillProjectionStore
 
-sock, app_pw, ctrl_pw, blank_skills_dir = sys.argv[1:5]
+sock, app_pw, ctrl_pw, blank_skills_dir, mig_pw = sys.argv[1:6]
+mig_dsn = f"postgresql://graphlode_migrator:{mig_pw}@/graphlode?host={sock}"
 app_dsn = f"postgresql://graphlode_app:{app_pw}@/graphlode?host={sock}"
 ctrl_dsn = f"postgresql://graphlode_control:{ctrl_pw}@/graphlode?host={sock}"
 vec_lit = "[" + ",".join(["0.500000"] + ["0.001000"] * 1023) + "]"
+
+with psycopg.connect(mig_dsn, autocommit=True) as mc, mc.cursor() as mcur:
+    mcur.execute("SELECT count(*) FROM graphlode.schema_migrations;")
+    mig_cnt = int(mcur.fetchone()[0])
+    assert mig_cnt >= 10, f"Expected >= 10 restored schema_migrations rows, got {mig_cnt}"
 
 skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
 
@@ -495,6 +524,40 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
             except psycopg.errors.InsufficientPrivilege:
                 pass
             cur.execute("ROLLBACK TO SAVEPOINT sp_del_bak; RELEASE SAVEPOINT sp_del_bak;")
+
+            # Verify 0010 GL005 server-authoritative economic_value trigger survived pg_restore
+            cur.execute(
+                "SELECT entity_uid FROM graphlode.domain_entities "
+                "WHERE entity_type = 'contract_clause' AND tx_superseded_at IS NULL LIMIT 1;"
+            )
+            cl_uid_bak = cur.fetchone()[0]
+            fab_batch = uuid.uuid4()
+            cur.execute("SAVEPOINT sp_gl005_rate_bak;")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.conservation_ledger (
+                        tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                        engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                        economic_value, provenance_entity_uid, prev_hash, row_hash
+                    ) VALUES
+                        (%s, %s, 0, %s, %s, 'eng_bak_1', 'ENGINEER_CAPACITY_SOURCE', NULL,
+                         0.00, 1.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
+                        (%s, %s, 0, %s, %s, 'eng_bak_1', 'VARIATION_DRAFT_OR_APPROVED', 'HARD_EXTERNAL_CASH',
+                         1.00, 0.00, 999999.00, %s, repeat('0', 64), repeat('0', 64));
+                    """,
+                    (fab_batch, tid, ev_id, ag_id, fab_batch, tid, ev_id, ag_id, cl_uid_bak),
+                )
+                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                raise SystemExit("Expected 0010 GL005 rejection on fabricated economic_value after restore")
+            except psycopg.Error as exc:
+                mapped_rate = map_psycopg_error(exc)
+                assert isinstance(mapped_rate, EntitlementMismatchError), f"Expected GL005, got {exc}"
+            cur.execute(
+                "ROLLBACK TO SAVEPOINT sp_gl005_rate_bak; "
+                "RELEASE SAVEPOINT sp_gl005_rate_bak; "
+                "SET CONSTRAINTS ALL DEFERRED;"
+            )
 
             # Verify probe_candidate_batches EXECUTE accepted for graphlode_app
             cur.execute("SELECT * FROM graphlode_ops.probe_candidate_batches('[]'::jsonb);")

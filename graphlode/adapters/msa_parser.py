@@ -46,7 +46,9 @@ _LTR_ISLAND_RE = re.compile(
     r"[A-Za-z0-9$%+][A-Za-z0-9$%+.,:/_-]*(?: +[A-Za-z0-9$%+][A-Za-z0-9$%+.,:/_-]*)*"
 )
 _HORIZ_SPACE_RE = re.compile(r"[ \t]+")
-_SCRUB_TOKEN_RE = re.compile(r"\b(?:ORG|CONTACT|ENG|EMAIL|PHONE|TAX|IBAN)_[0-9A-F]{10}\b")
+_SCRUB_TOKEN_RE = re.compile(
+    r"\b(?:ORG|CONTACT|ENG|EMAIL|PHONE|TAX|IBAN|GOVID|REF|CUSTOM)_[0-9A-F]{10}\b"
+)
 
 _CLAUSE_HEADER_RE = re.compile(
     r"(?im)^\s*(?:Clause|Section|Article|Schedule|البند|المادة|الملحق)\s+"
@@ -76,11 +78,7 @@ def _is_arabic_letter(cp: int) -> bool:
 
 def _is_non_lam_alef_presentation_form(cp: int) -> bool:
     # Exclude U+FEF5..U+FEFC Lam-Alef ligatures which can appear in logical-order Arabic PDFs.
-    return (
-        (0xFB50 <= cp <= 0xFDFF)
-        or (0xFE70 <= cp <= 0xFEF4)
-        or (0xFEFD <= cp <= 0xFEFF)
-    )
+    return (0xFB50 <= cp <= 0xFDFF) or (0xFE70 <= cp <= 0xFEF4) or (0xFEFD <= cp <= 0xFEFF)
 
 
 def _reverse_visual_rtl_line(line: str) -> str:

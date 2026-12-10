@@ -9,7 +9,7 @@ import json
 import os
 import socket
 import threading
-import time
+import urllib.parse
 import urllib.request
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -38,6 +38,7 @@ from graphlode.sandbox.models import (
     UndoResponse,
 )
 from graphlode.sandbox.outbox import (
+    CompositeOutboxTransport,
     LocalSpoolTransport,
     OutboxTransport,
     OutboxWorker,
@@ -48,51 +49,24 @@ from graphlode.sandbox.skill_store import SkillProjectionStore
 from graphlode.sandbox.trajectory import TrajectorySink
 from graphlode.sandbox.undo import RuleUndoOrchestrator
 
-_CHAIN_CACHE_TTL_SEC = 60.0
+_FORBIDDEN_DSN_CREDENTIALS = (
+    "graphlode_dev_migrator_pw",
+    "graphlode_dev_app_pw",
+    "graphlode_dev_control_pw",
+    "change_me_",
+)
 
 
-class _ChainIntegrityMemo:
-    """Thread-safe 60-second memoizer keyed by (tenant_id, tail_seq, tail_hash)."""
-
-    def __init__(self, ttl_sec: float = _CHAIN_CACHE_TTL_SEC) -> None:
-        self._ttl_sec = ttl_sec
-        self._lock = threading.Lock()
-        self._entries: dict[str, tuple[int, str, bool, int, float]] = {}
-
-    def get(
-        self,
-        tenant_id: str,
-        tail_seq: int,
-        tail_hash: str,
-    ) -> tuple[bool, int] | None:
-        now = time.monotonic()
-        with self._lock:
-            entry = self._entries.get(tenant_id)
-            if entry is None:
-                return None
-            cached_seq, cached_hash, is_valid, checked_rows, expires_at = entry
-            if cached_seq == tail_seq and cached_hash == tail_hash and now < expires_at:
-                return is_valid, checked_rows
-            return None
-
-    def put(
-        self,
-        tenant_id: str,
-        tail_seq: int,
-        tail_hash: str,
-        *,
-        is_valid: bool,
-        checked_rows: int,
-    ) -> None:
-        expires_at = time.monotonic() + self._ttl_sec
-        with self._lock:
-            self._entries[tenant_id] = (
-                tail_seq,
-                tail_hash,
-                is_valid,
-                checked_rows,
-                expires_at,
-            )
+def _validate_cli_dsn(dsn: str, env_label: str) -> None:
+    if ":@" in dsn:
+        raise ValueError(f"{env_label} contains an empty password (':@')")
+    parsed = urllib.parse.urlsplit(dsn)
+    if parsed.password == "":
+        raise ValueError(f"{env_label} contains an empty password")
+    lowered = dsn.lower()
+    for bad in _FORBIDDEN_DSN_CREDENTIALS:
+        if bad in lowered:
+            raise ValueError(f"{env_label} uses prohibited placeholder credential ({bad!r})")
 
 
 def constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
@@ -109,15 +83,24 @@ def constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
 _constraint_error_json = constraint_error_json
 
 
-def build_internal_token_guard(expected_token: str | None) -> Callable[..., None]:
-    """Build a constant-time X-Graphlode-Internal-Token FastAPI dependency."""
+def build_internal_token_guard(
+    expected_token: str | None,
+    *,
+    allow_unauthenticated: bool = False,
+) -> Callable[..., None]:
+    """Build a fail-closed constant-time X-Graphlode-Internal-Token FastAPI dependency."""
     normalized = expected_token.strip() if expected_token else ""
 
     def _verify_internal_token(
         x_graphlode_internal_token: Annotated[str | None, Header()] = None,
     ) -> None:
         if not normalized:
-            return
+            if allow_unauthenticated:
+                return
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid X-Graphlode-Internal-Token header",
+            )
         supplied = x_graphlode_internal_token or ""
         if not hmac.compare_digest(supplied.encode("utf-8"), normalized.encode("utf-8")):
             raise HTTPException(
@@ -133,12 +116,12 @@ _build_token_guard = build_internal_token_guard
 
 def _query_health(
     pool: ConnectionCheckoutPool,
-    memo: _ChainIntegrityMemo,
     *,
     tenant_id: str | None,
     verify_chain: bool,
-    force_verify_chain: bool,
+    force_verify_chain: bool = False,
 ) -> SandboxHealthResponse:
+    _ = force_verify_chain
     if tenant_id is None:
         with pool.connection() as conn:
             with conn.cursor() as cur:
@@ -202,42 +185,13 @@ def _query_health(
                 chain_rows: int | None = None
                 if verify_chain:
                     cur.execute(
-                        """
-                        SELECT tenant_seq, row_hash
-                          FROM graphlode.conservation_ledger
-                         WHERE tenant_id = %s
-                         ORDER BY tenant_seq DESC
-                         LIMIT 1;
-                        """,
+                        "SELECT * FROM graphlode.verify_chain_integrity(%s);",
                         (tid,),
                     )
-                    tail = cur.fetchone()
-                    tail_seq = int(tail[0]) if tail is not None else 0
-                    tail_hash = str(tail[1]).strip() if tail is not None else ""
-
-                    cached = (
-                        None
-                        if force_verify_chain
-                        else memo.get(tid, tail_seq=tail_seq, tail_hash=tail_hash)
-                    )
-                    if cached is not None:
-                        chain_valid, chain_rows = cached
-                    else:
-                        cur.execute(
-                            "SELECT * FROM graphlode.verify_chain_integrity(%s);",
-                            (tid,),
-                        )
-                        v_row = cur.fetchone()
-                        assert v_row is not None
-                        chain_valid = bool(v_row[0])
-                        chain_rows = int(v_row[1])
-                        memo.put(
-                            tid,
-                            tail_seq=tail_seq,
-                            tail_hash=tail_hash,
-                            is_valid=chain_valid,
-                            checked_rows=chain_rows,
-                        )
+                    v_row = cur.fetchone()
+                    assert v_row is not None
+                    chain_valid = bool(v_row[0])
+                    chain_rows = int(v_row[1])
             conn.rollback()
     except psycopg.Error as exc:
         mapped = map_psycopg_error(exc)
@@ -269,15 +223,21 @@ def create_sandbox_router(
     default_grace_seconds: int = 60,
     outbox_transport: OutboxTransport | None = None,
     internal_rpc_token: str | None = None,
+    allow_unauthenticated: bool = False,
+    require_timesheets_on_commit: bool = True,
+    forbid_commit_domain_entities: bool = True,
+    max_undo_window_seconds: int | None = None,
 ) -> APIRouter:
     """Build composable /rpc/v1/sandbox/* FastAPI router for standalone or Module 05 mounting."""
-    token_dep = _build_token_guard(internal_rpc_token)
+    token_dep = _build_token_guard(
+        internal_rpc_token,
+        allow_unauthenticated=allow_unauthenticated,
+    )
     router = APIRouter(prefix="/rpc/v1/sandbox", dependencies=[Depends(token_dep)])
 
     resolved_sink = trajectory_sink or TrajectorySink(runtime_dir=runtime_dir)
     resolved_skills = skill_store or SkillProjectionStore(runtime_dir=runtime_dir)
     transport = outbox_transport or LocalSpoolTransport(runtime_dir=runtime_dir)
-    chain_memo = _ChainIntegrityMemo()
 
     def _get_pool() -> ConnectionCheckoutPool:
         return pool() if callable(pool) else pool
@@ -295,12 +255,15 @@ def create_sandbox_router(
                     pool=p_inst,
                     trajectory_sink=resolved_sink,
                     default_grace_seconds=default_grace_seconds,
+                    require_timesheets_on_commit=require_timesheets_on_commit,
+                    forbid_commit_domain_entities=forbid_commit_domain_entities,
                 )
                 prb = BehavioralProbeRunner(pool=p_inst)
                 orc = RuleUndoOrchestrator(
                     pool=p_inst,
                     probe_runner=prb,
                     skill_store=resolved_skills,
+                    max_undo_window_seconds=max_undo_window_seconds,
                 )
                 cached = (eng, prb, orc)
                 svc_cache[pid] = cached
@@ -342,6 +305,8 @@ def create_sandbox_router(
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except GraphlodeConstraintError as exc:
             return _constraint_error_json(exc)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @router.post("/outbox/drain", response_model=OutboxDrainResponse)
     def post_outbox_drain(
@@ -362,7 +327,6 @@ def create_sandbox_router(
         try:
             return _query_health(
                 _get_pool(),
-                chain_memo,
                 tenant_id=tenant_id,
                 verify_chain=verify_chain,
                 force_verify_chain=force_verify_chain,
@@ -386,6 +350,10 @@ def create_sandbox_app(
     vllm_client: Any | None = None,
     embedding_provider: Any | None = None,
     internal_rpc_token: str | None = None,
+    allow_unauthenticated_uds_dev: bool | None = None,
+    trust_forwarded_proto: bool | None = None,
+    session_max_age_seconds: int | None = None,
+    max_undo_window_seconds: int | None = None,
 ) -> FastAPI:
     """Create standalone FastAPI application with LifoQueue pool lifespan and skill heal."""
     from graphlode.adapters.api import create_ingest_router
@@ -420,9 +388,28 @@ def create_sandbox_app(
         else int(os.environ.get("GRAPHLODE_OUTBOX_GRACE_SECONDS", "60"))
     )
     resolved_token = (
-        internal_rpc_token
+        (internal_rpc_token.strip() or None)
         if internal_rpc_token is not None
-        else os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip() or None
+        else (os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip() or None)
+    )
+    resolved_allow_unauth = (
+        allow_unauthenticated_uds_dev
+        if allow_unauthenticated_uds_dev is not None
+        else (
+            os.environ.get("GRAPHLODE_ALLOW_INSECURE_UDS_DEV", "").strip().lower()
+            in {"1", "true", "yes"}
+        )
+    )
+    if resolved_token is None and not resolved_allow_unauth:
+        raise ValueError(
+            "internal_rpc_token (or GRAPHLODE_INTERNAL_RPC_TOKEN) is required unless "
+            "allow_unauthenticated_uds_dev=True"
+        )
+    raw_undo_win = os.environ.get("GRAPHLODE_MAX_UNDO_WINDOW_SECONDS", "").strip()
+    resolved_max_undo_window = (
+        max_undo_window_seconds
+        if max_undo_window_seconds is not None
+        else (int(raw_undo_win) if raw_undo_win else None)
     )
 
     resolved_odoo_client: OdooRpcClient | None = odoo_client
@@ -430,9 +417,7 @@ def create_sandbox_app(
         env_odoo_url = os.environ.get("GRAPHLODE_ODOO_BASE_URL", "").strip()
         if env_odoo_url:
             raw_origins = os.environ.get("GRAPHLODE_ODOO_ALLOWED_ORIGINS", "")
-            origins = frozenset(
-                part.strip() for part in raw_origins.split(",") if part.strip()
-            )
+            origins = frozenset(part.strip() for part in raw_origins.split(",") if part.strip())
             proto_raw = os.environ.get("GRAPHLODE_ODOO_PROTOCOL", "json2").strip().lower()
             proto = "jsonrpc" if proto_raw == "jsonrpc" else "json2"
             uid_raw = os.environ.get("GRAPHLODE_ODOO_UID", "").strip()
@@ -450,7 +435,10 @@ def create_sandbox_app(
             )
 
     resolved_transport: OutboxTransport = outbox_transport or (
-        ExternalOdooRpcTransport(resolved_odoo_client)
+        CompositeOutboxTransport(
+            odoo_transport=ExternalOdooRpcTransport(resolved_odoo_client),
+            spool_transport=LocalSpoolTransport(runtime_dir=resolved_dir),
+        )
         if resolved_odoo_client is not None
         else LocalSpoolTransport(runtime_dir=resolved_dir)
     )
@@ -507,7 +495,10 @@ def create_sandbox_app(
 
     app = FastAPI(
         title="Graphlode Savepoint Sandbox & 60s Undo RPC",
-        version="0.2.0",
+        version="0.1.1",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
         lifespan=_lifespan,
     )
 
@@ -524,6 +515,8 @@ def create_sandbox_app(
             default_grace_seconds=resolved_grace,
             outbox_transport=resolved_transport,
             internal_rpc_token=resolved_token,
+            allow_unauthenticated=resolved_allow_unauth,
+            max_undo_window_seconds=resolved_max_undo_window,
         )
     )
     app.include_router(
@@ -534,6 +527,7 @@ def create_sandbox_app(
             odoo_client=resolved_odoo_client,
             embedding_provider=resolved_embedder,
             internal_rpc_token=resolved_token,
+            allow_unauthenticated=resolved_allow_unauth,
         )
     )
     app.include_router(
@@ -546,6 +540,7 @@ def create_sandbox_app(
             embedding_provider=resolved_embedder,
             vllm_client=resolved_vllm_client,
             internal_rpc_token=resolved_token,
+            allow_unauthenticated=resolved_allow_unauth,
         )
     )
     app.include_router(
@@ -559,6 +554,10 @@ def create_sandbox_app(
             embedding_provider=resolved_embedder,
             vllm_client=resolved_vllm_client,
             internal_rpc_token=resolved_token,
+            allow_unauthenticated=resolved_allow_unauth,
+            trust_forwarded_proto=trust_forwarded_proto,
+            session_max_age_seconds=session_max_age_seconds,
+            max_undo_window_seconds=resolved_max_undo_window,
         )
     )
     return app
@@ -644,9 +643,35 @@ def main(argv: list[str] | None = None) -> int:
         healthy = check_sandbox_health(uds_path=args.uds, url=args.url)
         return 0 if healthy else 1
 
-    app = create_sandbox_app()
     uds_target = args.uds or os.environ.get("GRAPHLODE_SANDBOX_UDS", "").strip() or None
-    if uds_target and args.host is None and args.port is None:
+    is_uds_mode = bool(uds_target and args.host is None and args.port is None)
+    allow_unauth_env = os.environ.get("GRAPHLODE_ALLOW_INSECURE_UDS_DEV", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if allow_unauth_env and not is_uds_mode:
+        raise ValueError(
+            "GRAPHLODE_ALLOW_INSECURE_UDS_DEV=1 is strictly forbidden in TCP --host/--port mode"
+        )
+
+    env_app_dsn = os.environ.get("GRAPHLODE_APP_DSN", "").strip()
+    if env_app_dsn:
+        _validate_cli_dsn(env_app_dsn, "GRAPHLODE_APP_DSN")
+    env_ctrl_dsn = os.environ.get("GRAPHLODE_CONTROL_DSN", "").strip()
+    if env_ctrl_dsn:
+        _validate_cli_dsn(env_ctrl_dsn, "GRAPHLODE_CONTROL_DSN")
+
+    cli_token = os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip()
+    if not (is_uds_mode and allow_unauth_env) and len(cli_token.encode("utf-8")) < 32:
+        raise ValueError(
+            "GRAPHLODE_INTERNAL_RPC_TOKEN must be at least 32 UTF-8 bytes for CLI startup"
+        )
+
+    app = create_sandbox_app(
+        allow_unauthenticated_uds_dev=allow_unauth_env if is_uds_mode else False
+    )
+    if is_uds_mode and uds_target is not None:
         uds_file = Path(uds_target)
         uds_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         uds_file.unlink(missing_ok=True)

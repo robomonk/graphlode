@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -38,10 +39,14 @@ class RuleUndoOrchestrator:
         *,
         probe_runner: BehavioralProbeRunner | None = None,
         skill_store: SkillProjectionStore | None = None,
+        max_undo_window_seconds: int | None = None,
     ) -> None:
+        if max_undo_window_seconds is not None and max_undo_window_seconds < 0:
+            raise ValueError("max_undo_window_seconds must be >= 0")
         self._pool = pool
         self._probe_runner = probe_runner or BehavioralProbeRunner(pool=pool)
         self._skill_store = skill_store
+        self._max_undo_window_seconds = max_undo_window_seconds
 
     @staticmethod
     def _sync_age_lineage(
@@ -149,8 +154,7 @@ class RuleUndoOrchestrator:
                     (tenant_id,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock("
-                    "pg_catalog.hashtextextended(%s, 0));",
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
                     (tenant_id,),
                 )
                 cur.execute(
@@ -168,9 +172,7 @@ class RuleUndoOrchestrator:
                 )
                 prior = cur.fetchone()
                 if prior is not None:
-                    parent_uid = (
-                        prior[0] if isinstance(prior[0], UUID) else UUID(str(prior[0]))
-                    )
+                    parent_uid = prior[0] if isinstance(prior[0], UUID) else UUID(str(prior[0]))
                     cur.execute(
                         """
                         UPDATE graphlode.domain_entities
@@ -246,9 +248,7 @@ class RuleUndoOrchestrator:
             conn=conn,
         )
 
-        has_override = bool(
-            request.force_override_reason and request.force_override_reason.strip()
-        )
+        has_override = bool(request.force_override_reason and request.force_override_reason.strip())
         if probe_report.previously_approved_broken > 0 and not has_override:
             return RulePromoteResponse(
                 promoted=False,
@@ -318,8 +318,7 @@ class RuleUndoOrchestrator:
                     (tenant_id,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock("
-                    "pg_catalog.hashtextextended(%s, 0));",
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
                     (tenant_id,),
                 )
 
@@ -392,7 +391,8 @@ class RuleUndoOrchestrator:
 
                     cur.execute(
                         """
-                        SELECT entity_uid, external_entity_ref, canonical_payload, tx_superseded_at
+                        SELECT entity_uid, external_entity_ref, canonical_payload,
+                               tx_superseded_at, tx_recorded_at
                           FROM graphlode.domain_entities
                          WHERE tenant_id = %s
                            AND entity_type = 'rule_revision'
@@ -405,7 +405,8 @@ class RuleUndoOrchestrator:
                 elif request.rule_slug is not None:
                     cur.execute(
                         """
-                        SELECT entity_uid, external_entity_ref, canonical_payload, tx_superseded_at
+                        SELECT entity_uid, external_entity_ref, canonical_payload,
+                               tx_superseded_at, tx_recorded_at
                           FROM graphlode.domain_entities
                          WHERE tenant_id = %s
                            AND external_system = 'graphlode_local'
@@ -422,7 +423,8 @@ class RuleUndoOrchestrator:
                 else:
                     cur.execute(
                         """
-                        SELECT entity_uid, external_entity_ref, canonical_payload, tx_superseded_at
+                        SELECT entity_uid, external_entity_ref, canonical_payload,
+                               tx_superseded_at, tx_recorded_at
                           FROM graphlode.domain_entities
                          WHERE tenant_id = %s
                            AND external_system = 'graphlode_local'
@@ -442,9 +444,7 @@ class RuleUndoOrchestrator:
                     raise LookupError(f"No matching rule_revision found to undo for {tenant_id}")
 
                 undone_uid = (
-                    target_row[0]
-                    if isinstance(target_row[0], UUID)
-                    else UUID(str(target_row[0]))
+                    target_row[0] if isinstance(target_row[0], UUID) else UUID(str(target_row[0]))
                 )
                 rule_slug = str(target_row[1] or request.rule_slug or "unnamed_rule")
                 undone_payload: dict[str, Any] = (
@@ -453,6 +453,22 @@ class RuleUndoOrchestrator:
                     else json.loads(str(target_row[2]))
                 )
                 was_superseded = target_row[3] is not None
+                target_recorded_at = target_row[4]
+
+                if self._max_undo_window_seconds is not None and target_recorded_at is not None:
+                    cur.execute(
+                        "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz));",
+                        (target_recorded_at,),
+                    )
+                    age_row = cur.fetchone()
+                    age_sec = float(age_row[0]) if age_row is not None else 0.0
+                    if age_sec > float(self._max_undo_window_seconds):
+                        if owns_outer_tx:
+                            conn.rollback()
+                        raise ValueError(
+                            f"Undo window expired for rule_revision {undone_uid} "
+                            f"(age={age_sec:.1f}s > max={self._max_undo_window_seconds}s)"
+                        )
 
                 # 2. Supersede target rule_revision and clone parent if present (write-once!)
                 if not was_superseded:
@@ -660,11 +676,15 @@ class RuleUndoOrchestrator:
                             if request.acting_engineer_id
                             else str(orig_eng)
                         )
-                        rev_prov = (
-                            receipt_uid
-                            if str(bucket)
-                            in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
-                            else None
+                        rev_prov = receipt_uid
+                        rev_debit = Decimal(str(orig_credit)).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        rev_credit = Decimal(str(orig_debit)).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        rev_econ = Decimal(str(econ_val)).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
                         )
                         cur.execute(
                             """
@@ -686,9 +706,9 @@ class RuleUndoOrchestrator:
                                 eff_eng,
                                 bucket,
                                 r_class,
-                                orig_credit,
-                                orig_debit,
-                                econ_val,
+                                rev_debit,
+                                rev_credit,
+                                rev_econ,
                                 rev_prov,
                             ),
                         )

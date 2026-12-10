@@ -84,7 +84,7 @@ def _render_shell(
         "<body>\n"
         '  <header class="topbar">\n'
         '    <div><span class="brand">Graphlode SDM Workbench</span></div>\n'
-        f'    <nav>{"".join(nav_parts)}</nav>\n'
+        f"    <nav>{''.join(nav_parts)}</nav>\n"
         f"    <div>{logout_html}</div>\n"
         "  </header>\n"
         '  <main class="container">\n'
@@ -295,7 +295,7 @@ def render_scorecard_page(
         '<section class="card">\n'
         "  <h2>Agreement Effective Hourly Rate (EHR) &amp; Prepaid Block Health</h2>\n"
         "  <table><thead><tr>"
-        "<th>Agreement</th><th>GL002 Status</th><th class=\"num\">Prorated MRR</th>"
+        '<th>Agreement</th><th>GL002 Status</th><th class="num">Prorated MRR</th>'
         '<th class="num">Absorbed Hours</th><th class="num">Actual EHR</th>'
         '<th class="num">Cumulative Prepaid</th><th class="num">Hard Cash</th>'
         f"</tr></thead><tbody>{agr_tbody}</tbody></table>\n"
@@ -372,16 +372,19 @@ def render_onboarding_page(
             "</tr>"
         )
 
-    clause_rows = "".join(
-        "<tr>"
-        f'<td><input type="checkbox" class="supersede-clause-box" '
-        f'value="{_esc(cl.entity_uid)}"></td>'
-        f"<td>{_esc(cl.clause_code)}</td>"
-        f"<td>{_esc(cl.clause_category)} ({_esc(cl.language)})</td>"
-        f"<td>{_esc(cl.sanitized_text)}</td>"
-        "</tr>"
-        for cl in state.clauses
-    ) or '<tr><td colspan="4" class="muted">No active clauses extracted yet.</td></tr>'
+    clause_rows = (
+        "".join(
+            "<tr>"
+            f'<td><input type="checkbox" class="supersede-clause-box" '
+            f'value="{_esc(cl.entity_uid)}"></td>'
+            f"<td>{_esc(cl.clause_code)}</td>"
+            f"<td>{_esc(cl.clause_category)} ({_esc(cl.language)})</td>"
+            f"<td>{_esc(cl.sanitized_text)}</td>"
+            "</tr>"
+            for cl in state.clauses
+        )
+        or '<tr><td colspan="4" class="muted">No active clauses extracted yet.</td></tr>'
+    )
 
     default_mapping = (
         state.studio_mappings[0].model_dump(mode="json")
@@ -406,7 +409,7 @@ def render_onboarding_page(
         f"Timezone: {_esc(state.timezone_iana)} · Required Clearances: "
         f"{_esc(', '.join(state.required_clearances) or 'None')}</p>\n"
         "  <table><thead><tr>"
-        "<th>Agreement</th><th>Archetype</th><th class=\"num\">MRR</th>"
+        '<th>Agreement</th><th>Archetype</th><th class="num">MRR</th>'
         '<th class="num">Clauses</th><th>Status</th><th>Action</th>'
         f"</tr></thead><tbody>{''.join(agr_rows)}</tbody></table>\n"
         "</section>\n"
@@ -497,6 +500,9 @@ def render_triage_page(
             f"<strong>Active Rule: {_esc(ur.rule_slug)}</strong> "
             f"({_esc(ur.target_bucket)} · {_esc(ur.active_batch_count)} batches · "
             f"{_esc(ur.pending_outbox_count)} pending notes) {cd_html} "
+            '<span class="badge">'
+            "60s Outbox Cancel Grace · Post-Dispatch Retraction &amp; Ledger Reversal"
+            "</span> "
             '<button type="button" class="btn btn-danger" data-action="undo-rule-btn" '
             f'data-tenant-id="{tid_esc}" data-rule-slug="{_esc(ur.rule_slug)}" '
             f'data-rule-uid="{_esc(ur.rule_entity_uid)}">'
@@ -511,7 +517,7 @@ def render_triage_page(
         item_rows.append(
             "<tr>"
             f'<td><input type="checkbox" class="triage-select-box" value="{tid_item}"></td>'
-            f"<td><span class=\"badge\">{_esc(item.queue_kind)}</span></td>"
+            f'<td><span class="badge">{_esc(item.queue_kind)}</span></td>'
             f"<td><strong>{_esc(item_label)}</strong>"
             f'<div class="mono muted">{_esc(json.dumps(item.proposed_payload))}</div></td>'
             f"<td>{_esc(item.status)}</td>"

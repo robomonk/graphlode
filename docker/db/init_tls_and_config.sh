@@ -29,4 +29,19 @@ if [[ "${0}" == *"/docker-entrypoint-initdb.d/"* ]]; then
     exit 0
 fi
 
+# Fail closed when starting PostgreSQL with empty or placeholder credentials (Advisory #1).
+if [[ $# -eq 0 || "${1:-}" == "postgres" || "${1#-}" != "${1:-}" ]]; then
+    pg_pw="${POSTGRES_PASSWORD:-}"
+    if [[ -z "${pg_pw}" ]]; then
+        echo "FATAL: POSTGRES_PASSWORD must be explicitly configured (fail-closed startup)." >&2
+        exit 2
+    fi
+    case "${pg_pw}" in
+        graphlode_dev_*_pw|*change_me_*)
+            echo "FATAL: POSTGRES_PASSWORD uses a prohibited development placeholder." >&2
+            exit 2
+            ;;
+    esac
+fi
+
 exec /usr/local/bin/docker-entrypoint.sh "$@"

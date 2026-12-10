@@ -8,7 +8,7 @@ import random
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import UUID
@@ -1331,11 +1331,14 @@ def generate_synthetic_world(seed: int = 20261208) -> SyntheticWorld:
                     realization_vals = {"HARD_EXTERNAL_CASH": val}
                 else:
                     hrs = Decimal("1.50") if local_idx % 2 == 0 else Decimal("1.00")
-                    val = (hrs * tier_rate).quantize(Decimal("0.01"))
                     bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": hrs}
                     if local_idx % 3 == 0:
-                        realization_vals = {"INTERCEPTED_SALARIED_HOURS": val}
+                        sal_val = (hrs * Decimal("135.00")).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        realization_vals = {"INTERCEPTED_SALARIED_HOURS": sal_val}
                     else:
+                        val = (hrs * tier_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                         realization_vals = {"HARD_EXTERNAL_CASH": val}
             else:
                 # AYCE, RETAINER, TM tenants
@@ -1394,11 +1397,16 @@ def generate_synthetic_world(seed: int = 20261208) -> SyntheticWorld:
                 else:
                     hrs = Decimal("1.50") if local_idx % 2 == 0 else Decimal("1.00")
                     if arch == "TM" or local_idx % 4 == 0:
-                        val = (hrs * tier_rate).quantize(Decimal("0.01"))
                         bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": hrs}
                         if local_idx % 8 == 0:
-                            realization_vals = {"INTERCEPTED_SALARIED_HOURS": val}
+                            sal_val = (hrs * Decimal("135.00")).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                            realization_vals = {"INTERCEPTED_SALARIED_HOURS": sal_val}
                         else:
+                            val = (hrs * tier_rate).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
                             realization_vals = {"HARD_EXTERNAL_CASH": val}
                     else:
                         bucket_hours = {"COVERED_AYCE_DELIVERY": hrs}

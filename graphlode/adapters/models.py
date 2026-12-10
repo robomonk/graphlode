@@ -30,6 +30,7 @@ IngestionDiagnosticCode = Literal[
     "attachment_too_large",
     "unlinked_work_event",
     "unknown_engineer_ref",
+    "agreement_sign_off_demoted",
 ]
 
 
@@ -181,6 +182,9 @@ class CanonicalContractClause(_StrictAdapterModel):
     valid_to: datetime | None = None
     sanitized_text: str
     rate_overrides: dict[str, Decimal] = Field(default_factory=dict)
+    clause_origin: Literal["upstream", "workbench_rider"] = "upstream"
+    rider_slug: str | None = None
+    overridden_upstream_sha256: str | None = None
 
     @field_validator("valid_from")
     @classmethod
@@ -312,6 +316,8 @@ class ArchiveIngestResponse(_StrictAdapterModel):
     work_events_upserted: int
     timesheets_upserted: int
     clauses_extracted: int
+    clauses_superseded: int = 0
+    agreements_demoted: int = 0
     waivers_extracted: int
     chatter_messages_upserted: int
     diagnostics: list[IngestionDiagnostic] = Field(default_factory=list)
@@ -335,6 +341,8 @@ class OdooSyncResponse(_StrictAdapterModel):
     work_events_upserted: int
     timesheets_upserted: int
     clauses_extracted: int
+    clauses_superseded: int = 0
+    agreements_demoted: int = 0
     waivers_extracted: int
     chatter_messages_upserted: int
     cursors: list[SyncCursorRecord] = Field(default_factory=list)

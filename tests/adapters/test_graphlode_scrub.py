@@ -230,7 +230,7 @@ def _seed_raw_export_dir(raw_dir: Path, *, include_pdf: bool = False) -> set[str
                 "record_name": "Al-Futtaim &amp; Co VPN Cutover",
                 "subject": "Re: Al-Futtaim & Co migration",
                 "body": (
-                    '<p>Confirmed by Tariq Al-Harbi '
+                    "<p>Confirmed by Tariq Al-Harbi "
                     '(<a href="mailto:tariq.harbi@msp-ops.sa">mail</a>, '
                     '<a href="tel:+966509876543">call</a>): Clause 4.2 fee waived from '
                     "2026-06-01 to 2026-06-30 saving 350.00 SAR, 120.50 QAR, BHD 45.00, "
@@ -471,3 +471,450 @@ def test_graphlode_scrub_allowlist_fail_closed_pdf_rewrite_hierarchy_and_date_cu
         ):
             assert preserved in body
         assert org_tok in chatter_row["record_name"]
+
+
+def test_v0_1_1_defect_2026_002_zero_of_34_canaries_day1_x_studio_and_salt_hardening(
+    tmp_path: Path,
+) -> None:
+    """Failing-first 34-canary suite, day-1 x_* preservation, REF_ joins, and salt guards."""
+    import html as std_html
+    import os
+    import unicodedata
+    import urllib.parse
+
+    from graphlode.adapters.archive_bundle import ArchiveBundleAdapter
+    from graphlode.adapters.msa_parser import BilingualMsaParser
+
+    raw_dir = tmp_path / "raw_enclave_c"
+    (raw_dir / "contracts").mkdir(parents=True, exist_ok=True)
+
+    # 34 distinct synthetic canary classes (zero overlap with operational literals)
+    canaries_34: list[tuple[str, str]] = [
+        ("company_full", "Zephyrine Quokka Logistics Pty Ltd"),
+        ("company_stem", "Zephyrine Quokka"),
+        ("contact_full", "Thaddeus Wimbleton"),
+        ("contact_surname", "Wimbleton"),
+        ("structural_ref_name", "MSA-ThaddeusWimbleton-2026"),
+        ("emp_full_uae", "Noura Al-Mansoori"),
+        ("emp_landline_e164", "+971 4 312 8899"),
+        ("au_landline_parens", "(02) 9555 0199"),
+        ("au_landline_spaced", "02 9555 0188"),
+        ("au_1300_service", "1300 655 506"),
+        ("au_1800_service", "1800 441 992"),
+        ("au_13_short", "13 24 68"),
+        ("nz_landline", "(09) 355 0144"),
+        ("nz_0800_service", "0800 772 991"),
+        ("nz_0508_service", "0508 441 882"),
+        ("uae_landline", "04 345 6789"),
+        ("uae_800_service", "800 554433"),
+        ("ksa_landline", "011 456 7890"),
+        ("ksa_9200_service", "9200 12345"),
+        ("au_tfn_labelled", "876 543 210"),
+        ("au_acn_labelled", "123 456 782"),
+        ("nz_ird_number", "49-091-850"),
+        ("uae_emirates_id", "784-1988-1234567-1"),
+        ("ksa_national_id", "1098765432"),
+        ("ksa_iqama_id", "2345678901"),
+        ("ksa_cr_10digit", "7012345678"),
+        ("html_dec_email", "hidden.person@entity-dummy.example"),
+        ("html_hex_email", "hex.person@entity-dummy.example"),
+        ("pct_encoded_email", "url.person@entity-dummy.example"),
+        ("bracket_obf_email", "obf.person"),
+        ("signoff_person", "Peregrine Fossbrook"),
+        ("salutation_person", "Calliope Sterling-Vance"),
+        ("arabic_person_phrase", "طلال القحطاني"),
+        ("arabic_company_phrase", "الصقر الذهبي"),
+        ("custom_secret_value", "CANARY-Xq7"),
+        ("custom_site_contact", "Marisol Oyelaran-Quist"),
+    ]
+    assert len(canaries_34) >= 34
+
+    (raw_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format_version": "1.0",
+                "exported_at": "2026-11-03T00:00:00Z",
+                "tenants": ["demo_t"],
+                "contract_files": ["contracts/msa_demo.txt"],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (raw_dir / "employees.jsonl").write_text(
+        json.dumps(
+            {
+                "id": 1,
+                "engineer_id": "eng_demo_01",
+                "name": "Noura Al-Mansoori",
+                "email": "noura.mansoori@msp-dummy.example",
+                "phone": "+971 4 312 8899",
+                "hourly_cost": "120.00",
+                "held_clearances": ["DISP"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    partners_rows = [
+        {
+            "id": 1,
+            "is_company": True,
+            "commercial_partner_id": 1,
+            "tenant_id": "demo_t",
+            "name": "Zephyrine Quokka Logistics Pty Ltd",
+            "currency_code": "AUD",
+            "work_calendar_code": "ANZ_MON_FRI",
+            "timezone_iana": "Australia/Sydney",
+            "required_clearances": ["DISP"],
+            "x_client_secret_notes": "vault passphrase: CANARY-Xq7",
+            "x_studio_site_contact": "Site contact Marisol Oyelaran-Quist",
+        },
+        {
+            "id": 2,
+            "is_company": False,
+            "parent_id": 1,
+            "commercial_partner_id": 1,
+            "tenant_id": "demo_t",
+            "name": "Thaddeus Wimbleton",
+            "email": "thaddeus.wimbleton@zq-dummy.example",
+        },
+    ]
+    (raw_dir / "partners.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in partners_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    # Note: agreements.jsonl uses "name" as structural agreement_ref in ArchiveBundleAdapter!
+    (raw_dir / "agreements.jsonl").write_text(
+        json.dumps(
+            {
+                "id": 9,
+                "tenant_id": "demo_t",
+                "partner_id": 1,
+                "name": "MSA-ThaddeusWimbleton-2026",
+                "external_agreement_ref": "MSA-ThaddeusWimbleton-2026",
+                "note": "Managed services for Zephyrine Quokka; CR 7012345678",
+                "archetype": "AYCE",
+                "date_start": "2026-01-01",
+                "date_end": "2026-12-31",
+                "monthly_mrr": "9000.00",
+                "target_ehr_floor": "165.00",
+                "prepaid_hours_cap": "0.00",
+                "rate_card_matrix": {"STANDARD": "240.00", "AFTER_HOURS": "360.00"},
+                "contract_attachments": ["contracts/msa_demo.txt"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Multiple work_events rows WITHOUT studio_mappings.jsonl to verify day-1 x_* preservation!
+    events_rows = [
+        {
+            "id": 7,
+            "tenant_id": "demo_t",
+            "partner_id": 1,
+            "source_model": "helpdesk.ticket",
+            "agreement_ref": "MSA-ThaddeusWimbleton-2026",
+            "priority_level": "P2",
+            "service_timestamp": "2026-11-03T01:00:00Z",
+            "name": (
+                "CR-1042: call (02) 9555 0199 or 02 9555 0188 or 1300 655 506 or "
+                "1800 441 992 or 13 24 68; NZ (09) 355 0144 / 0800 772 991 / 0508 441 882; "
+                "TFN 876 543 210; ACN 123 456 782; IRD 49-091-850; re: Wimbleton"
+            ),
+            "description": (
+                "Emirates ID 784-1988-1234567-1; KSA ID 1098765432; Iqama 2345678901; "
+                "Riyadh 011 456 7890 / 9200 12345; UAE toll-free 800 554433; "
+                "responder Noura Al-Mansoori — +971 4 312 8899"
+            ),
+            "x_studio_priority": "Critical",
+            "x_studio_tier": "2_high",
+            "x_studio_sla_due": "2026-11-03T05:00:00Z",
+            "x_studio_ci": "ci:fw-01",
+            "x_studio_requester_notes": "Private desk note for Thaddeus Wimbleton",
+        },
+        {
+            "id": 8,
+            "tenant_id": "demo_t",
+            "partner_id": 1,
+            "source_model": "helpdesk.ticket",
+            "agreement_ref": "MSA-ThaddeusWimbleton-2026",
+            "priority_level": "P3",
+            "service_timestamp": "2026-11-03T02:00:00Z",
+            "name": "Standard firewall check under Clause 4.2 and Clause 13.1",
+            "description": "Routine health check",
+            "x_studio_priority": "High",
+            "x_studio_tier": "3_normal",
+            "x_studio_sla_due": "2026-11-03T08:00:00Z",
+            "x_studio_ci": "ci:fw-02",
+            "x_studio_requester_notes": "Unstructured English sentence outside scalar grammar",
+        },
+    ]
+    (raw_dir / "work_events.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in events_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    (raw_dir / "timesheets.jsonl").write_text(
+        json.dumps(
+            {
+                "id": 601,
+                "tenant_id": "demo_t",
+                "source_model": "helpdesk.ticket",
+                "event_ref": "7",
+                "employee_id": 1,
+                "hours": "1.50",
+                "service_timestamp": "2026-11-03T01:30:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (raw_dir / "chatter.jsonl").write_text(
+        json.dumps(
+            {
+                "id": 5,
+                "tenant_id": "demo_t",
+                "model": "helpdesk.ticket",
+                "res_id": "7",
+                "agreement_ref": "MSA-ThaddeusWimbleton-2026",
+                "author_id": 9001,
+                "body": (
+                    "<p>Dear Calliope Sterling-Vance, mail "
+                    "hidden.person&#64;entity-dummy.example or "
+                    "hex.person&#x40;entity-dummy.example or "
+                    "url.person%40entity-dummy.example or "
+                    "obf.person[at]entity-dummy[dot]example or "
+                    "zw\u200b.person@entity-dummy.example, "
+                    "Dubai 04 345 6789 &amp; Clause 4.2 &lt;internal&gt;. "
+                    "تم التنسيق مع المهندس طلال القحطاني من شركة الصقر الذهبي للخدمات. "
+                    "Regards, Peregrine Fossbrook</p>"
+                ),
+                "date": "2026-11-03T01:45:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (raw_dir / "contracts" / "msa_demo.txt").write_text(
+        "\n".join(
+            [
+                "Clause 4.2 Scope Exclusion: Out-of-scope firewall cutovers for Zephyrine Quokka "
+                "under MSA-ThaddeusWimbleton-2026 are billed at STANDARD 240.00 AUD.",
+                "Clause 13.1 Notices: Send legal notices regarding "
+                "Zephyrine Quokka Logistics Pty Ltd.",
+                "البند 4.2 استثناء النطاق: أعمال الترحيل لصالح شركة الصقر الذهبي للخدمات "
+                "بإشراف المهندس طلال القحطاني تعتبر خارج النطاق الأساسي وتخضع لرسوم إضافية.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Advisory #4: Fail-closed salt validation (rc == 2, zero output written)
+    bad_short_salt = tmp_path / "short_salt.hex"
+    bad_short_salt.write_text("deadbeef\n", encoding="utf-8")
+    bad_nonhex_salt = tmp_path / "nonhex_salt.hex"
+    bad_nonhex_salt.write_text("z" * 64 + "\n", encoding="utf-8")
+    empty_salt = tmp_path / "empty_salt.hex"
+    empty_salt.write_text("   \n", encoding="utf-8")
+
+    for idx, bad_sf in enumerate((bad_short_salt, bad_nonhex_salt, empty_salt)):
+        bad_out = tmp_path / f"bad_out_{idx}.zip"
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRUB_SCRIPT),
+                "--input-dir",
+                str(raw_dir),
+                "--output-zip",
+                str(bad_out),
+                "--salt-file",
+                str(bad_sf),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bad.returncode == 2
+        assert not bad_out.exists()
+
+    # --require-salt without any salt env/file fails closed (rc == 2)
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GRAPHLODE_SCRUB_SALT", "GRAPHLODE_SCRUB_PEPPER"}
+    }
+    req_out = tmp_path / "req_missing.zip"
+    proc_req = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRUB_SCRIPT),
+            "--input-dir",
+            str(raw_dir),
+            "--output-zip",
+            str(req_out),
+            "--require-salt",
+        ],
+        env=clean_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_req.returncode == 2
+    assert not req_out.exists()
+
+    # Conflicting GRAPHLODE_SCRUB_SALT and GRAPHLODE_SCRUB_PEPPER fails closed (rc == 2)
+    conflict_out = tmp_path / "conflict.zip"
+    proc_conflict = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRUB_SCRIPT),
+            "--input-dir",
+            str(raw_dir),
+            "--output-zip",
+            str(conflict_out),
+        ],
+        env={
+            **clean_env,
+            "GRAPHLODE_SCRUB_SALT": "aa" * 32,
+            "GRAPHLODE_SCRUB_PEPPER": "bb" * 32,
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_conflict.returncode == 2
+    assert not conflict_out.exists()
+
+    # 2. Valid 64-hex-char salt via GRAPHLODE_SCRUB_PEPPER == GRAPHLODE_SCRUB_SALT
+    valid_hex = "c3" * 32
+    out_pepper_zip = tmp_path / "out_pepper.zip"
+    out_salt_zip = tmp_path / "out_salt.zip"
+
+    for env_key, target_zip in (
+        ("GRAPHLODE_SCRUB_PEPPER", out_pepper_zip),
+        ("GRAPHLODE_SCRUB_SALT", out_salt_zip),
+    ):
+        proc_ok = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRUB_SCRIPT),
+                "--input-dir",
+                str(raw_dir),
+                "--output-zip",
+                str(target_zip),
+                "--require-salt",
+            ],
+            env={**clean_env, env_key: valid_hex},
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert target_zip.exists()
+
+    # Deterministic token parity between SALT and PEPPER
+    with (
+        zipfile.ZipFile(out_pepper_zip, "r") as z_pep,
+        zipfile.ZipFile(out_salt_zip, "r") as z_slt,
+    ):
+        assert sorted(z_pep.namelist()) == sorted(z_slt.namelist())
+        for member in z_pep.namelist():
+            assert z_pep.read(member) == z_slt.read(member)
+
+    # 3. Scan uncompressed bytes + JSON + HTML-unescaped + URL-unquoted + NFKC for 0 / 34 survivors!
+    with zipfile.ZipFile(out_pepper_zip, "r") as zf:
+        for member in zf.namelist():
+            raw_bytes = zf.read(member)
+            utf8_txt = raw_bytes.decode("utf-8")
+            views = [
+                ("raw_bytes", raw_bytes.decode("latin-1")),
+                ("utf8", utf8_txt),
+                ("html_unescaped", std_html.unescape(utf8_txt)),
+                ("url_unquoted", urllib.parse.unquote(utf8_txt)),
+                ("nfkc", unicodedata.normalize("NFKC", std_html.unescape(utf8_txt))),
+            ]
+            if member.endswith(".jsonl"):
+                decoded_json = "\n".join(
+                    json.dumps(json.loads(ln), ensure_ascii=False)
+                    for ln in utf8_txt.splitlines()
+                    if ln.strip()
+                )
+                views.append(("json_decoded", decoded_json))
+            elif member.endswith(".json"):
+                views.append(("json_decoded", json.dumps(json.loads(utf8_txt), ensure_ascii=False)))
+
+            for label, canary in canaries_34:
+                for view_name, view_txt in views:
+                    assert canary.casefold() not in view_txt.casefold(), (
+                        f"Canary {label} ({canary!r}) survived in {member} [{view_name}]"
+                    )
+
+        # 4. Verify day-1 operational x_* preservation & default-deny CUSTOM_<HEX> on PII/secret x_*
+        p_out = [
+            json.loads(ln)
+            for ln in zf.read("partners.jsonl").decode("utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert p_out[0]["x_client_secret_notes"].startswith("CUSTOM_")
+        assert p_out[0]["x_studio_site_contact"].startswith("CUSTOM_")
+        assert p_out[0]["name"].startswith("ORG_")
+
+        ag_out = json.loads(zf.read("agreements.jsonl").decode("utf-8").strip())
+        assert ag_out["name"].startswith("REF_")
+        assert ag_out["external_agreement_ref"] == ag_out["name"]
+        assert p_out[0]["name"] in ag_out["note"]
+
+        ev_out = [
+            json.loads(ln)
+            for ln in zf.read("work_events.jsonl").decode("utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert ev_out[0]["agreement_ref"] == ag_out["name"]
+        assert ev_out[0]["x_studio_priority"] == "Critical"
+        assert ev_out[0]["x_studio_tier"] == "2_high"
+        assert ev_out[0]["x_studio_sla_due"] == "2026-11-03T05:00:00Z"
+        assert ev_out[0]["x_studio_ci"] == "ci:fw-01"
+        assert ev_out[0]["x_studio_requester_notes"].startswith("CUSTOM_")
+        assert "CR-1042" in ev_out[0]["name"]
+
+        assert ev_out[1]["x_studio_priority"] == "High"
+        assert ev_out[1]["x_studio_tier"] == "3_normal"
+        assert "Clause 4.2" in ev_out[1]["name"]
+        assert "Clause 13.1" in ev_out[1]["name"]
+
+        ch_out = json.loads(zf.read("chatter.jsonl").decode("utf-8").strip())
+        assert ch_out["agreement_ref"] == ag_out["name"]
+        assert "&lt;internal&gt;" in ch_out["body"]
+        assert "Clause 4.2" in ch_out["body"]
+
+        msa_out = zf.read("contracts/msa_demo.txt").decode("utf-8")
+        assert "Clause 4.2" in msa_out
+        assert "Clause 13.1" in msa_out
+        assert "البند 4.2" in msa_out
+
+    # 5. ArchiveBundleAdapter loads scrubbed zip cleanly with 0 join errors & Arabic preserved!
+    adapter = ArchiveBundleAdapter()
+    bundle = adapter.load_bundle(out_pepper_zip, expected_tenant_id="demo_t")
+    assert len(bundle.agreements) == 1
+    assert len(bundle.work_events) == 2
+    assert (
+        bundle.work_events[0].external_agreement_ref == bundle.agreements[0].external_agreement_ref
+    )
+    ar_clauses = [c for c in bundle.clauses if c.language == "ar"]
+    assert len(ar_clauses) == 1
+    assert ar_clauses[0].clause_code.startswith("4.2")
+    assert ar_clauses[0].clause_category == "scope_exclusion"
+    _ = BilingualMsaParser

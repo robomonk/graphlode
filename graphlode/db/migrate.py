@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import os
 import re
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,48 @@ def run_migrations(
     return newly_applied
 
 
+_FORBIDDEN_CREDENTIAL_SUBSTRINGS = (
+    "graphlode_dev_migrator_pw",
+    "graphlode_dev_app_pw",
+    "graphlode_dev_control_pw",
+    "change_me_",
+)
+
+
+def _validate_cli_secret_and_dsn(
+    dsn: str,
+    *,
+    raw_app_pw: str | None,
+    raw_ctrl_pw: str | None,
+) -> None:
+    if ":@" in dsn:
+        raise RuntimeError("GRAPHLODE_MIGRATOR_DSN contains an empty password (':@').")
+    parsed = urllib.parse.urlsplit(dsn)
+    if parsed.password == "":
+        raise RuntimeError("GRAPHLODE_MIGRATOR_DSN contains an empty password.")
+    lowered_dsn = dsn.lower()
+    for bad in _FORBIDDEN_CREDENTIAL_SUBSTRINGS:
+        if bad in lowered_dsn:
+            raise RuntimeError(
+                f"GRAPHLODE_MIGRATOR_DSN uses prohibited placeholder credential ({bad!r})."
+            )
+
+    for env_name, raw_val in (
+        ("GRAPHLODE_APP_PASSWORD", raw_app_pw),
+        ("GRAPHLODE_CONTROL_PASSWORD", raw_ctrl_pw),
+    ):
+        if raw_val is not None:
+            stripped = raw_val.strip()
+            if not stripped:
+                raise RuntimeError(f"{env_name} must not be empty when set.")
+            low = stripped.lower()
+            for bad in _FORBIDDEN_CREDENTIAL_SUBSTRINGS:
+                if bad in low:
+                    raise RuntimeError(
+                        f"{env_name} uses prohibited placeholder credential ({bad!r})."
+                    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for python -m graphlode.db.migrate."""
     parser = argparse.ArgumentParser(description="Apply numbered Graphlode SQL migrations.")
@@ -148,11 +191,15 @@ def main(argv: list[str] | None = None) -> int:
     if not dsn:
         raise RuntimeError("GRAPHLODE_MIGRATOR_DSN environment variable is required.")
 
+    raw_app_pw = os.environ.get("GRAPHLODE_APP_PASSWORD")
+    raw_ctrl_pw = os.environ.get("GRAPHLODE_CONTROL_PASSWORD")
+    _validate_cli_secret_and_dsn(dsn, raw_app_pw=raw_app_pw, raw_ctrl_pw=raw_ctrl_pw)
+
     run_migrations(
         dsn=dsn,
         migrations_dir=args.migrations_dir,
-        app_password=os.environ.get("GRAPHLODE_APP_PASSWORD") or None,
-        control_password=os.environ.get("GRAPHLODE_CONTROL_PASSWORD") or None,
+        app_password=raw_app_pw or None,
+        control_password=raw_ctrl_pw or None,
     )
     return 0
 

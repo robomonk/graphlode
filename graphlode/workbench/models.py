@@ -183,6 +183,7 @@ class OnboardingAgreementSummary(_StrictModel):
     ruleset_status: Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"]
     signed_off_by: str | None = None
     signed_off_at: UtcDatetime | None = None
+    signed_terms_sha256: str | None = None
     clause_count: int = 0
 
 
@@ -260,6 +261,7 @@ class ContractRiderUploadResponse(_StrictModel):
     clauses_extracted: int
     clauses_superseded: int = 0
     diagnostics_cleared: int
+    sign_off_demoted: bool = False
     latency_us: int
 
 
@@ -292,6 +294,7 @@ class AgreementSignOffResponse(_StrictModel):
     already_signed_off: bool
     signed_off_by: str
     signed_off_at: UtcDatetime
+    signed_terms_sha256: str | None = None
     latency_us: int
 
 

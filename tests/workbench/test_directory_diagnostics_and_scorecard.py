@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -922,18 +922,18 @@ def test_scorecard_cuj4_undo_netting_infinity_bounds_whole_month_default_and_qbr
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
 @given(
-    cash_vals=st.lists(
-        st.decimals(min_value=Decimal("10.00"), max_value=Decimal("500.00"), places=2),
+    cash_hours=st.lists(
+        st.decimals(min_value=Decimal("0.05"), max_value=Decimal("10.00"), places=2),
         min_size=1,
         max_size=4,
     ),
-    sal_vals=st.lists(
-        st.decimals(min_value=Decimal("10.00"), max_value=Decimal("500.00"), places=2),
+    sal_hours=st.lists(
+        st.decimals(min_value=Decimal("0.05"), max_value=Decimal("10.00"), places=2),
         min_size=0,
         max_size=3,
     ),
-    gw_vals=st.lists(
-        st.decimals(min_value=Decimal("10.00"), max_value=Decimal("500.00"), places=2),
+    gw_hours=st.lists(
+        st.decimals(min_value=Decimal("0.05"), max_value=Decimal("10.00"), places=2),
         min_size=0,
         max_size=3,
     ),
@@ -941,20 +941,38 @@ def test_scorecard_cuj4_undo_netting_infinity_bounds_whole_month_default_and_qbr
 )
 def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
     db_endpoints: DbEndpoints,
-    cash_vals: list[Decimal],
-    sal_vals: list[Decimal],
-    gw_vals: list[Decimal],
+    cash_hours: list[Decimal],
+    sal_hours: list[Decimal],
+    gw_hours: list[Decimal],
     undo_first_cash: bool,
 ) -> None:
     suffix = uuid.uuid4().hex[:8]
     tid = f"wb_hyp_{suffix}"
     eng_id = f"eng_hyp_{suffix}"
 
+    cash_vals = [
+        (hrs * Decimal("220.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        for hrs in cash_hours
+    ]
+    sal_vals = [
+        (hrs * Decimal("110.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        for hrs in sal_hours
+    ]
+    gw_vals = [
+        (hrs * Decimal("220.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        for hrs in gw_hours
+    ]
+
     with (
         psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
         cconn.cursor() as ccur,
     ):
-        seed_engineer(ccur, engineer_id=eng_id, allowed_tenant_ids=[tid])
+        seed_engineer(
+            ccur,
+            engineer_id=eng_id,
+            allowed_tenant_ids=[tid],
+            loaded_hourly_cost="110.00",
+        )
 
     pool = ConnectionCheckoutPool(db_endpoints.app_dsn, min_size=1, max_size=1)
     try:
@@ -987,7 +1005,7 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                     valid_window="[-infinity,infinity)",
                 )
 
-                for idx, val in enumerate(cash_vals):
+                for idx, (hrs, val) in enumerate(zip(cash_hours, cash_vals, strict=True)):
                     ev_id = seed_work_event(
                         cur,
                         tenant_id=tid,
@@ -1003,7 +1021,7 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                         engineer_id=eng_id,
                         sink_bucket="VARIATION_DRAFT_OR_APPROVED",
                         realization_class="HARD_EXTERNAL_CASH",
-                        hours=Decimal("1.00"),
+                        hours=hrs,
                         economic_value=val,
                         provenance_entity_uid=clause_uid,
                     )
@@ -1018,9 +1036,9 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                                 economic_value, provenance_entity_uid, prev_hash, row_hash
                             ) VALUES
                                 (%s, %s, 0, %s, %s, %s, 'ENGINEER_CAPACITY_SOURCE', NULL,
-                                 1.00, 0.00, 0.00, %s, repeat('0', 64), repeat('0', 64)),
+                                 %s::numeric, 0.00, 0.00, %s, repeat('0', 64), repeat('0', 64)),
                                 (%s, %s, 0, %s, %s, %s, 'VARIATION_DRAFT_OR_APPROVED',
-                                 'HARD_EXTERNAL_CASH', 0.00, 1.00, %s::numeric, %s,
+                                 'HARD_EXTERNAL_CASH', 0.00, %s::numeric, %s::numeric, %s,
                                  repeat('0', 64), repeat('0', 64));
                             """,
                             (
@@ -1029,12 +1047,14 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                                 ev_id,
                                 agr_id,
                                 eng_id,
+                                hrs,
                                 receipt_uid,
                                 rev_batch,
                                 tid,
                                 ev_id,
                                 agr_id,
                                 eng_id,
+                                hrs,
                                 val,
                                 receipt_uid,
                             ),
@@ -1042,7 +1062,7 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                         cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
                         cur.execute("SET CONSTRAINTS ALL DEFERRED;")
 
-                for idx, val in enumerate(sal_vals):
+                for idx, (hrs, val) in enumerate(zip(sal_hours, sal_vals, strict=True)):
                     ev_id = seed_work_event(
                         cur,
                         tenant_id=tid,
@@ -1058,12 +1078,12 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                         engineer_id=eng_id,
                         sink_bucket="VARIATION_DRAFT_OR_APPROVED",
                         realization_class="INTERCEPTED_SALARIED_HOURS",
-                        hours=Decimal("1.00"),
+                        hours=hrs,
                         economic_value=val,
                         provenance_entity_uid=clause_uid,
                     )
 
-                for idx, val in enumerate(gw_vals):
+                for idx, (hrs, val) in enumerate(zip(gw_hours, gw_vals, strict=True)):
                     ev_id = seed_work_event(
                         cur,
                         tenant_id=tid,
@@ -1079,7 +1099,7 @@ def test_hypothesis_dual_column_guarantee_and_undo_polarity_invariants(
                         engineer_id=eng_id,
                         sink_bucket="QBR_GOODWILL_LEDGER",
                         realization_class="QBR_GOODWILL_MEMO",
-                        hours=Decimal("1.00"),
+                        hours=hrs,
                         economic_value=val,
                         provenance_entity_uid=waiver_uid,
                     )

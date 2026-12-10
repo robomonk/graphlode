@@ -40,7 +40,10 @@ from graphlode.adapters.models import (
 from graphlode.adapters.msa_parser import BilingualMsaParser, anchor_local_date_window
 from graphlode.adapters.studio_mapper import StudioFieldMapper
 from graphlode.sandbox.models import OutboxClaimedItem
-from graphlode.sandbox.outbox import assert_internal_chatter_safe
+from graphlode.sandbox.outbox import (
+    PermanentOutboxDeliveryError,
+    assert_internal_chatter_safe,
+)
 
 _MODEL_RE = re.compile(r"^[a-z][a-z0-9_.]*$")
 _METHOD_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -854,12 +857,62 @@ class ExternalOdooAdapter:
             agreements.append(agr)
             so_id_to_ref[so_id] = agr
 
-        # 3. Metadata-first ir.attachment contract files (<= 10 MiB)
+        # 3. Metadata-first ir.attachment contract files (<= 10 MiB), including attachment-only
+        #    deltas when partner sale.order rows had no write_date advance (DEFECT-2026-003).
+        so_attachment_targets: dict[int, tuple[str, datetime, datetime | None]] = {
+            so_id: (agr.external_agreement_ref, agr.valid_from, agr.valid_to)
+            for so_id, agr in so_id_to_ref.items()
+        }
+        if cursors_map.get("sale.order") is not None or not so_attachment_targets:
+            so_spec = mappings_map.get("sale.order")
+            so_extra = list(so_spec.field_aliases.values()) if so_spec else []
+            existing_so_rows = self._client.call_model(
+                "sale.order",
+                "search_read",
+                domain=[["partner_id", "=", partner_int_id]],
+                fields=[
+                    "id",
+                    "name",
+                    "date_order",
+                    "date_start",
+                    "validity_date",
+                    "date_end",
+                    *so_extra,
+                ],
+                order="id asc",
+                context={"active_test": False},
+            )
+            for raw_so in existing_so_rows if isinstance(existing_so_rows, list) else []:
+                mapped_so = StudioFieldMapper.apply_record_mapping(raw_so, so_spec)
+                ex_so_id = int(mapped_so["id"])
+                if ex_so_id in so_attachment_targets:
+                    continue
+                ex_ref = str(mapped_so.get("name") or f"SO-{ex_so_id}")
+                ex_start_raw = (
+                    mapped_so.get("date_start") or mapped_so.get("date_order") or "2026-01-01"
+                )
+                ex_end_raw = (
+                    mapped_so.get("date_end")
+                    if "date_end" in mapped_so
+                    else mapped_so.get("validity_date")
+                )
+                ex_sd = date.fromisoformat(str(ex_start_raw)[:10])
+                ex_ed = (
+                    date.fromisoformat(str(ex_end_raw)[:10])
+                    if ex_end_raw not in (None, False, "")
+                    else None
+                )
+                ex_vf, ex_vt = anchor_local_date_window(ex_sd, ex_ed, tz_iana)
+                so_attachment_targets[ex_so_id] = (ex_ref, ex_vf, ex_vt)
+
         clauses: list[CanonicalContractClause] = []
-        if so_id_to_ref:
+        if so_attachment_targets:
             att_meta_rows = _poll_model(
                 "ir.attachment",
-                [["res_model", "=", "sale.order"], ["res_id", "in", sorted(so_id_to_ref.keys())]],
+                [
+                    ["res_model", "=", "sale.order"],
+                    ["res_id", "in", sorted(so_attachment_targets.keys())],
+                ],
                 [
                     "id",
                     "name",
@@ -889,9 +942,10 @@ class ExternalOdooAdapter:
                         )
                     )
                     continue
-                parent_agr = so_id_to_ref.get(int(ameta["res_id"]))
-                if parent_agr is None:
+                parent_target = so_attachment_targets.get(int(ameta["res_id"]))
+                if parent_target is None:
                     continue
+                parent_ext_ref, parent_vf, parent_vt = parent_target
                 read_rows = self._client.call_model(
                     "ir.attachment",
                     "read",
@@ -910,22 +964,22 @@ class ExternalOdooAdapter:
                         pdf_bytes=raw_bytes,
                         tenant_id=tenant_id,
                         external_system="odoo_ext",
-                        external_agreement_ref=parent_agr.external_agreement_ref,
+                        external_agreement_ref=parent_ext_ref,
                         attachment_ref=att_name,
                         timezone_iana=tz_iana,
-                        default_valid_from=parent_agr.valid_from,
-                        default_valid_to=parent_agr.valid_to,
+                        default_valid_from=parent_vf,
+                        default_valid_to=parent_vt,
                     )
                 else:
                     c_list, c_diags = self._parser.parse_text(
                         raw_text=raw_bytes.decode("utf-8", errors="replace"),
                         tenant_id=tenant_id,
                         external_system="odoo_ext",
-                        external_agreement_ref=parent_agr.external_agreement_ref,
+                        external_agreement_ref=parent_ext_ref,
                         attachment_ref=att_name,
                         timezone_iana=tz_iana,
-                        default_valid_from=parent_agr.valid_from,
-                        default_valid_to=parent_agr.valid_to,
+                        default_valid_from=parent_vf,
+                        default_valid_to=parent_vt,
                     )
                 clauses.extend(c_list)
                 diagnostics.extend(c_diags)
@@ -1476,13 +1530,19 @@ class ExternalOdooRpcTransport:
     def deliver(self, item: OutboxClaimedItem) -> str:
         assert_internal_chatter_safe(item)
         if item.target_model not in _ALLOWED_OUTBOX_MODELS:
-            raise OdooOriginSecurityError(f"Disallowed chatter target_model {item.target_model!r}")
+            raise PermanentOutboxDeliveryError(
+                f"Disallowed chatter target_model {item.target_model!r}"
+            )
         try:
             record_id = int(item.target_record_ref)
         except ValueError as exc:
-            raise OdooRpcError(
+            raise PermanentOutboxDeliveryError(
                 f"Invalid integer target_record_ref {item.target_record_ref!r}"
             ) from exc
+        if record_id <= 0:
+            raise PermanentOutboxDeliveryError(
+                f"Non-positive target_record_ref {item.target_record_ref!r}"
+            )
 
         marker = f"[graphlode-outbox:{item.outbox_id}]"
         if item.attempt_count > 1:

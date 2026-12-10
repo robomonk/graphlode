@@ -83,6 +83,22 @@ class RulesetUnsignedError(GraphlodeConstraintError):
         "before booking variation entries."
     )
 
+    def _summary(self) -> str:
+        if self.detail.context.get("reason") == "signed_terms_fingerprint_drift":
+            return (
+                "Agreement commercial terms or governing clauses drifted from "
+                "signed_terms_sha256 after SDM sign-off."
+            )
+        return self.SUMMARY_TEMPLATE
+
+    def _remediation(self) -> str:
+        if self.detail.context.get("reason") == "signed_terms_fingerprint_drift":
+            return (
+                "Review the updated commercial terms and governing clauses in the SDM "
+                "Workbench and re-sign the agreement."
+            )
+        return self.REMEDIATION_TEMPLATE
+
 
 class ClearanceMismatchError(GraphlodeConstraintError):
     """GL003: Assigned engineer lacks tenant visibility or required security clearances."""
@@ -117,7 +133,7 @@ class WaiverExpiredError(GraphlodeConstraintError):
 
 
 class EntitlementMismatchError(GraphlodeConstraintError):
-    """GL005: Event falls outside agreement window or lacks active provenance entity."""
+    """GL005: Event outside agreement window or violates authoritative rate/timesheet rules."""
 
     CODE: ClassVar[str] = "GL005"
     ERROR_NAME: ClassVar[str] = "EntitlementMismatchError"
@@ -128,6 +144,76 @@ class EntitlementMismatchError(GraphlodeConstraintError):
         "Verify the agreement valid_window covers service_timestamp "
         "and attach a valid provenance_entity_uid."
     )
+
+    _REASON_SUMMARIES: ClassVar[dict[str, str]] = {
+        "economic_value_rate_mismatch": (
+            "Supplied economic_value does not match the server-authoritative contract "
+            "or payroll rate for this work event."
+        ),
+        "invalid_reversal_economic_value": (
+            "Credit-reversal batch violated homogeneous polarity, active rule_undo_receipt "
+            "provenance, bucket non-negativity, or monetized multiset parity."
+        ),
+        "ineligible_provenance_entity_type": (
+            "Cited provenance entity_type is not permitted for a forward settlement debit."
+        ),
+        "event_timesheet_hours_exceeded": (
+            "Cumulative settled hours on this work event exceed its active recorded "
+            "timesheet_entry hours."
+        ),
+        "awaiting_recorded_timesheets": (
+            "Settlement commit requires at least one active timesheet_entry with positive hours."
+        ),
+        "clause_agreement_mismatch": (
+            "Cited contract_clause belongs to a different external_agreement_ref than the "
+            "target agreement."
+        ),
+        "untrusted_commit_domain_entities": (
+            "Committed settlement requests cannot stage caller-supplied domain_entities."
+        ),
+        "outbox_idempotency_key_conflict": (
+            "Outbox idempotency_key is already bound to a different (event_id, agreement_id)."
+        ),
+    }
+
+    _REASON_REMEDIATIONS: ClassVar[dict[str, str]] = {
+        "economic_value_rate_mismatch": (
+            "Omit economic_value (null) so Graphlode computes the authoritative rate, or "
+            "supply the exact ROUND_HALF_UP contract/payroll amount."
+        ),
+        "invalid_reversal_economic_value": (
+            "Execute reversals via RuleUndoOrchestrator citing an active rule_undo_receipt "
+            "and matching prior unreversed forward legs."
+        ),
+        "ineligible_provenance_entity_type": (
+            "Cite an active contract_clause, waiver, chatter_promise, or rule_revision "
+            "on forward settlement debits."
+        ),
+        "event_timesheet_hours_exceeded": (
+            "Ingest or reconcile recorded timesheet_entry rows before settling additional hours."
+        ),
+        "awaiting_recorded_timesheets": (
+            "Ingest recorded timesheets for this work event before committing a settlement."
+        ),
+        "clause_agreement_mismatch": (
+            "Cite a contract_clause belonging to the work event's governing agreement."
+        ),
+        "untrusted_commit_domain_entities": (
+            "Submit domain_entities only on speculative dry_run(commit=False) requests; "
+            "ingest authoritative entities via the adapter endpoints."
+        ),
+        "outbox_idempotency_key_conflict": (
+            "Supply a distinct idempotency_key scoped to the target work event and agreement."
+        ),
+    }
+
+    def _summary(self) -> str:
+        reason = str(self.detail.context.get("reason") or "")
+        return self._REASON_SUMMARIES.get(reason, self.SUMMARY_TEMPLATE)
+
+    def _remediation(self) -> str:
+        reason = str(self.detail.context.get("reason") or "")
+        return self._REASON_REMEDIATIONS.get(reason, self.REMEDIATION_TEMPLATE)
 
 
 class BlockHoursExhaustedError(GraphlodeConstraintError):

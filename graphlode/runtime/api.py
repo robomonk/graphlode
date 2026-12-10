@@ -511,7 +511,17 @@ def _resolve_triage_item(
         if cand_req is None:
             stored = proposed_payload.get("candidate_dry_run_request")
             if isinstance(stored, dict):
-                cand_req = DryRunRequest.model_validate(stored)
+                loaded_req = DryRunRequest.model_validate(stored)
+                refreshed_legs = [
+                    leg.model_copy(update={"economic_value": None})
+                    if (
+                        leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                        and leg.debit_hours > Decimal("0.00")
+                    )
+                    else leg
+                    for leg in loaded_req.ledger_entries
+                ]
+                cand_req = loaded_req.model_copy(update={"ledger_entries": refreshed_legs})
         if cand_req is None:
             return JSONResponse(
                 status_code=409,
@@ -596,9 +606,13 @@ def create_runtime_router(
     embedding_provider: EmbeddingProvider | None = None,
     vllm_client: VllmInferenceClient | None = None,
     internal_rpc_token: str | None = None,
+    allow_unauthenticated: bool = False,
 ) -> APIRouter:
     """Build composable /rpc/v1/runtime/* FastAPI router for standalone or Module 05 mounting."""
-    token_dep = build_internal_token_guard(internal_rpc_token)
+    token_dep = build_internal_token_guard(
+        internal_rpc_token,
+        allow_unauthenticated=allow_unauthenticated,
+    )
     router = APIRouter(prefix="/rpc/v1/runtime", dependencies=[Depends(token_dep)])
 
     resolved_sink = trajectory_sink or TrajectorySink(runtime_dir=runtime_dir)
@@ -643,6 +657,8 @@ def create_runtime_router(
                     pool=p_inst,
                     trajectory_sink=resolved_sink,
                     default_grace_seconds=default_grace_seconds,
+                    require_timesheets_on_commit=True,
+                    forbid_commit_domain_entities=True,
                 )
                 prb = BehavioralProbeRunner(pool=p_inst)
                 orc = RuleUndoOrchestrator(

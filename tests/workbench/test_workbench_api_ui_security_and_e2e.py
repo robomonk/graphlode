@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 import psycopg
+import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -198,12 +200,31 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
             runtime_dir=tmp_path,
             internal_rpc_token="wb-secret-beta",
         )
-        # Fourth instance without token configured (token-free offline archive-pov)
+        # Fail-closed DEFECT-2026-004: empty internal_rpc_token raises ValueError unless
+        # allow_unauthenticated_uds_dev=True is explicitly requested!
+        with pytest.raises(ValueError, match="internal_rpc_token"):
+            create_sandbox_app(
+                app_dsn=db_endpoints.app_dsn,
+                control_dsn=db_endpoints.control_dsn,
+                runtime_dir=tmp_path,
+                internal_rpc_token="",
+            )
+
+        # Fourth instance with explicit UDS dev opt-in
         app_open = create_sandbox_app(
             app_dsn=db_endpoints.app_dsn,
             control_dsn=db_endpoints.control_dsn,
             runtime_dir=tmp_path,
             internal_rpc_token="",
+            allow_unauthenticated_uds_dev=True,
+        )
+        # Fifth instance trusting X-Forwarded-Proto from reverse proxy
+        app_trusted_proxy = create_sandbox_app(
+            app_dsn=db_endpoints.app_dsn,
+            control_dsn=db_endpoints.control_dsn,
+            runtime_dir=tmp_path,
+            internal_rpc_token="wb-secret-alpha",
+            trust_forwarded_proto=True,
         )
 
         async def _exercise() -> None:
@@ -212,15 +233,18 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                 app_tok_a_restart.router.lifespan_context(app_tok_a_restart),
                 app_tok_rotated.router.lifespan_context(app_tok_rotated),
                 app_open.router.lifespan_context(app_open),
+                app_trusted_proxy.router.lifespan_context(app_trusted_proxy),
             ):
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app_tok_a),
                     base_url="http://test",
                 ) as cli:
-                    # 1. Unauthenticated /healthz & allowlisted static assets
+                    # 1. Unauthenticated /healthz, static assets & OpenAPI 404 suppression
                     r_hz = await cli.get("/healthz")
                     assert r_hz.status_code == 200
                     assert r_hz.json() == {"status": "ok"}
+                    for doc_route in ("/docs", "/redoc", "/openapi.json"):
+                        assert (await cli.get(doc_route)).status_code == 404
 
                     r_css = await cli.get("/workbench/static/workbench.css")
                     assert r_css.status_code == 200
@@ -285,7 +309,8 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                     )
                     assert r_wrong_tok.status_code == 401
 
-                    # 6. Valid login with X-Forwarded-Proto: https -> Secure HttpOnly cookie
+                    # 6. Valid login: X-Forwarded-Proto spoof ignored by default (no Secure on http://),
+                    #    default Max-Age=3600, while trust_forwarded_proto=True sets Secure!
                     r_login_ok = await cli.post(
                         "/rpc/v1/workbench/session",
                         headers={
@@ -302,9 +327,26 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                     assert "graphlode_wb_session=" in set_cookie_hdr
                     assert "HttpOnly" in set_cookie_hdr
                     assert "samesite=strict" in set_cookie_hdr.lower()
-                    assert "Secure" in set_cookie_hdr
+                    assert "max-age=3600" in set_cookie_hdr.lower()
+                    assert "Secure" not in set_cookie_hdr
                     session_cookie_val = cli.cookies.get("graphlode_wb_session")
                     assert session_cookie_val is not None
+                    assert len(session_cookie_val.split(".")) == 4
+
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app_trusted_proxy),
+                        base_url="http://test",
+                    ) as cli_proxy:
+                        r_proxy_login = await cli_proxy.post(
+                            "/rpc/v1/workbench/session",
+                            headers={
+                                "X-Graphlode-Request": "1",
+                                "X-Forwarded-Proto": "https",
+                            },
+                            json={"token": "wb-secret-alpha"},
+                        )
+                        assert r_proxy_login.status_code == 200
+                        assert "Secure" in r_proxy_login.headers["set-cookie"]
 
                     # 7. Stateless HMAC cookie works across restarted app with same token
                     async with httpx.AsyncClient(
@@ -415,8 +457,7 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                         assert r_bad_uuid.status_code == 400
 
                         bad_fee_url = (
-                            f"/rpc/v1/workbench/tenants/{tid}"
-                            "/scorecard?monthly_charter_fee=nan_str"
+                            f"/rpc/v1/workbench/tenants/{tid}/scorecard?monthly_charter_fee=nan_str"
                         )
                         r_bad_fee = await cli_hdr.get(
                             bad_fee_url,
@@ -460,7 +501,21 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                             ).status_code == 401
                             assert (await cli_bad_ck.get("/workbench")).status_code == 200
 
-                    # 10. Logout clears cookie (403 without CSRF header, 200 with CSRF header)
+                    # 10. Logout clears cookie AND durably revokes jti against replay (Advisory #3)!
+                    # Forged logout cookie writes NOTHING to wb_revoked_sessions.json
+                    revoked_file = tmp_path / ".graphlode" / "runtime" / "wb_revoked_sessions.json"
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app_tok_a),
+                        base_url="http://test",
+                        cookies={"graphlode_wb_session": f"100.9999999999.{'a' * 32}.{'0' * 64}"},
+                    ) as cli_forged_lo:
+                        r_forged_lo = await cli_forged_lo.post(
+                            "/rpc/v1/workbench/session/logout",
+                            headers={"X-Graphlode-Request": "1"},
+                        )
+                        assert r_forged_lo.status_code == 200
+                        assert not revoked_file.exists()
+
                     assert (await cli.post("/rpc/v1/workbench/session/logout")).status_code == 403
                     r_logout = await cli.post(
                         "/rpc/v1/workbench/session/logout",
@@ -468,12 +523,39 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                     )
                     assert r_logout.status_code == 200
                     assert "max-age=0" in r_logout.headers["set-cookie"].lower()
+                    assert revoked_file.exists()
+                    assert (revoked_file.stat().st_mode & 0o777) == 0o600
 
-                # 11. Token-free archive-pov mode STILL enforces X-Graphlode-Request: 1
+                    # Replay of captured cookie MUST fail with 401 across sibling & fresh restart!
+                    app_fresh_boot = create_sandbox_app(
+                        app_dsn=db_endpoints.app_dsn,
+                        control_dsn=db_endpoints.control_dsn,
+                        runtime_dir=tmp_path,
+                        internal_rpc_token="wb-secret-alpha",
+                    )
+                    async with app_fresh_boot.router.lifespan_context(app_fresh_boot):
+                        for target_app in (app_tok_a, app_tok_a_restart, app_fresh_boot):
+                            async with httpx.AsyncClient(
+                                transport=httpx.ASGITransport(app=target_app),
+                                base_url="http://test",
+                                cookies={"graphlode_wb_session": session_cookie_val},
+                            ) as cli_replay:
+                                assert (
+                                    await cli_replay.get("/rpc/v1/workbench/tenants")
+                                ).status_code == 401
+
+                # 11. Explicit UDS dev mode (allow_unauthenticated_uds_dev=True) across 4 routers
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app_open),
                     base_url="http://test",
                 ) as cli_open:
+                    assert (await cli_open.get("/rpc/v1/sandbox/health")).status_code == 200
+                    assert (
+                        await cli_open.get(f"/rpc/v1/ingest/cursors?tenant_id={tid}")
+                    ).status_code == 200
+                    assert (
+                        await cli_open.get(f"/rpc/v1/runtime/triage_queue?tenant_id={tid}")
+                    ).status_code == 200
                     r_open_dir = await cli_open.get("/workbench")
                     assert r_open_dir.status_code == 200
                     assert tid in r_open_dir.text
@@ -501,6 +583,56 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                     assert r_open_csrf_ok.status_code == 200
 
         asyncio.run(_exercise())
+
+        # 12. CLI & Migrator fail-closed credential guards (DEFECT-2026-004, Advisory #1)
+        from graphlode.db.migrate import main as migrate_cli_main
+        from graphlode.sandbox.api import main as sandbox_cli_main
+
+        old_env = os.environ.copy()
+        try:
+            os.environ["GRAPHLODE_APP_DSN"] = db_endpoints.app_dsn
+            os.environ["GRAPHLODE_RUNTIME_DIR"] = str(tmp_path)
+
+            # Short <32B token rejected on CLI startup
+            os.environ["GRAPHLODE_INTERNAL_RPC_TOKEN"] = "too-short-token"
+            os.environ.pop("GRAPHLODE_ALLOW_INSECURE_UDS_DEV", None)
+            with pytest.raises(ValueError, match="32"):
+                sandbox_cli_main(["--host", "127.0.0.1", "--port", "8099"])
+
+            # GRAPHLODE_ALLOW_INSECURE_UDS_DEV=1 forbidden in TCP --host/--port mode
+            os.environ["GRAPHLODE_ALLOW_INSECURE_UDS_DEV"] = "1"
+            os.environ.pop("GRAPHLODE_INTERNAL_RPC_TOKEN", None)
+            with pytest.raises(ValueError, match="TCP"):
+                sandbox_cli_main(["--host", "127.0.0.1", "--port", "8099"])
+
+            # Placeholder / empty-password DSNs rejected on sandbox_cli_main and migrate_cli_main
+            os.environ.pop("GRAPHLODE_ALLOW_INSECURE_UDS_DEV", None)
+            os.environ["GRAPHLODE_INTERNAL_RPC_TOKEN"] = "valid-prod-token-" + ("q" * 32)
+            for bad_dsn in (
+                "postgresql://graphlode_app:graphlode_dev_app_pw@db-vlan:5432/graphlode",
+                "postgresql://graphlode_app:change_me_secret@db-vlan:5432/graphlode",
+                "postgresql://graphlode_app:@db-vlan:5432/graphlode",
+            ):
+                os.environ["GRAPHLODE_APP_DSN"] = bad_dsn
+                with pytest.raises(ValueError):
+                    sandbox_cli_main(["--host", "127.0.0.1", "--port", "8099"])
+
+            for bad_mig_dsn in (
+                "postgresql://graphlode_migrator:graphlode_dev_migrator_pw@db-vlan:5432/graphlode",
+                "postgresql://graphlode_migrator:change_me_secret@db-vlan:5432/graphlode",
+                "postgresql://graphlode_migrator:@db-vlan:5432/graphlode",
+            ):
+                os.environ["GRAPHLODE_MIGRATOR_DSN"] = bad_mig_dsn
+                with pytest.raises(RuntimeError):
+                    migrate_cli_main([])
+
+            os.environ["GRAPHLODE_MIGRATOR_DSN"] = db_endpoints.migrator_dsn
+            os.environ["GRAPHLODE_APP_PASSWORD"] = ""
+            with pytest.raises(RuntimeError):
+                migrate_cli_main([])
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
     finally:
         with (
             psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
@@ -916,212 +1048,206 @@ def test_e2e_10_tenant_300_ticket_workbench_lifecycle(
                     base_url="http://test",
                 ) as cli,
             ):
-                    # 1. Authenticate browser session cookie via POST /rpc/v1/workbench/session
-                    r_login = await cli.post(
-                        "/rpc/v1/workbench/session",
-                        headers={"X-Graphlode-Request": "1"},
-                        json={"token": "wb-e2e-tok"},
+                # 1. Authenticate browser session cookie via POST /rpc/v1/workbench/session
+                r_login = await cli.post(
+                    "/rpc/v1/workbench/session",
+                    headers={"X-Graphlode-Request": "1"},
+                    json={"token": "wb-e2e-tok"},
+                )
+                assert r_login.status_code == 200
+                csrf = {"X-Graphlode-Request": "1"}
+                rpc_hdrs = {"X-Graphlode-Internal-Token": "wb-e2e-tok"}
+
+                # 2. Tenant Directory lists all 10 tenants (JSON + SSR HTML)
+                r_dir_json = await cli.get("/rpc/v1/workbench/tenants")
+                assert r_dir_json.status_code == 200
+                dir_map = {item["tenant_id"]: item for item in r_dir_json.json()["tenants"]}
+                for full_tid in created_tenants:
+                    assert full_tid in dir_map
+                    assert dir_map[full_tid]["unsigned_agreements_count"] >= 1
+
+                r_dir_html = await cli.get("/workbench")
+                assert r_dir_html.status_code == 200
+                assert r_dir_html.headers["content-security-policy"] == EXPECTED_WB_CSP
+                _assert_clean_workbench_html(r_dir_html.text)
+
+                # 3. Screen B: Onboarding, x_studio_mapping, Rider, Runbooks & GL002 Sign-Off
+                signoff_pairs = set(world.signoff_agreements)
+                signed_tenants: list[str] = []
+
+                for idx, full_tid in enumerate(created_tenants):
+                    base_slug = full_tid.split("_", 1)[1]
+                    r_ob = await cli.get(f"/rpc/v1/workbench/tenants/{full_tid}/onboarding")
+                    assert r_ob.status_code == 200
+                    ob = r_ob.json()
+                    assert len(ob["agreements"]) >= 1
+
+                    r_ob_html = await cli.get(f"/workbench/tenants/{full_tid}/onboarding")
+                    assert r_ob_html.status_code == 200
+                    assert r_ob_html.headers["content-security-policy"] == EXPECTED_WB_CSP
+                    _assert_clean_workbench_html(r_ob_html.text)
+
+                    # Seed runbooks via Screen B Workbench endpoint
+                    r_rb = await cli.post(
+                        f"/rpc/v1/workbench/tenants/{full_tid}/runbooks",
+                        headers=csrf,
+                        json=[
+                            {
+                                "external_runbook_ref": "rb-wb-core",
+                                "title": "Core Cluster Failover Runbook",
+                                "steps_md": "1. Check quorum.\n2. Promote standby.",
+                                "applicable_ci_refs": ["ci:fw-core", "ci:ad-dc01"],
+                                "valid_from": "2025-01-01T00:00:00Z",
+                            }
+                        ],
                     )
-                    assert r_login.status_code == 200
-                    csrf = {"X-Graphlode-Request": "1"}
-                    rpc_hdrs = {"X-Graphlode-Internal-Token": "wb-e2e-tok"}
+                    assert r_rb.status_code == 200
 
-                    # 2. Tenant Directory lists all 10 tenants (JSON + SSR HTML)
-                    r_dir_json = await cli.get("/rpc/v1/workbench/tenants")
-                    assert r_dir_json.status_code == 200
-                    dir_map = {
-                        item["tenant_id"]: item for item in r_dir_json.json()["tenants"]
-                    }
-                    for full_tid in created_tenants:
-                        assert full_tid in dir_map
-                        assert dir_map[full_tid]["unsigned_agreements_count"] >= 1
-
-                    r_dir_html = await cli.get("/workbench")
-                    assert r_dir_html.status_code == 200
-                    assert r_dir_html.headers["content-security-policy"] == EXPECTED_WB_CSP
-                    _assert_clean_workbench_html(r_dir_html.text)
-
-                    # 3. Screen B: Onboarding, x_studio_mapping, Rider, Runbooks & GL002 Sign-Off
-                    signoff_pairs = set(world.signoff_agreements)
-                    signed_tenants: list[str] = []
-
-                    for idx, full_tid in enumerate(created_tenants):
-                        base_slug = full_tid.split("_", 1)[1]
-                        r_ob = await cli.get(f"/rpc/v1/workbench/tenants/{full_tid}/onboarding")
-                        assert r_ob.status_code == 200
-                        ob = r_ob.json()
-                        assert len(ob["agreements"]) >= 1
-
-                        r_ob_html = await cli.get(f"/workbench/tenants/{full_tid}/onboarding")
-                        assert r_ob_html.status_code == 200
-                        assert r_ob_html.headers["content-security-policy"] == EXPECTED_WB_CSP
-                        _assert_clean_workbench_html(r_ob_html.text)
-
-                        # Seed runbooks via Screen B Workbench endpoint
-                        r_rb = await cli.post(
-                            f"/rpc/v1/workbench/tenants/{full_tid}/runbooks",
+                    if idx == 0:
+                        # Exercise PUT studio_mapping and POST riders with clause override
+                        r_sm = await cli.put(
+                            f"/rpc/v1/workbench/tenants/{full_tid}/studio_mapping",
                             headers=csrf,
-                            json=[
-                                {
-                                    "external_runbook_ref": "rb-wb-core",
-                                    "title": "Core Cluster Failover Runbook",
-                                    "steps_md": "1. Check quorum.\n2. Promote standby.",
-                                    "applicable_ci_refs": ["ci:fw-core", "ci:ad-dc01"],
-                                    "valid_from": "2025-01-01T00:00:00Z",
-                                }
-                            ],
+                            json={
+                                "source_model": "helpdesk.ticket",
+                                "field_aliases": {"x_studio_sev": "priority_level"},
+                                "value_maps": {"priority_level": {"Sev-1": "P1"}},
+                                "defaults": {},
+                            },
                         )
-                        assert r_rb.status_code == 200
+                        assert r_sm.status_code == 200
 
-                        if idx == 0:
-                            # Exercise PUT studio_mapping and POST riders with clause override
-                            r_sm = await cli.put(
-                                f"/rpc/v1/workbench/tenants/{full_tid}/studio_mapping",
-                                headers=csrf,
-                                json={
-                                    "source_model": "helpdesk.ticket",
-                                    "field_aliases": {"x_studio_sev": "priority_level"},
-                                    "value_maps": {"priority_level": {"Sev-1": "P1"}},
-                                    "defaults": {},
-                                },
+                        first_agr_id = ob["agreements"][0]["agreement_id"]
+                        r_rider = await cli.post(
+                            f"/rpc/v1/workbench/tenants/{full_tid}/riders",
+                            headers=csrf,
+                            json={
+                                "agreement_id": first_agr_id,
+                                "rider_slug": "rider_wb_e2e",
+                                "raw_text": (
+                                    "Clause 9.9 Scope Exclusion: Out-of-scope firewall "
+                                    "migration and cutover on ci:custom-wb-fw is "
+                                    "billable project work at $260/hr."
+                                ),
+                                "override_matching_clause_codes": True,
+                                "clear_pdf_diagnostics": True,
+                            },
+                        )
+                        assert r_rider.status_code == 200
+                        assert r_rider.json()["clauses_extracted"] >= 1
+
+                    for agr in ob["agreements"]:
+                        if (base_slug, agr["external_agreement_ref"]) in signoff_pairs:
+                            agr_id_s = agr["agreement_id"]
+                            so_url = (
+                                f"/rpc/v1/workbench/tenants/{full_tid}"
+                                f"/agreements/{agr_id_s}/sign_off"
                             )
-                            assert r_sm.status_code == 200
-
-                            first_agr_id = ob["agreements"][0]["agreement_id"]
-                            r_rider = await cli.post(
-                                f"/rpc/v1/workbench/tenants/{full_tid}/riders",
+                            r_so = await cli.post(
+                                so_url,
                                 headers=csrf,
-                                json={
-                                    "agreement_id": first_agr_id,
-                                    "rider_slug": "rider_wb_e2e",
-                                    "raw_text": (
-                                        "Clause 9.9 Scope Exclusion: Out-of-scope firewall "
-                                        "migration and cutover on ci:custom-wb-fw is "
-                                        "billable project work at $260/hr."
-                                    ),
-                                    "override_matching_clause_codes": True,
-                                    "clear_pdf_diagnostics": True,
-                                },
+                                json={"actor": "sdm@workbench", "notes": "Verified clauses"},
                             )
-                            assert r_rider.status_code == 200
-                            assert r_rider.json()["clauses_extracted"] >= 1
+                            assert r_so.status_code == 200
+                            assert r_so.json()["ruleset_status"] == "SDM_SIGNED_OFF"
+                            if full_tid not in signed_tenants:
+                                signed_tenants.append(full_tid)
 
-                        for agr in ob["agreements"]:
-                            if (base_slug, agr["external_agreement_ref"]) in signoff_pairs:
-                                agr_id_s = agr["agreement_id"]
-                                so_url = (
-                                    f"/rpc/v1/workbench/tenants/{full_tid}"
-                                    f"/agreements/{agr_id_s}/sign_off"
-                                )
-                                r_so = await cli.post(
-                                    so_url,
-                                    headers=csrf,
-                                    json={"actor": "sdm@workbench", "notes": "Verified clauses"},
-                                )
-                                assert r_so.status_code == 200
-                                assert r_so.json()["ruleset_status"] == "SDM_SIGNED_OFF"
-                                if full_tid not in signed_tenants:
-                                    signed_tenants.append(full_tid)
+                assert len(signed_tenants) >= 6
 
-                    assert len(signed_tenants) >= 6
-
-                    # 4. Run runtime Fast Cards & Triage Batch across all 10 tenants (300 tickets)
-                    for full_tid in created_tenants:
-                        with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as qconn:
-                            with qconn.cursor() as qcur:
-                                set_tenant(qcur, full_tid)
-                                qcur.execute(
-                                    """
+                # 4. Run runtime Fast Cards & Triage Batch across all 10 tenants (300 tickets)
+                for full_tid in created_tenants:
+                    with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as qconn:
+                        with qconn.cursor() as qcur:
+                            set_tenant(qcur, full_tid)
+                            qcur.execute(
+                                """
                                     SELECT event_id
                                       FROM graphlode.work_events
                                      WHERE tenant_id = %s AND priority_level IN ('P1', 'P2')
                                      ORDER BY service_timestamp ASC
                                      LIMIT 1;
                                     """,
-                                    (full_tid,),
-                                )
-                                p1_ev = qcur.fetchone()
-                            qconn.rollback()
-                        if p1_ev is not None:
-                            r_fc = await cli.post(
-                                "/rpc/v1/runtime/fast_card",
-                                headers=rpc_hdrs,
-                                json={"tenant_id": full_tid, "event_id": str(p1_ev[0])},
+                                (full_tid,),
                             )
-                            assert r_fc.status_code == 200
-
-                        r_tb = await cli.post(
-                            "/rpc/v1/runtime/triage_batch",
+                            p1_ev = qcur.fetchone()
+                        qconn.rollback()
+                    if p1_ev is not None:
+                        r_fc = await cli.post(
+                            "/rpc/v1/runtime/fast_card",
                             headers=rpc_hdrs,
-                            json={
-                                "tenant_id": full_tid,
-                                "limit": 50,
-                                "include_deferred_p1_p2": True,
-                            },
+                            json={"tenant_id": full_tid, "event_id": str(p1_ev[0])},
                         )
-                        assert r_tb.status_code == 200
+                        assert r_fc.status_code == 200
 
-                    # 5. Screen C: DiscoveryMiner -> Batch APPROVE -> Settlement -> 60s Undo
-                    undo_exercised = False
-                    target_undo_tid = signed_tenants[0]
+                    r_tb = await cli.post(
+                        "/rpc/v1/runtime/triage_batch",
+                        headers=rpc_hdrs,
+                        json={
+                            "tenant_id": full_tid,
+                            "limit": 50,
+                            "include_deferred_p1_p2": True,
+                        },
+                    )
+                    assert r_tb.status_code == 200
 
-                    for full_tid in signed_tenants[:3]:
-                        r_mine = await cli.post(
-                            f"/rpc/v1/workbench/tenants/{full_tid}/discovery/mine",
-                            headers=csrf,
-                            json={
-                                "min_cluster_support": 2,
-                                "max_proposals": 5,
-                                "sample_size": 50,
-                            },
-                        )
-                        assert r_mine.status_code == 200
+                # 5. Screen C: DiscoveryMiner -> Batch APPROVE -> Settlement -> 60s Undo
+                undo_exercised = False
+                target_undo_tid = signed_tenants[0]
 
-                    # Stage scoped Harness2 rule, approve via batch_resolve, and test [60s Undo]
-                    with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as uconn:
-                        with uconn.cursor() as ucur:
-                            set_tenant(ucur, target_undo_tid)
-                            ucur.execute(
-                                """
-                                SELECT entity_uid
-                                  FROM graphlode.domain_entities
-                                 WHERE tenant_id = %s
-                                   AND entity_type = 'contract_clause'
-                                   AND tx_superseded_at IS NULL
-                                   AND canonical_payload->>'clause_category'
+                for full_tid in signed_tenants[:3]:
+                    r_mine = await cli.post(
+                        f"/rpc/v1/workbench/tenants/{full_tid}/discovery/mine",
+                        headers=csrf,
+                        json={
+                            "min_cluster_support": 2,
+                            "max_proposals": 5,
+                            "sample_size": 50,
+                        },
+                    )
+                    assert r_mine.status_code == 200
+
+                # Stage scoped Harness2 rule, approve via batch_resolve, and test [60s Undo]
+                with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as uconn:
+                    with uconn.cursor() as ucur:
+                        set_tenant(ucur, target_undo_tid)
+                        ucur.execute(
+                            """
+                                SELECT de.entity_uid,
+                                       a.agreement_id,
+                                       we.service_timestamp
+                                  FROM graphlode.domain_entities de
+                                  JOIN graphlode.agreements a
+                                    ON a.tenant_id = de.tenant_id
+                                   AND a.external_agreement_ref =
+                                       de.canonical_payload->>'external_agreement_ref'
+                                   AND a.ruleset_status = 'SDM_SIGNED_OFF'
+                                  JOIN graphlode.work_events we
+                                    ON we.tenant_id = a.tenant_id
+                                   AND we.agreement_id = a.agreement_id
+                                 WHERE de.tenant_id = %s
+                                   AND de.entity_type = 'contract_clause'
+                                   AND de.tx_superseded_at IS NULL
+                                   AND de.canonical_payload->>'clause_category'
                                        IN ('scope_exclusion', 'rate_card')
+                                 ORDER BY we.service_timestamp DESC
                                  LIMIT 1;
                                 """,
-                                (target_undo_tid,),
-                            )
-                            cl_uid_row = ucur.fetchone()
-                            assert cl_uid_row is not None
-                            cl_uid_str = str(cl_uid_row[0])
+                            (target_undo_tid,),
+                        )
+                        joined_row = ucur.fetchone()
+                        assert joined_row is not None
+                        cl_uid_str = str(joined_row[0])
+                        undo_agr_id = joined_row[1]
+                        undo_ts = joined_row[2]
 
-                            ucur.execute(
-                                """
-                                SELECT agreement_id, service_timestamp
-                                  FROM graphlode.work_events
-                                 WHERE tenant_id = %s
-                                 ORDER BY service_timestamp DESC
-                                 LIMIT 1;
-                                """,
-                                (target_undo_tid,),
-                            )
-                            ag_ev_row = ucur.fetchone()
-                            assert ag_ev_row is not None
-                            undo_agr_id = ag_ev_row[0]
-                            undo_ts = ag_ev_row[1]
-
-                            # Insert clean unsettled L3 event for rule settlement + undo
-                            undo_ev_id = uuid4()
-                            ext_sys = (
-                                "odoo_ext"
-                                if target_undo_tid.startswith("rpc_")
-                                else "archive_bundle"
-                            )
-                            ucur.execute(
-                                """
+                        # Insert clean unsettled L3 event for rule settlement + undo
+                        undo_ev_id = uuid4()
+                        ext_sys = (
+                            "odoo_ext" if target_undo_tid.startswith("rpc_") else "archive_bundle"
+                        )
+                        ucur.execute(
+                            """
                                 INSERT INTO graphlode.work_events (
                                     event_id, tenant_id, agreement_id, external_system,
                                     external_source_model, external_event_ref,
@@ -1134,227 +1260,244 @@ def test_e2e_10_tenant_300_ticket_workbench_lifecycle(
                                     ARRAY['ci:wb-undo-cutover']
                                 );
                                 """,
-                                (undo_ev_id, target_undo_tid, undo_agr_id, ext_sys, undo_ts),
-                            )
-                        uconn.commit()
+                            (undo_ev_id, target_undo_tid, undo_agr_id, ext_sys, undo_ts),
+                        )
+                        eng_prefix_seed = "rpc_" if target_undo_tid.startswith("rpc_") else "arc_"
+                        ucur.execute(
+                            """
+                                INSERT INTO graphlode.domain_entities (
+                                    tenant_id, external_system, external_entity_ref, entity_type,
+                                    schema_version, canonical_payload, valid_window
+                                ) VALUES (
+                                    %s, %s, 'ts-wb-undo-999', 'timesheet_entry',
+                                    '1.0.0', %s::jsonb, '[2025-01-01T00:00:00Z,infinity)'::tstzrange
+                                );
+                                """,
+                            (
+                                target_undo_tid,
+                                ext_sys,
+                                json.dumps(
+                                    {
+                                        "event_id": str(undo_ev_id),
+                                        "agreement_id": str(undo_agr_id),
+                                        "engineer_id": f"{eng_prefix_seed}eng_sim_01",
+                                        "hours": "2.00",
+                                    }
+                                ),
+                            ),
+                        )
+                    uconn.commit()
 
-                    r_h2 = await cli.post(
-                        "/rpc/v1/runtime/harness2/compile",
-                        headers=rpc_hdrs,
-                        json={
-                            "tenant_id": target_undo_tid,
-                            "rule": {
-                                "rule_slug": "wb_e2e_undoable_cutover",
-                                "required_ci_tags": ["ci:wb-undo-cutover"],
-                                "escalation_tiers": ["L3"],
-                                "target_bucket": "VARIATION_DRAFT_OR_APPROVED",
-                                "target_realization_class": "HARD_EXTERNAL_CASH",
-                                "provenance_entity_uid": cl_uid_str,
-                                "rule_payload": {"min_hours": "1.00"},
+                r_h2 = await cli.post(
+                    "/rpc/v1/runtime/harness2/compile",
+                    headers=rpc_hdrs,
+                    json={
+                        "tenant_id": target_undo_tid,
+                        "rule": {
+                            "rule_slug": "wb_e2e_undoable_cutover",
+                            "required_ci_tags": ["ci:wb-undo-cutover"],
+                            "escalation_tiers": ["L3"],
+                            "target_bucket": "VARIATION_DRAFT_OR_APPROVED",
+                            "target_realization_class": "HARD_EXTERNAL_CASH",
+                            "provenance_entity_uid": cl_uid_str,
+                            "rule_payload": {"min_hours": "1.00"},
+                        },
+                    },
+                )
+                assert r_h2.status_code == 200
+                h2_triage_id = r_h2.json()["triage_id"]
+                assert h2_triage_id is not None
+
+                r_batch = await cli.post(
+                    f"/rpc/v1/workbench/tenants/{target_undo_tid}/triage/batch_resolve",
+                    headers=csrf,
+                    json={
+                        "triage_ids": [h2_triage_id],
+                        "action": "APPROVE",
+                        "actor": "sdm@workbench",
+                        "notes": "Batch approve via Screen C",
+                    },
+                )
+                assert r_batch.status_code == 200
+                b_res = r_batch.json()
+                assert b_res["succeeded_count"] == 1
+                promoted_rule_uid = b_res["results"][0]["resolved_rule_entity_uid"]
+                assert promoted_rule_uid is not None
+
+                # Commit rule-governed variation settlement batch with rule_entity_uid outbox
+                eng_prefix = "rpc_" if target_undo_tid.startswith("rpc_") else "arc_"
+                cleared_eng = f"{eng_prefix}eng_sim_01"
+                undo_batch_id = str(uuid4())
+                r_dry_commit = await cli.post(
+                    "/rpc/v1/sandbox/dry_run",
+                    headers=rpc_hdrs,
+                    json={
+                        "tenant_id": target_undo_tid,
+                        "episode_id": f"ep_wb_undo_{uuid4().hex[:8]}",
+                        "attempt_index": 0,
+                        "tx_batch_id": undo_batch_id,
+                        "commit": True,
+                        "ledger_entries": [
+                            {
+                                "event_id": str(undo_ev_id),
+                                "agreement_id": str(undo_agr_id),
+                                "engineer_id": cleared_eng,
+                                "bucket": "ENGINEER_CAPACITY_SOURCE",
+                                "debit_hours": "0.00",
+                                "credit_hours": "2.00",
+                                "economic_value": "0.00",
+                                "provenance_entity_uid": promoted_rule_uid,
                             },
-                        },
+                            {
+                                "event_id": str(undo_ev_id),
+                                "agreement_id": str(undo_agr_id),
+                                "engineer_id": cleared_eng,
+                                "bucket": "VARIATION_DRAFT_OR_APPROVED",
+                                "debit_hours": "2.00",
+                                "credit_hours": "0.00",
+                                "realization_class": "HARD_EXTERNAL_CASH",
+                                "provenance_entity_uid": promoted_rule_uid,
+                            },
+                        ],
+                        "outbox_notes": [
+                            {
+                                "event_id": str(undo_ev_id),
+                                "agreement_id": str(undo_agr_id),
+                                "idempotency_key": f"idem-wb-undo-{uuid4().hex[:8]}",
+                                "target_system": "archive_spool",
+                                "target_model": "helpdesk.ticket",
+                                "target_record_ref": "wb-undo-tkt-999",
+                                "subtype_xmlid": "mail.mt_note",
+                                "is_internal": True,
+                                "recipient_partner_ids": [],
+                                "note_body_md": "Internal draft variation note.",
+                                "rule_entity_uid": promoted_rule_uid,
+                            }
+                        ],
+                    },
+                )
+                assert r_dry_commit.status_code == 200
+                assert r_dry_commit.json()["committed"] is True
+
+                # Inspect Screen C Triage state (JSON + SSR HTML) -> active undoable rule
+                r_tr_json = await cli.get(f"/rpc/v1/workbench/tenants/{target_undo_tid}/triage")
+                assert r_tr_json.status_code == 200
+                tr_data = r_tr_json.json()
+                matching_undo = [
+                    u
+                    for u in tr_data["undoable_rules"]
+                    if u["rule_entity_uid"] == promoted_rule_uid
+                ]
+                assert len(matching_undo) == 1
+                assert matching_undo[0]["active_batch_count"] == 1
+                assert matching_undo[0]["pending_outbox_count"] == 1
+                assert matching_undo[0]["min_seconds_until_dispatch"] is not None
+
+                r_tr_html = await cli.get(f"/workbench/tenants/{target_undo_tid}/triage")
+                assert r_tr_html.status_code == 200
+                assert r_tr_html.headers["content-security-policy"] == EXPECTED_WB_CSP
+                assert "wb_e2e_undoable_cutover" in r_tr_html.text
+                assert "[60-Second Undo Last Rule]" in r_tr_html.text
+                assert "60s Outbox Cancel Grace" in r_tr_html.text
+                _assert_clean_workbench_html(r_tr_html.text)
+
+                undo_url = (
+                    f"/rpc/v1/workbench/tenants/{target_undo_tid}"
+                    "/rules/wb_e2e_undoable_cutover/undo"
+                )
+                # Execute [60-Second Undo Last Rule] TWICE (proving double-click idempotency!)
+                r_undo_1 = await cli.post(
+                    undo_url,
+                    headers=csrf,
+                    json={
+                        "actor": "sdm@workbench",
+                        "reason": "sdm_60s_grace_reversal",
+                        "acting_engineer_id": cleared_eng,
+                        "rule_entity_uid": promoted_rule_uid,
+                    },
+                )
+                assert r_undo_1.status_code == 200
+                u1 = r_undo_1.json()
+                assert u1["already_undone"] is False
+                assert u1["cancelled_outbox_count"] == 1
+                assert len(u1["reversed_tx_batch_ids"]) == 1
+
+                r_undo_2 = await cli.post(
+                    undo_url,
+                    headers=csrf,
+                    json={
+                        "actor": "sdm@workbench",
+                        "reason": "sdm_60s_grace_reversal_retry",
+                        "acting_engineer_id": cleared_eng,
+                        "rule_entity_uid": promoted_rule_uid,
+                    },
+                )
+                assert r_undo_2.status_code == 200
+                assert r_undo_2.json()["already_undone"] is True
+                undo_exercised = True
+
+                # Exercise outbox drain endpoint
+                r_drain = await cli.post(
+                    f"/rpc/v1/workbench/tenants/{target_undo_tid}/outbox/drain?limit=25",
+                    headers=csrf,
+                )
+                assert r_drain.status_code == 200
+
+                assert undo_exercised is True
+
+                # 6. Screen A: Dual-Column Scorecard + QBR .json & .html across ALL 10 tenants
+                wide_q = (
+                    "?period_start=2024-01-01T00:00:00Z"
+                    "&period_end=2028-01-01T00:00:00Z"
+                    "&monthly_charter_fee=5000.00"
+                )
+                for full_tid in created_tenants:
+                    r_sc = await cli.get(f"/rpc/v1/workbench/tenants/{full_tid}/scorecard{wide_q}")
+                    assert r_sc.status_code == 200
+                    sc = r_sc.json()
+                    assert sc["chain_proof"]["valid"] is True
+
+                    col_a = Decimal(sc["column_a_hard_external_cash"])
+                    col_b1 = Decimal(sc["column_b1_intercepted_salaried_value"])
+                    col_b2 = Decimal(sc["column_b2_qbr_goodwill_value"])
+                    col_b_tot = Decimal(sc["column_b_total_non_cash_value"])
+                    guar_3x = Decimal(sc["auditable_3x_guarantee_value"])
+
+                    # Board Gate #6 & offer.md §3: 0.00 paper goodwill in 3x guarantee!
+                    assert col_b_tot == col_b1 + col_b2
+                    assert guar_3x == col_a + col_b1
+
+                    if full_tid == target_undo_tid:
+                        # Undone event must net to 0.00 and never appear in variation line-items
+                        item_refs = [
+                            it["external_event_ref"]
+                            for it in (
+                                sc["column_a_items"] + sc["column_b1_items"] + sc["column_b2_items"]
+                            )
+                        ]
+                        assert "wb-undo-tkt-999" not in item_refs
+
+                    r_sc_html = await cli.get(f"/workbench/tenants/{full_tid}/scorecard{wide_q}")
+                    assert r_sc_html.status_code == 200
+                    assert r_sc_html.headers["content-security-policy"] == EXPECTED_WB_CSP
+                    _assert_clean_workbench_html(r_sc_html.text)
+
+                    r_qbr_json = await cli.get(
+                        f"/rpc/v1/workbench/tenants/{full_tid}/qbr_pack.json{wide_q}"
                     )
-                    assert r_h2.status_code == 200
-                    h2_triage_id = r_h2.json()["triage_id"]
-                    assert h2_triage_id is not None
+                    assert r_qbr_json.status_code == 200
+                    qbr_j = r_qbr_json.json()
+                    manifest_hex = qbr_j["manifest_sha256"]
+                    assert len(manifest_hex) == 64
 
-                    r_batch = await cli.post(
-                        f"/rpc/v1/workbench/tenants/{target_undo_tid}/triage/batch_resolve",
-                        headers=csrf,
-                        json={
-                            "triage_ids": [h2_triage_id],
-                            "action": "APPROVE",
-                            "actor": "sdm@workbench",
-                            "notes": "Batch approve via Screen C",
-                        },
+                    r_qbr_html = await cli.get(
+                        f"/rpc/v1/workbench/tenants/{full_tid}/qbr_pack.html{wide_q}"
                     )
-                    assert r_batch.status_code == 200
-                    b_res = r_batch.json()
-                    assert b_res["succeeded_count"] == 1
-                    promoted_rule_uid = b_res["results"][0]["resolved_rule_entity_uid"]
-                    assert promoted_rule_uid is not None
-
-                    # Commit rule-governed variation settlement batch with rule_entity_uid outbox
-                    eng_prefix = "rpc_" if target_undo_tid.startswith("rpc_") else "arc_"
-                    cleared_eng = f"{eng_prefix}eng_sim_01"
-                    undo_batch_id = str(uuid4())
-                    r_dry_commit = await cli.post(
-                        "/rpc/v1/sandbox/dry_run",
-                        headers=rpc_hdrs,
-                        json={
-                            "tenant_id": target_undo_tid,
-                            "episode_id": f"ep_wb_undo_{uuid4().hex[:8]}",
-                            "attempt_index": 0,
-                            "tx_batch_id": undo_batch_id,
-                            "commit": True,
-                            "ledger_entries": [
-                                {
-                                    "event_id": str(undo_ev_id),
-                                    "agreement_id": str(undo_agr_id),
-                                    "engineer_id": cleared_eng,
-                                    "bucket": "ENGINEER_CAPACITY_SOURCE",
-                                    "debit_hours": "0.00",
-                                    "credit_hours": "2.00",
-                                    "economic_value": "0.00",
-                                    "provenance_entity_uid": promoted_rule_uid,
-                                },
-                                {
-                                    "event_id": str(undo_ev_id),
-                                    "agreement_id": str(undo_agr_id),
-                                    "engineer_id": cleared_eng,
-                                    "bucket": "VARIATION_DRAFT_OR_APPROVED",
-                                    "debit_hours": "2.00",
-                                    "credit_hours": "0.00",
-                                    "economic_value": "520.00",
-                                    "realization_class": "HARD_EXTERNAL_CASH",
-                                    "provenance_entity_uid": promoted_rule_uid,
-                                },
-                            ],
-                            "outbox_notes": [
-                                {
-                                    "event_id": str(undo_ev_id),
-                                    "agreement_id": str(undo_agr_id),
-                                    "idempotency_key": f"idem-wb-undo-{uuid4().hex[:8]}",
-                                    "target_system": "archive_spool",
-                                    "target_model": "helpdesk.ticket",
-                                    "target_record_ref": "wb-undo-tkt-999",
-                                    "subtype_xmlid": "mail.mt_note",
-                                    "is_internal": True,
-                                    "recipient_partner_ids": [],
-                                    "note_body_md": "Internal draft variation note.",
-                                    "rule_entity_uid": promoted_rule_uid,
-                                }
-                            ],
-                        },
-                    )
-                    assert r_dry_commit.status_code == 200
-                    assert r_dry_commit.json()["committed"] is True
-
-                    # Inspect Screen C Triage state (JSON + SSR HTML) -> active undoable rule
-                    r_tr_json = await cli.get(
-                        f"/rpc/v1/workbench/tenants/{target_undo_tid}/triage"
-                    )
-                    assert r_tr_json.status_code == 200
-                    tr_data = r_tr_json.json()
-                    matching_undo = [
-                        u
-                        for u in tr_data["undoable_rules"]
-                        if u["rule_entity_uid"] == promoted_rule_uid
-                    ]
-                    assert len(matching_undo) == 1
-                    assert matching_undo[0]["active_batch_count"] == 1
-                    assert matching_undo[0]["pending_outbox_count"] == 1
-                    assert matching_undo[0]["min_seconds_until_dispatch"] is not None
-
-                    r_tr_html = await cli.get(f"/workbench/tenants/{target_undo_tid}/triage")
-                    assert r_tr_html.status_code == 200
-                    assert r_tr_html.headers["content-security-policy"] == EXPECTED_WB_CSP
-                    assert "wb_e2e_undoable_cutover" in r_tr_html.text
-                    _assert_clean_workbench_html(r_tr_html.text)
-
-                    undo_url = (
-                        f"/rpc/v1/workbench/tenants/{target_undo_tid}"
-                        "/rules/wb_e2e_undoable_cutover/undo"
-                    )
-                    # Execute [60-Second Undo Last Rule] TWICE (proving double-click idempotency!)
-                    r_undo_1 = await cli.post(
-                        undo_url,
-                        headers=csrf,
-                        json={
-                            "actor": "sdm@workbench",
-                            "reason": "sdm_60s_grace_reversal",
-                            "acting_engineer_id": cleared_eng,
-                            "rule_entity_uid": promoted_rule_uid,
-                        },
-                    )
-                    assert r_undo_1.status_code == 200
-                    u1 = r_undo_1.json()
-                    assert u1["already_undone"] is False
-                    assert u1["cancelled_outbox_count"] == 1
-                    assert len(u1["reversed_tx_batch_ids"]) == 1
-
-                    r_undo_2 = await cli.post(
-                        undo_url,
-                        headers=csrf,
-                        json={
-                            "actor": "sdm@workbench",
-                            "reason": "sdm_60s_grace_reversal_retry",
-                            "acting_engineer_id": cleared_eng,
-                            "rule_entity_uid": promoted_rule_uid,
-                        },
-                    )
-                    assert r_undo_2.status_code == 200
-                    assert r_undo_2.json()["already_undone"] is True
-                    undo_exercised = True
-
-                    # Exercise outbox drain endpoint
-                    r_drain = await cli.post(
-                        f"/rpc/v1/workbench/tenants/{target_undo_tid}/outbox/drain?limit=25",
-                        headers=csrf,
-                    )
-                    assert r_drain.status_code == 200
-
-                    assert undo_exercised is True
-
-                    # 6. Screen A: Dual-Column Scorecard + QBR .json & .html across ALL 10 tenants
-                    wide_q = (
-                        "?period_start=2024-01-01T00:00:00Z"
-                        "&period_end=2028-01-01T00:00:00Z"
-                        "&monthly_charter_fee=5000.00"
-                    )
-                    for full_tid in created_tenants:
-                        r_sc = await cli.get(
-                            f"/rpc/v1/workbench/tenants/{full_tid}/scorecard{wide_q}"
-                        )
-                        assert r_sc.status_code == 200
-                        sc = r_sc.json()
-                        assert sc["chain_proof"]["valid"] is True
-
-                        col_a = Decimal(sc["column_a_hard_external_cash"])
-                        col_b1 = Decimal(sc["column_b1_intercepted_salaried_value"])
-                        col_b2 = Decimal(sc["column_b2_qbr_goodwill_value"])
-                        col_b_tot = Decimal(sc["column_b_total_non_cash_value"])
-                        guar_3x = Decimal(sc["auditable_3x_guarantee_value"])
-
-                        # Board Gate #6 & offer.md §3: 0.00 paper goodwill in 3x guarantee!
-                        assert col_b_tot == col_b1 + col_b2
-                        assert guar_3x == col_a + col_b1
-
-                        if full_tid == target_undo_tid:
-                            # Undone event must net to 0.00 and never appear in variation line-items
-                            item_refs = [
-                                it["external_event_ref"]
-                                for it in (
-                                    sc["column_a_items"]
-                                    + sc["column_b1_items"]
-                                    + sc["column_b2_items"]
-                                )
-                            ]
-                            assert "wb-undo-tkt-999" not in item_refs
-
-                        r_sc_html = await cli.get(
-                            f"/workbench/tenants/{full_tid}/scorecard{wide_q}"
-                        )
-                        assert r_sc_html.status_code == 200
-                        assert r_sc_html.headers["content-security-policy"] == EXPECTED_WB_CSP
-                        _assert_clean_workbench_html(r_sc_html.text)
-
-                        r_qbr_json = await cli.get(
-                            f"/rpc/v1/workbench/tenants/{full_tid}/qbr_pack.json{wide_q}"
-                        )
-                        assert r_qbr_json.status_code == 200
-                        qbr_j = r_qbr_json.json()
-                        manifest_hex = qbr_j["manifest_sha256"]
-                        assert len(manifest_hex) == 64
-
-                        r_qbr_html = await cli.get(
-                            f"/rpc/v1/workbench/tenants/{full_tid}/qbr_pack.html{wide_q}"
-                        )
-                        assert r_qbr_html.status_code == 200
-                        assert r_qbr_html.headers["content-security-policy"] == EXPECTED_QBR_CSP
-                        assert "attachment" in r_qbr_html.headers["content-disposition"]
-                        assert "<script" not in r_qbr_html.text.lower()
-                        assert manifest_hex in r_qbr_html.text
+                    assert r_qbr_html.status_code == 200
+                    assert r_qbr_html.headers["content-security-policy"] == EXPECTED_QBR_CSP
+                    assert "attachment" in r_qbr_html.headers["content-disposition"]
+                    assert "<script" not in r_qbr_html.text.lower()
+                    assert manifest_hex in r_qbr_html.text
 
         asyncio.run(_run_workbench_e2e())
     finally:

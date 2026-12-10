@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -42,6 +43,7 @@ WITH event_rollup AS (
         we.service_timestamp,
         a.rate_card_matrix,
         a.archetype,
+        a.external_agreement_ref,
         graphlode.classify_rate_tier(we.tenant_id, we.service_timestamp) AS rate_tier,
         SUM(cl.credit_hours - cl.debit_hours)
             FILTER (WHERE cl.bucket = 'ENGINEER_CAPACITY_SOURCE') AS net_source_hours,
@@ -97,7 +99,8 @@ WITH event_rollup AS (
         we.ci_asset_refs,
         we.service_timestamp,
         a.rate_card_matrix,
-        a.archetype
+        a.archetype,
+        a.external_agreement_ref
     HAVING SUM(cl.credit_hours - cl.debit_hours)
                FILTER (WHERE cl.bucket = 'ENGINEER_CAPACITY_SOURCE') > 0
      ORDER BY we.service_timestamp DESC, we.event_id DESC
@@ -123,6 +126,33 @@ bucket_set AS (
           HAVING SUM(cl2.debit_hours - cl2.credit_hours) > 0
       ) cl
      GROUP BY cl.event_id
+),
+eng_slices AS (
+    SELECT
+        cl3.event_id,
+        pg_catalog.jsonb_agg(
+            pg_catalog.jsonb_build_object(
+                'engineer_id', cl3.engineer_id,
+                'net_hours', cl3.eng_net_hours::NUMERIC(10,2)::TEXT,
+                'loaded_hourly_cost', COALESCE(ca3.loaded_hourly_cost, 0.00)::NUMERIC(10,2)::TEXT
+            )
+            ORDER BY cl3.engineer_id ASC
+        ) AS engineer_slices
+      FROM (
+          SELECT
+              cl_s.event_id,
+              cl_s.engineer_id,
+              SUM(cl_s.credit_hours - cl_s.debit_hours) AS eng_net_hours
+            FROM graphlode.conservation_ledger cl_s
+            JOIN event_rollup er_s ON er_s.event_id = cl_s.event_id
+           WHERE cl_s.tenant_id = %s
+             AND cl_s.bucket = 'ENGINEER_CAPACITY_SOURCE'
+           GROUP BY cl_s.event_id, cl_s.engineer_id
+          HAVING SUM(cl_s.credit_hours - cl_s.debit_hours) > 0
+      ) cl3
+      LEFT JOIN graphlode.capacity_allocations ca3
+        ON ca3.engineer_id = cl3.engineer_id
+     GROUP BY cl3.event_id
 )
 SELECT
     er.event_id,
@@ -136,18 +166,23 @@ SELECT
     er.rate_tier,
     er.net_source_hours,
     er.baseline_engineer_id,
-    COALESCE(ca.loaded_hourly_cost, 100.00) AS loaded_hourly_cost,
+    COALESCE(ca.loaded_hourly_cost, 0.00) AS loaded_hourly_cost,
     er.baseline_prepaid_net_hours,
     er.baseline_hard_cash,
     er.baseline_salaried_hours,
     er.baseline_goodwill_memo,
     COALESCE(bs.active_buckets, '{}'::text[]) AS baseline_buckets,
-    er.archetype
+    er.archetype,
+    COALESCE(es.engineer_slices, '[]'::jsonb) AS engineer_slices,
+    er.external_agreement_ref,
+    er.service_timestamp
   FROM event_rollup er
   LEFT JOIN graphlode.capacity_allocations ca
     ON ca.engineer_id = er.baseline_engineer_id
   LEFT JOIN bucket_set bs
     ON bs.event_id = er.event_id
+  LEFT JOIN eng_slices es
+    ON es.event_id = er.event_id
  ORDER BY er.service_timestamp ASC, er.event_id ASC;
 """
 
@@ -174,6 +209,9 @@ class SettledTicketSnapshot:
     baseline_goodwill_memo: Decimal
     baseline_buckets: tuple[str, ...]
     archetype: str = "AYCE"
+    engineer_slices: tuple[tuple[str, Decimal, Decimal], ...] = ()
+    external_agreement_ref: str = ""
+    service_timestamp: datetime | None = None
 
 
 def _bucket_tag(bucket: str, realization_class: str | None) -> str:
@@ -218,10 +256,7 @@ def matches_candidate_rule(
         return False
     if guards.excluded_ci_tags is not None and not set(guards.excluded_ci_tags).isdisjoint(ci_set):
         return False
-    return (
-        guards.agreement_archetypes is None
-        or agreement_archetype in guards.agreement_archetypes
-    )
+    return guards.agreement_archetypes is None or agreement_archetype in guards.agreement_archetypes
 
 
 class BehavioralProbeRunner:
@@ -246,7 +281,7 @@ class BehavioralProbeRunner:
                     "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
                     (tenant_id,),
                 )
-                cur.execute(_STEP_A_COHORT_SQL, (tenant_id, sample_size, tenant_id))
+                cur.execute(_STEP_A_COHORT_SQL, (tenant_id, sample_size, tenant_id, tenant_id))
                 rows = cur.fetchall()
             if owns_outer_tx:
                 conn.rollback()
@@ -262,6 +297,21 @@ class BehavioralProbeRunner:
         for r in rows:
             raw_matrix = r[7]
             matrix = raw_matrix if isinstance(raw_matrix, dict) else json.loads(str(raw_matrix))
+            raw_slices = r[18]
+            slices_list = (
+                raw_slices if isinstance(raw_slices, list) else json.loads(str(raw_slices))
+            )
+            parsed_slices = tuple(
+                (
+                    str(sl["engineer_id"]),
+                    Decimal(str(sl["net_hours"])).quantize(_TWO_DEC, rounding=ROUND_HALF_UP),
+                    Decimal(str(sl["loaded_hourly_cost"])).quantize(
+                        _TWO_DEC, rounding=ROUND_HALF_UP
+                    ),
+                )
+                for sl in slices_list
+                if isinstance(sl, dict)
+            )
             snapshots.append(
                 SettledTicketSnapshot(
                     event_id=r[0],
@@ -282,6 +332,9 @@ class BehavioralProbeRunner:
                     baseline_goodwill_memo=Decimal(str(r[15])),
                     baseline_buckets=tuple(r[16] or ()),
                     archetype=str(r[17]),
+                    engineer_slices=parsed_slices,
+                    external_agreement_ref=str(r[19] or ""),
+                    service_timestamp=r[20] if isinstance(r[20], datetime) else None,
                 )
             )
         return snapshots
@@ -328,19 +381,45 @@ class BehavioralProbeRunner:
     def _compute_candidate_value(
         snap: SettledTicketSnapshot,
         rule: CandidateRuleSpec,
+        *,
+        clause_rate_overrides: Mapping[str, Any] | None = None,
     ) -> Decimal:
         if rule.target_realization_class in ("HARD_EXTERNAL_CASH", "QBR_GOODWILL_MEMO"):
-            raw_rate = snap.rate_card_matrix.get(
-                snap.rate_tier,
-                snap.rate_card_matrix.get("STANDARD", 0),
+            unit_rate: Decimal | None = None
+            if clause_rate_overrides is not None:
+                ov = clause_rate_overrides.get(snap.rate_tier) or clause_rate_overrides.get(
+                    "STANDARD"
+                )
+                if ov is not None:
+                    unit_rate = Decimal(str(ov))
+            if unit_rate is None:
+                raw_rate = snap.rate_card_matrix.get(
+                    snap.rate_tier,
+                    snap.rate_card_matrix.get("STANDARD", 0),
+                )
+                unit_rate = Decimal(str(raw_rate))
+            slices = snap.engineer_slices or (
+                (snap.baseline_engineer_id, snap.net_hours, snap.loaded_hourly_cost),
             )
-            unit_rate = Decimal(str(raw_rate))
-            return (snap.net_hours * unit_rate * rule.rate_multiplier).quantize(
-                _TWO_DEC, rounding=ROUND_HALF_UP
+            return sum(
+                (
+                    (hrs * unit_rate * rule.rate_multiplier).quantize(
+                        _TWO_DEC, rounding=ROUND_HALF_UP
+                    )
+                    for _eng, hrs, _cost in slices
+                ),
+                Decimal("0.00"),
             )
         if rule.target_realization_class == "INTERCEPTED_SALARIED_HOURS":
-            return (snap.net_hours * snap.loaded_hourly_cost * rule.rate_multiplier).quantize(
-                _TWO_DEC, rounding=ROUND_HALF_UP
+            slices = snap.engineer_slices or (
+                (snap.baseline_engineer_id, snap.net_hours, snap.loaded_hourly_cost),
+            )
+            return sum(
+                (
+                    (hrs * cost * rule.rate_multiplier).quantize(_TWO_DEC, rounding=ROUND_HALF_UP)
+                    for _eng, hrs, cost in slices
+                ),
+                Decimal("0.00"),
             )
         return Decimal("0.00")
 
@@ -353,7 +432,7 @@ class BehavioralProbeRunner:
         staged_rule_uid: UUID,
         batches: list[ProbeCandidateBatch],
         owns_outer_tx: bool,
-    ) -> dict[UUID, tuple[bool, str | None]]:
+    ) -> dict[UUID, tuple[bool, str | None, Decimal, Decimal, Decimal]]:
         serialized = [
             {
                 "event_id": str(b.event_id),
@@ -411,16 +490,29 @@ class BehavioralProbeRunner:
                     ),
                 )
 
-                results: dict[UUID, tuple[bool, str | None]] = {}
+                results: dict[UUID, tuple[bool, str | None, Decimal, Decimal, Decimal]] = {}
                 if serialized:
                     cur.execute(
-                        "SELECT event_id, passed, gl_code "
+                        "SELECT event_id, passed, gl_code, "
+                        "cand_hard_cash, cand_salaried_cost, cand_goodwill "
                         "FROM graphlode_ops.probe_candidate_batches(%s::jsonb);",
                         (json.dumps(serialized),),
                     )
                     for row in cur.fetchall():
                         ev_uid = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
-                        results[ev_uid] = (bool(row[1]), str(row[2]) if row[2] else None)
+                        results[ev_uid] = (
+                            bool(row[1]),
+                            str(row[2]) if row[2] else None,
+                            Decimal(str(row[3] if row[3] is not None else "0.00")).quantize(
+                                _TWO_DEC, rounding=ROUND_HALF_UP
+                            ),
+                            Decimal(str(row[4] if row[4] is not None else "0.00")).quantize(
+                                _TWO_DEC, rounding=ROUND_HALF_UP
+                            ),
+                            Decimal(str(row[5] if row[5] is not None else "0.00")).quantize(
+                                _TWO_DEC, rounding=ROUND_HALF_UP
+                            ),
+                        )
 
                 if sp_opened:
                     cur.execute("ROLLBACK TO SAVEPOINT sp_probe_step_c;")
@@ -477,38 +569,63 @@ class BehavioralProbeRunner:
                 if not self._matches_rule(snap, rule, parsed_guards=parsed_guards):
                     continue
                 prov_uid: UUID | None
-                if rule.provenance_entity_uid is not None:
-                    prov_uid = rule.provenance_entity_uid
-                elif rule.target_bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER"):
+                if rule.target_bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER"):
                     prov_uid = staged_rule_uid
                 else:
-                    prov_uid = None
+                    prov_uid = rule.provenance_entity_uid
 
-                val = self._compute_candidate_value(snap, rule)
+                slices = snap.engineer_slices or (
+                    (snap.baseline_engineer_id, snap.net_hours, snap.loaded_hourly_cost),
+                )
+                cand_legs: list[LedgerEntrySpec] = []
+                for eng_id, eng_hrs, eng_cost in slices:
+                    leg_econ: Decimal | None = None
+                    if rule.target_bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN"):
+                        leg_econ = Decimal("0.00")
+                    elif rule.target_realization_class == "INTERCEPTED_SALARIED_HOURS":
+                        leg_econ = (eng_hrs * eng_cost * rule.rate_multiplier).quantize(
+                            _TWO_DEC, rounding=ROUND_HALF_UP
+                        )
+                    elif (
+                        rule.target_realization_class in ("HARD_EXTERNAL_CASH", "QBR_GOODWILL_MEMO")
+                        and rule.provenance_entity_uid is None
+                    ):
+                        raw_r = snap.rate_card_matrix.get(
+                            snap.rate_tier,
+                            snap.rate_card_matrix.get("STANDARD", 0),
+                        )
+                        leg_econ = (eng_hrs * Decimal(str(raw_r)) * rule.rate_multiplier).quantize(
+                            _TWO_DEC, rounding=ROUND_HALF_UP
+                        )
+
+                    cand_legs.append(
+                        LedgerEntrySpec(
+                            event_id=snap.event_id,
+                            agreement_id=snap.agreement_id,
+                            engineer_id=eng_id,
+                            bucket="ENGINEER_CAPACITY_SOURCE",
+                            credit_hours=eng_hrs,
+                        )
+                    )
+                    cand_legs.append(
+                        LedgerEntrySpec(
+                            event_id=snap.event_id,
+                            agreement_id=snap.agreement_id,
+                            engineer_id=eng_id,
+                            bucket=rule.target_bucket,
+                            realization_class=rule.target_realization_class,
+                            debit_hours=eng_hrs,
+                            economic_value=leg_econ,
+                            provenance_entity_uid=prov_uid,
+                        )
+                    )
+
                 batches_by_event[snap.event_id] = ProbeCandidateBatch(
                     event_id=snap.event_id,
                     agreement_id=snap.agreement_id,
                     baseline_engineer_id=snap.baseline_engineer_id,
                     baseline_prepaid_net_hours=snap.baseline_prepaid_net_hours,
-                    legs=[
-                        LedgerEntrySpec(
-                            event_id=snap.event_id,
-                            agreement_id=snap.agreement_id,
-                            engineer_id=snap.baseline_engineer_id,
-                            bucket="ENGINEER_CAPACITY_SOURCE",
-                            credit_hours=snap.net_hours,
-                        ),
-                        LedgerEntrySpec(
-                            event_id=snap.event_id,
-                            agreement_id=snap.agreement_id,
-                            engineer_id=snap.baseline_engineer_id,
-                            bucket=rule.target_bucket,
-                            realization_class=rule.target_realization_class,
-                            debit_hours=snap.net_hours,
-                            economic_value=val,
-                            provenance_entity_uid=prov_uid,
-                        ),
-                    ],
+                    legs=cand_legs,
                 )
 
         ordered_batches = [
@@ -569,7 +686,16 @@ class BehavioralProbeRunner:
                 continue
 
             matched_count += 1
-            passed, gl_code = verdicts.get(snap.event_id, (False, "PROBE_MISSING"))
+            passed, gl_code, cand_cash, cand_salaried, cand_goodwill = verdicts.get(
+                snap.event_id,
+                (
+                    False,
+                    "PROBE_MISSING",
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                    Decimal("0.00"),
+                ),
+            )
             cand_sink_legs = [
                 leg for leg in cand_batch.legs if leg.bucket != "ENGINEER_CAPACITY_SOURCE"
             ]
@@ -597,31 +723,6 @@ class BehavioralProbeRunner:
                     )
                 )
                 continue
-
-            cand_cash = sum(
-                (
-                    leg.economic_value if leg.debit_hours > 0 else -leg.economic_value
-                    for leg in cand_sink_legs
-                    if leg.realization_class == "HARD_EXTERNAL_CASH"
-                ),
-                Decimal("0.00"),
-            )
-            cand_salaried = sum(
-                (
-                    leg.economic_value if leg.debit_hours > 0 else -leg.economic_value
-                    for leg in cand_sink_legs
-                    if leg.realization_class == "INTERCEPTED_SALARIED_HOURS"
-                ),
-                Decimal("0.00"),
-            )
-            cand_goodwill = sum(
-                (
-                    leg.economic_value if leg.debit_hours > 0 else -leg.economic_value
-                    for leg in cand_sink_legs
-                    if leg.realization_class == "QBR_GOODWILL_MEMO"
-                ),
-                Decimal("0.00"),
-            )
 
             d_cash = cand_cash - snap.baseline_hard_cash
             d_sal = cand_salaried - snap.baseline_salaried_hours

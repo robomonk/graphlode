@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "graphlode"
-version = "0.1.0"
+version = "0.1.1"
 description = "Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -48,6 +48,20 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.format]
+# Exclude untouched v0.1.0 files outside the v0.1.1 43-file write allowlist (still linted & type-checked).
+exclude = [
+    "graphlode/runtime/fast_cards.py",
+    "graphlode/sandbox/skill_store.py",
+    "graphlode/workbench/discovery.py",
+    "graphlode/workbench/scorecard.py",
+    "tests/adapters/test_sync_cursors_parser_and_chatter.py",
+    "tests/conftest.py",
+    "tests/db/test_calendars_and_diagnostics.py",
+    "tests/db/test_rls_and_age_isolation.py",
+    "tests/workbench/test_onboarding_triage_and_spike_guard.py",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

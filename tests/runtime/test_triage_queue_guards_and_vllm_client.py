@@ -420,9 +420,9 @@ def test_fn_verify_conservation_batch_gl004_internal_author_and_gl005_provenance
                         valid_window="[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)",
                     )
 
-                # 5. Eligible entity_types -> MUST PASS
+                # 5. Eligible forward entity_types pass; rule_undo_receipt valid on reversals only
                 eligible_uids: dict[str, Any] = {}
-                for etype in ("contract_clause", "rule_revision", "rule_undo_receipt"):
+                for etype in ("contract_clause", "rule_revision"):
                     eligible_uids[etype] = seed_domain_entity(
                         cur,
                         tenant_id=tid,
@@ -430,12 +430,19 @@ def test_fn_verify_conservation_batch_gl004_internal_author_and_gl005_provenance
                         external_entity_ref=f"ok-{etype}",
                         valid_window="[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)",
                     )
+                undo_receipt_uid = seed_domain_entity(
+                    cur,
+                    tenant_id=tid,
+                    entity_type="rule_undo_receipt",
+                    external_entity_ref="ok-rule_undo_receipt",
+                    valid_window="[-infinity,infinity)",
+                )
             aconn.commit()
 
-        def _make_req(prov_uid: Any) -> DryRunRequest:
+        def _make_req(prov_uid: Any, *, commit: bool = False) -> DryRunRequest:
             return DryRunRequest(
                 tenant_id=tid,
-                commit=False,
+                commit=commit,
                 ledger_entries=[
                     LedgerEntrySpec(
                         event_id=evt_id,
@@ -451,7 +458,7 @@ def test_fn_verify_conservation_batch_gl004_internal_author_and_gl005_provenance
                         bucket="QBR_GOODWILL_LEDGER",
                         realization_class="QBR_GOODWILL_MEMO",
                         debit_hours=Decimal("2.00"),
-                        economic_value=Decimal("400.00"),
+                        economic_value=Decimal("660.00"),
                         provenance_entity_uid=prov_uid,
                     ),
                 ],
@@ -461,6 +468,42 @@ def test_fn_verify_conservation_batch_gl004_internal_author_and_gl005_provenance
         assert sbx.dry_run(_make_req(internal_waiver_uid)).valid is True
         for ok_uid in eligible_uids.values():
             assert sbx.dry_run(_make_req(ok_uid)).valid is True
+
+        # rule_undo_receipt rejected on forward debit, accepted on credit reversal
+        r_rec_fwd = sbx.dry_run(_make_req(undo_receipt_uid))
+        assert r_rec_fwd.valid is False
+        assert r_rec_fwd.gl_code == EntitlementMismatchError.CODE
+        assert r_rec_fwd.detail is not None
+        assert r_rec_fwd.detail["context"]["reason"] == "ineligible_provenance_entity_type"
+
+        assert sbx.dry_run(_make_req(internal_waiver_uid, commit=True)).valid is True
+        r_rec_rev = sbx.dry_run(
+            DryRunRequest(
+                tenant_id=tid,
+                commit=False,
+                ledger_entries=[
+                    LedgerEntrySpec(
+                        event_id=evt_id,
+                        agreement_id=agr_id,
+                        engineer_id=eng_id,
+                        bucket="ENGINEER_CAPACITY_SOURCE",
+                        debit_hours=Decimal("2.00"),
+                        provenance_entity_uid=undo_receipt_uid,
+                    ),
+                    LedgerEntrySpec(
+                        event_id=evt_id,
+                        agreement_id=agr_id,
+                        engineer_id=eng_id,
+                        bucket="QBR_GOODWILL_LEDGER",
+                        realization_class="QBR_GOODWILL_MEMO",
+                        credit_hours=Decimal("2.00"),
+                        economic_value=Decimal("660.00"),
+                        provenance_entity_uid=undo_receipt_uid,
+                    ),
+                ],
+            )
+        )
+        assert r_rec_rev.valid is True
 
         r_spoof = sbx.dry_run(_make_req(spoof_waiver_uid))
         assert r_spoof.valid is False
@@ -1233,6 +1276,7 @@ def test_vllm_uds_lexical_lstat_and_malformed_payload_error_branches() -> None:
 
     def err_dns(*_a: Any) -> list[Any]:
         raise OSError("nxdomain")
+
     base_cfg = VllmConfig(
         base_url="http://vllm.vlan.internal:8000",
         allowed_origins=frozenset({"http://vllm.vlan.internal:8000"}),

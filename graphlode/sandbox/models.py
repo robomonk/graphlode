@@ -46,8 +46,26 @@ class LedgerEntrySpec(_StrictModel):
     realization_class: RealizationClass | None = None
     debit_hours: Decimal = Decimal("0.00")
     credit_hours: Decimal = Decimal("0.00")
-    economic_value: Decimal = Decimal("0.00")
+    economic_value: Decimal | None = None
     provenance_entity_uid: UUID | None = None
+
+    @model_validator(mode="after")
+    def _normalize_and_validate_economic_value(self) -> LedgerEntrySpec:
+        val = self.economic_value
+        if val is None and self.bucket in (
+            "ENGINEER_CAPACITY_SOURCE",
+            "COVERED_AYCE_DELIVERY",
+            "PREPAID_BLOCK_BURNDOWN",
+        ):
+            object.__setattr__(self, "economic_value", Decimal("0.00"))
+            return self
+        if val is not None:
+            if val < Decimal("0.00"):
+                raise ValueError("economic_value must be >= 0.00")
+            exp = val.as_tuple().exponent
+            if not isinstance(exp, int) or exp < -2:
+                raise ValueError("economic_value must have at most 2 decimal places")
+        return self
 
 
 class DomainEntitySpec(_StrictModel):

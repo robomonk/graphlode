@@ -14,6 +14,7 @@ import psycopg
 
 from graphlode.db.errors import (
     ConstraintDetail,
+    EntitlementMismatchError,
     PublicChatterLeakError,
     TenantContextError,
     map_psycopg_error,
@@ -82,11 +83,40 @@ def build_undo_retraction_body(
     )
 
 
+class PermanentOutboxDeliveryError(Exception):
+    """Raised when an outbox item permanently fails validation and must dead-letter immediately."""
+
+
 class OutboxTransport(Protocol):
     """Pluggable outbound transport called strictly outside any open PostgreSQL transaction."""
 
     def deliver(self, item: OutboxClaimedItem) -> str:
         """Deliver an internal mail.mt_note and return the external receipt identifier."""
+
+
+class CompositeOutboxTransport:
+    """Routes archive_spool notes to LocalSpoolTransport and odoo_ext notes to External Odoo."""
+
+    def __init__(
+        self,
+        odoo_transport: OutboxTransport | None,
+        spool_transport: OutboxTransport,
+    ) -> None:
+        self._odoo_transport = odoo_transport
+        self._spool_transport = spool_transport
+
+    def deliver(self, item: OutboxClaimedItem) -> str:
+        if item.target_system == "archive_spool":
+            return self._spool_transport.deliver(item)
+        if item.target_system == "odoo_ext":
+            if self._odoo_transport is None:
+                raise PermanentOutboxDeliveryError(
+                    "ExternalOdooRpcTransport is not configured for target_system='odoo_ext'"
+                )
+            return self._odoo_transport.deliver(item)
+        raise PermanentOutboxDeliveryError(
+            f"Unsupported outbox target_system {item.target_system!r}"
+        )
 
 
 class LocalSpoolTransport:
@@ -157,7 +187,9 @@ def insert_outbox_note_on_cursor(
             %s, %s, %s, %s,
             %s, %s, %s::bigint[], %s,
             %s, now() + make_interval(secs => %s)
-        ) RETURNING outbox_id;
+        )
+        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+        RETURNING outbox_id;
         """,
         (
             tenant_id,
@@ -178,9 +210,42 @@ def insert_outbox_note_on_cursor(
         ),
     )
     row = cur.fetchone()
-    assert row is not None
-    val = row[0]
-    return val if isinstance(val, UUID) else UUID(str(val))
+    if row is not None:
+        val = row[0]
+        return val if isinstance(val, UUID) else UUID(str(val))
+
+    cur.execute(
+        """
+        SELECT outbox_id, event_id, agreement_id
+          FROM graphlode_ops.outbox_queue
+         WHERE tenant_id = %s
+           AND idempotency_key = %s;
+        """,
+        (tenant_id, note.idempotency_key),
+    )
+    existing = cur.fetchone()
+    assert existing is not None
+    ex_outbox = existing[0] if isinstance(existing[0], UUID) else UUID(str(existing[0]))
+    ex_event = existing[1] if isinstance(existing[1], UUID) else UUID(str(existing[1]))
+    ex_agr = existing[2] if isinstance(existing[2], UUID) else UUID(str(existing[2]))
+    if ex_event != note.event_id or ex_agr != note.agreement_id:
+        raise EntitlementMismatchError(
+            ConstraintDetail(
+                code="GL005",
+                error="EntitlementMismatchError",
+                tenant_id=tenant_id,
+                tx_batch_id=tx_batch_id,
+                context={
+                    "idempotency_key": note.idempotency_key,
+                    "existing_event_id": str(ex_event),
+                    "existing_agreement_id": str(ex_agr),
+                    "requested_event_id": str(note.event_id),
+                    "requested_agreement_id": str(note.agreement_id),
+                    "reason": "outbox_idempotency_key_conflict",
+                },
+            )
+        )
+    return ex_outbox
 
 
 class OutboxService:
@@ -338,6 +403,7 @@ class OutboxWorker:
         *,
         receipt: str | None,
         error_msg: str | None,
+        permanent_failure: bool = False,
     ) -> str:
         with psycopg.connect(self._app_dsn, autocommit=False) as conn:
             with conn.cursor() as cur:
@@ -420,7 +486,9 @@ class OutboxWorker:
                     sanitized = (error_msg or "transport_delivery_error")[:500]
                     if current_status == "PENDING":
                         next_status = (
-                            "DEAD_LETTER" if item.attempt_count >= item.max_attempts else "PENDING"
+                            "DEAD_LETTER"
+                            if (permanent_failure or item.attempt_count >= item.max_attempts)
+                            else "PENDING"
                         )
                         cur.execute(
                             """
@@ -448,12 +516,21 @@ class OutboxWorker:
         for item in claimed:
             receipt: str | None = None
             err_msg: str | None = None
+            permanent = False
             try:
                 receipt = self._transport.deliver(item)
+            except PermanentOutboxDeliveryError as exc:
+                permanent = True
+                err_msg = f"{type(exc).__name__}: {exc}"
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
 
-            outcome = self._finalize_item(item, receipt=receipt, error_msg=err_msg)
+            outcome = self._finalize_item(
+                item,
+                receipt=receipt,
+                error_msg=err_msg,
+                permanent_failure=permanent,
+            )
             if outcome == "dispatched":
                 dispatched += 1
             elif outcome == "dead_lettered":

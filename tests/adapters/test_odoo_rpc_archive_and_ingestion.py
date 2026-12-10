@@ -48,7 +48,11 @@ from graphlode.adapters import (
 from graphlode.db.errors import PublicChatterLeakError, TenantContextError
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.models import OutboxClaimedItem, OutboxNoteInput
-from graphlode.sandbox.outbox import OutboxService, OutboxWorker
+from graphlode.sandbox.outbox import (
+    OutboxService,
+    OutboxWorker,
+    PermanentOutboxDeliveryError,
+)
 from tests.adapters.test_sync_cursors_parser_and_chatter import build_bilingual_test_pdf
 from tests.conftest import DbEndpoints, set_tenant
 
@@ -548,7 +552,7 @@ def test_external_odoo_rpc_transport_gl009_escape_followers_bool_guard_and_retry
 
         # 2. Disallowed target_model guard
         bad_model_item = base_item.model_copy(update={"target_model": "res.users"})
-        with pytest.raises(OdooOriginSecurityError, match="target_model"):
+        with pytest.raises(PermanentOutboxDeliveryError, match="target_model"):
             transport.deliver(bad_model_item)
 
         # 3. Boolean True from message_post rejected (isinstance(True, int) pitfall!)
@@ -1094,10 +1098,32 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
                 )
             aconn.commit()
 
-        # 3. Re-ingest with:
-        #    - AGR-1 extended by 12 months -> preserves ruleset_status='SDM_SIGNED_OFF'!
-        #    - T-100 re-pointed to AGR-2 in Odoo -> composite-FK guard preserves agr1_id (no 23503)!
-        #    - Clause 4.2 updated -> supersedes v1, inserts v2, wires :SUPERSEDES edge
+        # 3a. Idempotent re-ingest (terms & Clause 4.2 unchanged, T-100 re-pointed to AGR-2)
+        #     -> preserves ruleset_status='SDM_SIGNED_OFF' AND composite-FK agr1_id!
+        bundle_v2_idempotent = bundle_v1.model_copy(
+            update={
+                "work_events": [
+                    bundle_v1.work_events[0].model_copy(update={"external_agreement_ref": "AGR-2"})
+                ],
+            }
+        )
+        idem_res = coordinator.ingest_bundle(bundle_v2_idempotent, sync_engineers=False)
+        assert idem_res.agreements_demoted == 0
+        with (
+            psycopg.connect(db_endpoints.app_dsn, autocommit=False) as iconn,
+            iconn.cursor() as icur,
+        ):
+            set_tenant(icur, tid)
+            icur.execute(
+                "SELECT ruleset_status, signed_off_by FROM graphlode.agreements "
+                "WHERE agreement_id = %s;",
+                (agr1_id,),
+            )
+            assert icur.fetchone() == ("SDM_SIGNED_OFF", "sdm@msp.test")
+            iconn.rollback()
+
+        # 3b. Material re-ingest with AGR-1 valid_to extended + Clause 4.2 text changed:
+        #     -> supersedes v1, inserts v2, wires :SUPERSEDES edge, AND demotes SDM_SIGNED_OFF!
         bundle_v2 = bundle_v1.model_copy(
             update={
                 "agreements": [
@@ -1115,7 +1141,8 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
                 ],
             }
         )
-        coordinator.ingest_bundle(bundle_v2, sync_engineers=False)
+        v2_res = coordinator.ingest_bundle(bundle_v2, sync_engineers=False)
+        assert v2_res.agreements_demoted == 1
 
         # 4. Studio mapping upsert (idempotent repeat + supersession)
         m_res1 = coordinator.upsert_studio_mapping(
@@ -1158,7 +1185,7 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
                 "WHERE agreement_id = %s;",
                 (agr1_id,),
             )
-            assert vcur.fetchone() == ("SDM_SIGNED_OFF", "sdm@msp.test")
+            assert vcur.fetchone() == ("DRAFT_UNVERIFIED", None)
 
             vcur.execute(
                 "SELECT agreement_id FROM graphlode.work_events WHERE event_id = %s;",

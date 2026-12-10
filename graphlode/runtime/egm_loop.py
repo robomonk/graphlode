@@ -432,12 +432,15 @@ class DeterministicRulePlanner:
                 rule=gr.rule_spec,
                 parsed_guards=gr.guards,
             ):
-                prov_uid: UUID | None = gr.rule_spec.provenance_entity_uid
-                if prov_uid is None and gr.rule_spec.target_bucket in (
-                    "VARIATION_DRAFT_OR_APPROVED",
-                    "QBR_GOODWILL_LEDGER",
-                ):
-                    prov_uid = gr.entity_uid
+                prov_uid: UUID | None = (
+                    gr.entity_uid
+                    if gr.rule_spec.target_bucket
+                    in (
+                        "VARIATION_DRAFT_OR_APPROVED",
+                        "QBR_GOODWILL_LEDGER",
+                    )
+                    else gr.rule_spec.provenance_entity_uid
+                )
                 legs = [
                     ProposedSinkLegSpec(
                         engineer_id=eng_id,
@@ -1264,14 +1267,42 @@ class EgmRuntimeEngine:
         multiplier = (
             matched_rule.rule_spec.rate_multiplier if matched_rule is not None else Decimal("1.00")
         )
+        clause_uid: UUID | None = provenance_entity_uid
+        if matched_rule is not None and (
+            provenance_entity_uid is None or provenance_entity_uid == matched_rule.entity_uid
+        ):
+            clause_uid = matched_rule.rule_spec.provenance_entity_uid
+        elif provenance_entity_uid is not None:
+            direct_ent = snapshot.entities_by_uid.get(provenance_entity_uid)
+            if direct_ent is not None and direct_ent.entity_type == "rule_revision":
+                rspec_raw = direct_ent.payload.get("rule_spec")
+                rdict = rspec_raw if isinstance(rspec_raw, Mapping) else direct_ent.payload
+                raw_mult = rdict.get("rate_multiplier")
+                if raw_mult is not None:
+                    multiplier = Decimal(str(raw_mult))
+                raw_parent = rdict.get("provenance_entity_uid") or direct_ent.payload.get(
+                    "provenance_entity_uid"
+                )
+                if raw_parent:
+                    try:
+                        clause_uid = UUID(str(raw_parent))
+                    except ValueError:
+                        clause_uid = None
+
         if realization_class in ("HARD_EXTERNAL_CASH", "QBR_GOODWILL_MEMO"):
             unit_rate = snapshot.rate_card_matrix.get(
                 snapshot.rate_tier,
                 snapshot.rate_card_matrix.get("STANDARD", Decimal("0.00")),
             )
-            if provenance_entity_uid is not None:
-                ent = snapshot.entities_by_uid.get(provenance_entity_uid)
-                if ent is not None and ent.entity_type == "contract_clause":
+            if clause_uid is not None:
+                ent = snapshot.entities_by_uid.get(clause_uid)
+                if (
+                    ent is not None
+                    and ent.entity_type == "contract_clause"
+                    and ent.in_service_window
+                    and ent.payload.get("external_agreement_ref")
+                    in (None, snapshot.external_agreement_ref)
+                ):
                     overrides = ent.payload.get("rate_overrides")
                     if isinstance(overrides, Mapping):
                         ov = overrides.get(snapshot.rate_tier) or overrides.get("STANDARD")
@@ -1280,7 +1311,7 @@ class EgmRuntimeEngine:
             return (hours * unit_rate * multiplier).quantize(_TWO_DEC, rounding=ROUND_HALF_UP)
 
         eng_rec = snapshot.engineers_by_id.get(engineer_id)
-        loaded_cost = eng_rec.loaded_hourly_cost if eng_rec is not None else Decimal("100.00")
+        loaded_cost = eng_rec.loaded_hourly_cost if eng_rec is not None else Decimal("0.00")
         return (hours * loaded_cost * multiplier).quantize(_TWO_DEC, rounding=ROUND_HALF_UP)
 
     def _synthesize_dry_run_request(
@@ -1328,13 +1359,20 @@ class EgmRuntimeEngine:
             elif leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN"):
                 eff_rc = None
 
+            eff_prov: UUID | None = leg.provenance_entity_uid
+            if matched_rule is not None and leg.bucket in (
+                "VARIATION_DRAFT_OR_APPROVED",
+                "QBR_GOODWILL_LEDGER",
+            ):
+                eff_prov = matched_rule.entity_uid
+
             val = self._compute_leg_economic_value(
                 snapshot=snapshot,
                 engineer_id=eng_id,
                 hours=hrs,
                 bucket=leg.bucket,
                 realization_class=eff_rc,
-                provenance_entity_uid=leg.provenance_entity_uid,
+                provenance_entity_uid=eff_prov,
                 matched_rule=matched_rule,
             )
             sink_entries.append(
@@ -1346,7 +1384,7 @@ class EgmRuntimeEngine:
                     realization_class=eff_rc,
                     debit_hours=hrs,
                     economic_value=val,
-                    provenance_entity_uid=leg.provenance_entity_uid,
+                    provenance_entity_uid=eff_prov,
                 )
             )
 
@@ -1691,6 +1729,41 @@ class EgmRuntimeEngine:
                         )
                         all_clauses.append(c_ent)
                         entities_by_uid[cuid] = c_ent
+
+                    missing_parent_uids = [
+                        r.rule_spec.provenance_entity_uid
+                        for r in parsed_rules
+                        if r.rule_spec.provenance_entity_uid is not None
+                        and r.rule_spec.provenance_entity_uid not in entities_by_uid
+                    ]
+                    if missing_parent_uids:
+                        cur.execute(
+                            """
+                            SELECT entity_uid, entity_type, external_entity_ref,
+                                   canonical_payload,
+                                   (%s::timestamptz <@ valid_window) AS in_win
+                              FROM graphlode.domain_entities
+                             WHERE tenant_id = %s
+                               AND entity_uid = ANY(%s::uuid[])
+                               AND tx_superseded_at IS NULL;
+                            """,
+                            (service_ts, tenant_id, missing_parent_uids),
+                        )
+                        for prow in cur.fetchall():
+                            puid = prow[0] if isinstance(prow[0], UUID) else UUID(str(prow[0]))
+                            ppay = (
+                                prow[3] if isinstance(prow[3], dict) else json.loads(str(prow[3]))
+                            )
+                            raw_pauth = ppay.get("author_is_internal_staff")
+                            pauth = raw_pauth if isinstance(raw_pauth, bool) else None
+                            entities_by_uid[puid] = GroundedEntityRecord(
+                                entity_uid=puid,
+                                entity_type=str(prow[1]),
+                                external_entity_ref=str(prow[2]) if prow[2] else None,
+                                payload=ppay,
+                                in_service_window=bool(prow[4]),
+                                author_is_internal_staff=pauth,
+                            )
 
                     cur.execute(
                         """
@@ -2282,8 +2355,7 @@ class EgmRuntimeEngine:
                         (tid, tid, tid, allowed_prios, request.limit),
                     )
                     candidate_ids = [
-                        r[0] if isinstance(r[0], UUID) else UUID(str(r[0]))
-                        for r in cur.fetchall()
+                        r[0] if isinstance(r[0], UUID) else UUID(str(r[0])) for r in cur.fetchall()
                     ]
                 conn.rollback()
         except psycopg.Error as exc:
