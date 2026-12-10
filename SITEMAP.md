@@ -5,6 +5,8 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
 ## 1. Active Engineering & Scope Governance (v4.3)
 - `AGENTS.md` — Immutable repository engineering, SBOM (`<25` permissive deps), PostgreSQL `SAVEPOINT`, RLS, network profile, and `mail.mt_note` non-leakage laws.
 - `docs/PRODUCT_INVARIANTS.md` — Frozen Sprint-1 Elephant scope, YAGNI cut-list, and v4.3 commercial/UX invariants.
+- `docs/milestone_report_master_memory_v0_1_0.md` — `v0.1.0` Milestone Report & Master Handoff Memory consolidating commercial positioning, locked `AGENTS.md` invariants, commit lineage (`Modules 01–05`), verification metrics, and YC Spring 2027 Foundry roadmap.
+- `docs/multi_enclave_foundry_proving_ground.md` — Active Four-Enclave Clean-Room Operational Architecture (`Enclaves A/B/C/D`), Double-Blind Buyer PoV Protocol, Open-Weight Distillation & 5-Arm Ablation Proving Ground.
 - `docs/designs/` — EGM technical design specifications:
   - `docs/designs/01_substrate_and_ledger_concepts_brief.md` — Phase-1 EGM Brainstorm Concepts Brief (RFC Draft v0.1) for PostgreSQL 17 + Apache AGE + pgvector + 6-table `graphlode.ledger`.
   - `docs/designs/01_substrate_and_ledger.md` — Approved & Implemented (`d2f661a..08e624f`) Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger.
@@ -15,7 +17,7 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - `docs/designs/04_runtime_egm_and_fast_cards_concepts_brief.md` — Phase-4 EGM Brainstorm Concepts Brief for Sub-150ms P1/P2 Fast Runbook Cards, Runtime Elephant-Goldfish Loop & 2-Layer `Harness²` Compiler.
   - `docs/designs/04_runtime_egm_and_fast_cards.md` — Approved & Implemented (`70ad09d..531357e`) EGM Specification for Sub-150ms Chat-Free P1/P2 Fast Runbook Cards, Zero-Lock Elephant-Goldfish Runtime, 2-Layer `Harness²` Compiler & `graphlode_ops.triage_queue`.
   - `docs/designs/05_workbench_and_dual_scorecard_concepts_brief.md` — Phase-5 EGM Brainstorm Concepts Brief for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery.
-  - `docs/designs/05_workbench_and_dual_scorecard.md` — Approved EGM Specification for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`5 / 24` SBOM preserved).
+  - `docs/designs/05_workbench_and_dual_scorecard.md` — Approved & Implemented (`8c21b9b..69d4b81`) EGM Specification for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`5 / 24` SBOM preserved).
 
 ## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
 - `founder/CONTEXT.md` & `founder/idea.md` — Scrubbed v4.2 business context and product definition.
