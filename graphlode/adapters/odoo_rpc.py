@@ -29,6 +29,8 @@ from graphlode.adapters.models import (
     CanonicalTenant,
     CanonicalTimesheetEntry,
     CanonicalWorkEvent,
+    ControlEmployeeMappingSpec,
+    ControlStaffRosterItem,
     EscalationTier,
     IngestionDiagnostic,
     PriorityLevel,
@@ -36,6 +38,8 @@ from graphlode.adapters.models import (
     SyncCursorRecord,
     WorkCalendarCode,
     WorkEventSourceModel,
+    normalize_partner_ref,
+    resolve_positive_hourly_cost,
 )
 from graphlode.adapters.msa_parser import BilingualMsaParser, anchor_local_date_window
 from graphlode.adapters.studio_mapper import StudioFieldMapper
@@ -554,11 +558,10 @@ class ExternalOdooAdapter:
             raise ValueError("default_loaded_hourly_cost must be > 0")
         self._client = client
         self._default_cost = default_loaded_hourly_cost
-        self._emp_mapping = (
-            StudioMappingSpec(
-                source_model="hr.employee",
-                field_aliases=dict(employee_field_aliases),
-            )
+        self._emp_mapping: StudioMappingSpec | None = (
+            ControlEmployeeMappingSpec(
+                field_aliases=dict(employee_field_aliases)
+            ).to_studio_mapping_spec()
             if employee_field_aliases
             else None
         )
@@ -623,8 +626,7 @@ class ExternalOdooAdapter:
             ext_ref = str(rec["id"])
             base_eng_slug = str(rec.get("engineer_slug") or f"eng_odoo_{ext_ref}")
             eng_id = self._prefixed_slug(base_eng_slug)
-            raw_cost = Decimal(str(rec.get("hourly_cost") or "0.00"))
-            cost = raw_cost if raw_cost > Decimal("0.00") else self._default_cost
+            cost = resolve_positive_hourly_cost(rec, self._default_cost)
             is_active = rec.get("active", True) is not False
             shift_mins = 0 if not is_active else int(rec.get("shift_minutes_free", 480))
 
@@ -681,6 +683,7 @@ class ExternalOdooAdapter:
         *,
         existing_cursors: Mapping[str, SyncCursorRecord] | None = None,
         studio_mappings: Mapping[str, StudioMappingSpec] | None = None,
+        verified_staff_approvers: Sequence[ControlStaffRosterItem] | None = None,
         page_size: int = 200,
     ) -> CanonicalIngestionBundle:
         self._ensure_staff_roster_cache()
@@ -1140,13 +1143,114 @@ class ExternalOdooAdapter:
             allowed_pairs = {("helpdesk.ticket", i) for i in ticket_ids} | {
                 ("project.task", i) for i in task_ids
             }
+
+            # Exclude MSP's own res.company partner(s) (e.g. base.main_partner id=1)
+            # from customer_root_norms while always keeping matched customer partner_int_id.
+            matched_tenant_norm = normalize_partner_ref(partner_int_id)
+            msp_company_partner_norms: set[str] = set()
+            try:
+                company_rows = self._client.call_model(
+                    "res.company",
+                    "search_read",
+                    domain=[],
+                    fields=["id", "partner_id"],
+                    order="id asc",
+                    context={"active_test": False},
+                )
+            except OdooRpcError:
+                company_rows = []
+            for comp_row in company_rows if isinstance(company_rows, list) else []:
+                comp_p_norm = normalize_partner_ref(comp_row.get("partner_id"))
+                if comp_p_norm is not None and comp_p_norm != matched_tenant_norm:
+                    msp_company_partner_norms.add(comp_p_norm)
+
+            # Collect customer partner tree & live author commercial_partner_id values
+            customer_root_norms: set[str] = set()
+            if matched_tenant_norm is not None:
+                customer_root_norms.add(matched_tenant_norm)
+            for prow in partner_rows if isinstance(partner_rows, list) else []:
+                c_id = normalize_partner_ref(prow.get("commercial_partner_id") or prow.get("id"))
+                p_id = normalize_partner_ref(prow.get("id"))
+                if c_id in msp_company_partner_norms or p_id in msp_company_partner_norms:
+                    continue
+                if c_id is not None:
+                    customer_root_norms.add(c_id)
+                if p_id is not None and c_id == p_id:
+                    customer_root_norms.add(p_id)
+
+            customer_child_rows = self._client.call_model(
+                "res.partner",
+                "search_read",
+                domain=[["commercial_partner_id", "=", partner_int_id]],
+                fields=["id", "commercial_partner_id"],
+                order="id asc",
+                context={"active_test": False},
+            )
+            customer_partner_norms: set[str] = set(customer_root_norms)
+            for crow_p in customer_child_rows if isinstance(customer_child_rows, list) else []:
+                cp_norm = normalize_partner_ref(crow_p.get("id"))
+                if cp_norm is not None:
+                    customer_partner_norms.add(cp_norm)
+
+            author_int_ids: set[int] = set()
+            for mrec in msg_rows:
+                raw_aid = _m2o_id(mrec.get("author_id"))
+                if raw_aid is not None and raw_aid.isdigit():
+                    author_int_ids.add(int(raw_aid))
+            author_comm_by_norm: dict[str, str] = {}
+            if author_int_ids:
+                author_p_rows = self._client.call_model(
+                    "res.partner",
+                    "search_read",
+                    domain=[["id", "in", sorted(author_int_ids)]],
+                    fields=["id", "commercial_partner_id", "parent_id", "is_company"],
+                    order="id asc",
+                    context={"active_test": False},
+                )
+                for ap_row in author_p_rows if isinstance(author_p_rows, list) else []:
+                    ap_norm = normalize_partner_ref(ap_row.get("id"))
+                    ap_comm = normalize_partner_ref(
+                        ap_row.get("commercial_partner_id") or ap_row.get("id")
+                    )
+                    if ap_norm is not None and ap_comm is not None:
+                        author_comm_by_norm[ap_norm] = ap_comm
+                        if ap_comm in customer_root_norms:
+                            customer_partner_norms.add(ap_norm)
+
+            call_staff_map: dict[str, str] = {}
+            for raw_p, emp_ref in self._staff_partner_to_emp.items():
+                p_norm = normalize_partner_ref(raw_p)
+                if p_norm is not None and p_norm not in customer_partner_norms:
+                    call_staff_map[p_norm] = emp_ref
+
+            for appr in verified_staff_approvers or ():
+                if appr.staff_role != "COMMERCIAL_APPROVER" or appr.external_system != "odoo_ext":
+                    continue
+                if appr.allowed_tenant_ids is not None and tenant_id not in appr.allowed_tenant_ids:
+                    continue
+                a_norm_p = normalize_partner_ref(appr.partner_ref)
+                a_norm_c = normalize_partner_ref(appr.commercial_partner_ref)
+                if (
+                    a_norm_p is None
+                    or a_norm_c is None
+                    or a_norm_p in customer_partner_norms
+                    or a_norm_c in customer_partner_norms
+                ):
+                    continue
+                live_comm = author_comm_by_norm.get(a_norm_p)
+                if live_comm != a_norm_c:
+                    continue
+                call_staff_map.setdefault(a_norm_p, appr.engineer_id)
+
             for mrec in msg_rows:
                 m_model = str(mrec.get("model") or "")
                 m_res_id = int(mrec.get("res_id") or 0)
                 if (m_model, m_res_id) not in allowed_pairs:
                     continue
                 parent_we = event_lookup.get((m_model, str(m_res_id)))
-                author_pid = _m2o_id(mrec.get("author_id"))
+                author_pid = normalize_partner_ref(_m2o_id(mrec.get("author_id")))
+                if author_pid is not None and author_pid in customer_partner_norms:
+                    author_pid = None
                 svc_ts = (
                     parent_we.service_timestamp
                     if parent_we is not None
@@ -1159,7 +1263,7 @@ class ExternalOdooAdapter:
                     external_source_model=m_model,
                     raw_body_html=str(mrec.get("body") or ""),
                     author_partner_ref=author_pid,
-                    internal_staff_partner_to_emp=self._staff_partner_to_emp,
+                    internal_staff_partner_to_emp=call_staff_map,
                     service_timestamp=svc_ts,
                     timezone_iana=tz_iana,
                     external_event_ref=str(m_res_id),

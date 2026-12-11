@@ -298,6 +298,108 @@ class AgreementSignOffResponse(_StrictModel):
     latency_us: int
 
 
+_ALLOWED_RATE_CARD_TIERS: frozenset[str] = frozenset(
+    {"STANDARD", "AFTER_HOURS", "WEEKEND_HOLIDAY", "FRIDAY_PRAYER_WINDOW"}
+)
+
+
+class AgreementTermsUpdateRequest(_StrictModel):
+    """Screen B agreement commercial terms & rate-card verification/edit payload."""
+
+    archetype: AgreementArchetype | None = None
+    rate_card_matrix: dict[str, Decimal] | None = None
+    prepaid_hours_cap: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0.00"),
+        le=Decimal("99999999.99"),
+        allow_inf_nan=False,
+    )
+    monthly_mrr: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0.00"),
+        le=Decimal("999999999999.99"),
+        allow_inf_nan=False,
+    )
+    target_ehr_floor: Decimal | None = Field(
+        default=None,
+        gt=Decimal("0.00"),
+        le=Decimal("99999999.99"),
+        allow_inf_nan=False,
+    )
+
+    @field_validator("prepaid_hours_cap", "monthly_mrr")
+    @classmethod
+    def _quantize_nonneg_dec(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        if not value.is_finite():
+            raise ValueError("Decimal value must be finite")
+        return value.quantize(Decimal("0.01"))
+
+    @field_validator("target_ehr_floor")
+    @classmethod
+    def _quantize_pos_ehr_floor(cls, value: Decimal | None) -> Decimal | None:
+        if value is None:
+            return None
+        if not value.is_finite():
+            raise ValueError("target_ehr_floor must be finite")
+        q_val = value.quantize(Decimal("0.01"))
+        if q_val <= Decimal("0.00"):
+            raise ValueError("target_ehr_floor must be > 0.00 after 2-decimal quantization")
+        return q_val
+
+    @field_validator("rate_card_matrix")
+    @classmethod
+    def _validate_rate_card(cls, value: dict[str, Decimal] | None) -> dict[str, Decimal] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("rate_card_matrix must be non-empty when supplied")
+        cleaned: dict[str, Decimal] = {}
+        for k, raw_v in value.items():
+            if k not in _ALLOWED_RATE_CARD_TIERS:
+                raise ValueError(f"Unsupported rate_card_matrix tier key: {k!r}")
+            if not raw_v.is_finite() or raw_v <= Decimal("0.00") or raw_v > Decimal("99999999.99"):
+                raise ValueError(f"Rate value for {k!r} must be finite and within (0, 99999999.99]")
+            q_val = raw_v.quantize(Decimal("0.01"))
+            if q_val <= Decimal("0.00"):
+                raise ValueError(
+                    f"Rate value for {k!r} must be > 0.00 after 2-decimal quantization"
+                )
+            cleaned[k] = q_val
+        if "STANDARD" not in cleaned:
+            raise ValueError("rate_card_matrix must include a 'STANDARD' tier key")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self) -> AgreementTermsUpdateRequest:
+        if (
+            self.archetype is None
+            and self.rate_card_matrix is None
+            and self.prepaid_hours_cap is None
+            and self.monthly_mrr is None
+            and self.target_ehr_floor is None
+        ):
+            raise ValueError("At least one agreement term field must be provided")
+        return self
+
+
+class AgreementTermsUpdateResponse(_StrictModel):
+    tenant_id: str
+    agreement_id: UUID
+    external_agreement_ref: str
+    archetype: AgreementArchetype
+    monthly_mrr: Decimal
+    target_ehr_floor: Decimal
+    prepaid_hours_cap: Decimal
+    rate_card_matrix: dict[str, Decimal]
+    ruleset_status: Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"]
+    terms_changed: bool
+    sign_off_demoted: bool
+    current_terms_sha256: str
+    latency_us: int
+
+
 class VolumeSpikeStatus(_StrictModel):
     timezone_iana: str
     anchor_local_date: str

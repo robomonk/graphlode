@@ -35,6 +35,7 @@ from graphlode.sandbox.trajectory import TrajectorySink
 from graphlode.workbench.discovery import ProcessDiscoveryMiner
 from graphlode.workbench.models import (
     AgreementSignOffRequest,
+    AgreementTermsUpdateRequest,
     BatchTriageResolveRequest,
     ContractRiderUploadRequest,
     DiagnosticDismissRequest,
@@ -743,6 +744,24 @@ def create_workbench_router(
             req = AgreementSignOffRequest.model_validate(await _parse_json_body(request))
             return await run_in_threadpool(
                 wb_service.sign_off_agreement,
+                tenant_id,
+                agr_uuid,
+                req,
+            )
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.put("/rpc/v1/workbench/tenants/{tenant_id}/agreements/{agreement_id}/terms")
+    async def put_agreement_terms(
+        tenant_id: str,
+        agreement_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work() -> BaseModel:
+            agr_uuid = _parse_uuid_param(agreement_id, "agreement_id")
+            req = AgreementTermsUpdateRequest.model_validate(await _parse_json_body(request))
+            return await run_in_threadpool(
+                wb_service.update_agreement_terms,
                 tenant_id,
                 agr_uuid,
                 req,

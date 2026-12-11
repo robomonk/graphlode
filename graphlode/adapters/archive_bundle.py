@@ -7,7 +7,7 @@ import os
 import re
 import stat
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -26,12 +26,16 @@ from graphlode.adapters.models import (
     CanonicalTenant,
     CanonicalTimesheetEntry,
     CanonicalWorkEvent,
+    ControlEmployeeMappingSpec,
+    ControlStaffRosterItem,
     EscalationTier,
     IngestionDiagnostic,
     PriorityLevel,
     StudioMappingSpec,
     WorkCalendarCode,
     WorkEventSourceModel,
+    normalize_partner_ref,
+    resolve_positive_hourly_cost,
 )
 from graphlode.adapters.msa_parser import BilingualMsaParser, anchor_local_date_window
 from graphlode.adapters.studio_mapper import StudioFieldMapper
@@ -277,6 +281,8 @@ class ArchiveBundleAdapter:
         staging_root: Path | None = None,
         expected_tenant_id: str | None = None,
         existing_studio_mappings: Mapping[tuple[str, str], StudioMappingSpec] | None = None,
+        control_employee_mapping: ControlEmployeeMappingSpec | None = None,
+        verified_staff_approvers: Sequence[ControlStaffRosterItem] | None = None,
     ) -> CanonicalIngestionBundle:
         expected_tid = (
             validate_tenant_slug(expected_tenant_id) if expected_tenant_id is not None else None
@@ -322,6 +328,9 @@ class ArchiveBundleAdapter:
 
             in_zip_studio_mappings: dict[tuple[str, str], StudioMappingSpec] = {}
             for mrow in studio_rows:
+                src_model = str(mrow["source_model"]).strip()
+                if src_model.casefold() == "hr.employee":
+                    continue
                 m_tid = self._prefixed_slug(str(mrow["tenant_id"]))
                 if expected_tid is not None and m_tid != expected_tid:
                     raise ArchiveSecurityError(
@@ -330,100 +339,47 @@ class ArchiveBundleAdapter:
                 bundle_tenant_set.add(m_tid)
                 spec = StudioMappingSpec.model_validate(
                     {
-                        "source_model": mrow["source_model"],
+                        "source_model": src_model,
                         "field_aliases": mrow.get("field_aliases", {}),
                         "value_maps": mrow.get("value_maps", {}),
                         "defaults": mrow.get("defaults", {}),
                     }
                 )
-                in_zip_studio_mappings[(m_tid, spec.source_model)] = spec
+                in_zip_studio_mappings[(m_tid, src_model)] = spec
 
+            existing_map: dict[tuple[str, str], StudioMappingSpec] = {
+                (tid_k, src_k.strip()): spec_v
+                for (tid_k, src_k), spec_v in (existing_studio_mappings or {}).items()
+                if src_k.strip().casefold() != "hr.employee"
+            }
             effective_studio_mappings: dict[tuple[str, str], StudioMappingSpec] = {
                 **in_zip_studio_mappings,
-                **dict(existing_studio_mappings or {}),
+                **existing_map,
+            }
+            persisted_studio_mappings: dict[tuple[str, str], StudioMappingSpec] = {
+                k: v
+                for k, v in in_zip_studio_mappings.items()
+                if k not in existing_map and k[1].strip().casefold() != "hr.employee"
             }
 
-            pending_engineers: list[
-                tuple[
-                    dict[str, Any],
-                    str,
-                    str,
-                    str | None,
-                    int,
-                    Decimal,
-                    list[str] | None,
-                    datetime | None,
-                ]
-            ] = []
-            emp_ref_to_eng_id: dict[str, str] = {}
-            emp_ref_to_partner: dict[str, str] = {}
-            staff_partner_to_emp: dict[str, str] = {}
-
-            for erow in employee_rows:
-                local_emp_ref = str(erow.get("external_engineer_ref") or erow["id"])
-                raw_eng_slug = str(erow.get("engineer_id") or f"eng_arc_{local_emp_ref}")
-                eng_id = self._prefixed_slug(raw_eng_slug)
-                canonical_ext_ref = (
-                    str(erow["external_engineer_ref"])
-                    if erow.get("external_engineer_ref") not in (None, False, "")
-                    else eng_id
-                )
-                raw_cost = Decimal(
-                    str(erow.get("loaded_hourly_cost") or erow.get("hourly_cost") or "0")
-                )
-                cost = raw_cost if raw_cost > Decimal("0.00") else self._default_cost
-                is_active = erow.get("active", True) is not False
-                shift_mins = 0 if not is_active else int(erow.get("shift_minutes_free", 480))
-                p_ref = (
-                    str(erow["partner_id"])
-                    if erow.get("partner_id") not in (None, False, "")
-                    else None
-                )
-                if p_ref is not None:
-                    staff_partner_to_emp[p_ref] = local_emp_ref
-                    emp_ref_to_partner[local_emp_ref] = p_ref
-                    if "id" in erow:
-                        emp_ref_to_partner[str(erow["id"])] = p_ref
-                else:
-                    synthetic_p = f"emp_partner:{local_emp_ref}"
-                    staff_partner_to_emp[synthetic_p] = local_emp_ref
-                    emp_ref_to_partner[local_emp_ref] = synthetic_p
-                    if "id" in erow:
-                        emp_ref_to_partner[str(erow["id"])] = synthetic_p
-
-                emp_ref_to_eng_id[local_emp_ref] = eng_id
-                if "id" in erow:
-                    emp_ref_to_eng_id[str(erow["id"])] = eng_id
-                raw_allowed = erow.get("allowed_tenant_ids")
-                allowed_list = (
-                    [self._prefixed_slug(t) for t in _as_str_list(raw_allowed)]
-                    if raw_allowed is not None and raw_allowed is not False
-                    else None
-                )
-                wd = _parse_utc(erow["write_date"]) if erow.get("write_date") else None
-                pending_engineers.append(
-                    (
-                        erow,
-                        eng_id,
-                        canonical_ext_ref,
-                        p_ref,
-                        shift_mins,
-                        cost.quantize(Decimal("0.01")),
-                        allowed_list,
-                        wd,
-                    )
-                )
-
+            # Scan ALL partners.jsonl rows (including is_company=False child contacts) FIRST
+            # so customer-tenant partners can never enter GL004 staff authority maps.
+            customer_partner_norms: set[str] = set()
             tenants: list[CanonicalTenant] = []
             tz_by_tenant: dict[str, str] = {}
             for prow in partner_rows:
                 pid_str = str(prow["id"])
                 comm_str = str(prow.get("commercial_partner_id") or pid_str)
+                raw_row_tid = prow.get("tenant_id") or prow.get("tenant_slug")
+                norm_pid = normalize_partner_ref(pid_str)
+                norm_comm = normalize_partner_ref(comm_str)
+                if norm_pid is not None:
+                    customer_partner_norms.add(norm_pid)
+                if norm_comm is not None:
+                    customer_partner_norms.add(norm_comm)
                 if not prow.get("is_company", False) or comm_str != pid_str:
                     continue
-                raw_tid = str(
-                    prow.get("tenant_id") or prow.get("tenant_slug") or f"tenant_arc_{pid_str}"
-                )
+                raw_tid = str(raw_row_tid or f"tenant_arc_{pid_str}")
                 tid = self._prefixed_slug(raw_tid)
                 if expected_tid is not None and tid != expected_tid:
                     raise ArchiveSecurityError(
@@ -448,6 +404,9 @@ class ArchiveBundleAdapter:
                     if prec.get("external_tenant_ref") not in (None, False, "")
                     else f"{tid}:{pid_str}"
                 )
+                norm_ext_t = normalize_partner_ref(ext_t_ref, tid)
+                if norm_ext_t is not None:
+                    customer_partner_norms.add(norm_ext_t)
                 tenants.append(
                     CanonicalTenant(
                         tenant_id=tid,
@@ -460,6 +419,94 @@ class ArchiveBundleAdapter:
                         holiday_dates=hols,
                         regulatory_profile=_as_str_list(prec.get("regulatory_profile")),
                         required_clearances=_as_str_list(prec.get("required_clearances")),
+                    )
+                )
+
+            pending_engineers: list[
+                tuple[
+                    dict[str, Any],
+                    str,
+                    str,
+                    str | None,
+                    int,
+                    Decimal,
+                    list[str] | None,
+                    datetime | None,
+                ]
+            ] = []
+            emp_ref_to_eng_id: dict[str, str] = {}
+            emp_ref_to_partner: dict[str, str] = {}
+            base_staff_partner_to_emp: dict[str, str] = {}
+            emp_studio_spec = (
+                control_employee_mapping.to_studio_mapping_spec()
+                if control_employee_mapping is not None
+                else None
+            )
+
+            for raw_erow in employee_rows:
+                erow = (
+                    StudioFieldMapper.apply_record_mapping(raw_erow, emp_studio_spec)
+                    if emp_studio_spec is not None
+                    else raw_erow
+                )
+                local_emp_ref = str(erow.get("external_engineer_ref") or erow["id"])
+                raw_eng_slug = str(erow.get("engineer_id") or f"eng_arc_{local_emp_ref}")
+                eng_id = self._prefixed_slug(raw_eng_slug)
+                canonical_ext_ref = (
+                    str(erow["external_engineer_ref"])
+                    if erow.get("external_engineer_ref") not in (None, False, "")
+                    else eng_id
+                )
+                cost = resolve_positive_hourly_cost(erow, self._default_cost)
+                is_active = erow.get("active", True) is not False
+                shift_mins = 0 if not is_active else int(erow.get("shift_minutes_free", 480))
+                raw_p = (
+                    raw_erow.get("partner_id")
+                    or raw_erow.get("user_partner_id")
+                    or raw_erow.get("work_contact_id")
+                )
+                p_ref: str | None = (
+                    str(raw_p[0])
+                    if isinstance(raw_p, (list, tuple)) and raw_p
+                    else (str(raw_p).strip() if raw_p not in (None, False, "") else None)
+                )
+                norm_p = normalize_partner_ref(p_ref)
+                is_customer_collision = norm_p is not None and norm_p in customer_partner_norms
+                if is_customer_collision:
+                    p_ref = None
+                    norm_p = None
+                elif norm_p is not None:
+                    base_staff_partner_to_emp[norm_p] = local_emp_ref
+                    emp_ref_to_partner[local_emp_ref] = norm_p
+                    if "id" in raw_erow:
+                        emp_ref_to_partner[str(raw_erow["id"])] = norm_p
+                else:
+                    synthetic_p = f"emp_partner:{local_emp_ref}"
+                    base_staff_partner_to_emp[synthetic_p] = local_emp_ref
+                    emp_ref_to_partner[local_emp_ref] = synthetic_p
+                    if "id" in raw_erow:
+                        emp_ref_to_partner[str(raw_erow["id"])] = synthetic_p
+
+                emp_ref_to_eng_id[local_emp_ref] = eng_id
+                if "id" in raw_erow:
+                    emp_ref_to_eng_id[str(raw_erow["id"])] = eng_id
+                raw_allowed = raw_erow.get("allowed_tenant_ids")
+                allowed_list = (
+                    [self._prefixed_slug(t) for t in _as_str_list(raw_allowed)]
+                    if raw_allowed is not None and raw_allowed is not False
+                    else None
+                )
+                wd = _parse_utc(raw_erow["write_date"]) if raw_erow.get("write_date") else None
+                pending_engineers.append(
+                    (
+                        erow,
+                        eng_id,
+                        canonical_ext_ref,
+                        p_ref,
+                        shift_mins,
+                        cost,
+                        allowed_list,
+                        wd,
                     )
                 )
 
@@ -574,12 +621,12 @@ class ArchiveBundleAdapter:
                     or wrow.get("source_model")
                     or "helpdesk.ticket"
                 )
-                src_model: WorkEventSourceModel = (
+                ev_src_model: WorkEventSourceModel = (
                     "project.task" if src_raw == "project.task" else "helpdesk.ticket"
                 )
                 wrec = StudioFieldMapper.apply_record_mapping(
                     wrow,
-                    effective_studio_mappings.get((tid, src_model)),
+                    effective_studio_mappings.get((tid, ev_src_model)),
                 )
                 ev_ref = str(wrec.get("external_event_ref") or wrec["id"])
                 agr_ref_opt = (
@@ -609,7 +656,7 @@ class ArchiveBundleAdapter:
                 we = CanonicalWorkEvent(
                     tenant_id=tid,
                     external_system="archive_bundle",
-                    external_source_model=src_model,
+                    external_source_model=ev_src_model,
                     external_event_ref=ev_ref,
                     external_agreement_ref=agr_ref_opt,
                     priority_level=prio,
@@ -620,7 +667,7 @@ class ArchiveBundleAdapter:
                     write_date=_parse_utc(wrec["write_date"]) if wrec.get("write_date") else None,
                 )
                 work_events.append(we)
-                event_lookup[(tid, src_model, ev_ref)] = we
+                event_lookup[(tid, ev_src_model, ev_ref)] = we
 
             timesheets: list[CanonicalTimesheetEntry] = []
             for trow in timesheet_rows:
@@ -640,7 +687,9 @@ class ArchiveBundleAdapter:
                     or trow.get("source_model")
                     or "helpdesk.ticket"
                 )
-                src_model = "project.task" if src_raw == "project.task" else "helpdesk.ticket"
+                ts_src_model: WorkEventSourceModel = (
+                    "project.task" if src_raw == "project.task" else "helpdesk.ticket"
+                )
                 ev_ref = str(trow.get("external_event_ref") or trow["event_ref"])
                 raw_emp = str(trow.get("employee_id") or trow.get("engineer_id"))
                 eng_slug = emp_ref_to_eng_id.get(raw_emp, self._prefixed_slug(raw_emp))
@@ -651,7 +700,7 @@ class ArchiveBundleAdapter:
                         external_timesheet_ref=str(
                             trow.get("external_timesheet_ref") or trow["id"]
                         ),
-                        external_source_model=src_model,
+                        external_source_model=ts_src_model,
                         external_event_ref=ev_ref,
                         engineer_id=eng_slug,
                         hours=hrs,
@@ -691,23 +740,42 @@ class ArchiveBundleAdapter:
                     else (parent_we.external_agreement_ref if parent_we else None)
                 )
 
+                # Per-tenant verified staff map (engineers + permitted COMMERCIAL_APPROVERs)
+                tenant_staff_map: dict[str, str] = dict(base_staff_partner_to_emp)
+                for appr in verified_staff_approvers or ():
+                    if (
+                        appr.staff_role != "COMMERCIAL_APPROVER"
+                        or appr.external_system != "archive_bundle"
+                    ):
+                        continue
+                    if appr.allowed_tenant_ids is not None and tid not in appr.allowed_tenant_ids:
+                        continue
+                    a_norm_p = normalize_partner_ref(appr.partner_ref)
+                    a_norm_c = normalize_partner_ref(appr.commercial_partner_ref)
+                    if (
+                        a_norm_p is None
+                        or a_norm_c is None
+                        or a_norm_p in customer_partner_norms
+                        or a_norm_c in customer_partner_norms
+                    ):
+                        continue
+                    tenant_staff_map.setdefault(a_norm_p, appr.engineer_id)
+
                 author_pid: str | None = None
                 claimed_emp = (
                     str(crow["author_employee_ref"])
                     if crow.get("author_employee_ref") not in (None, False, "")
                     else None
                 )
-                raw_author_id = (
-                    str(crow["author_id"])
-                    if crow.get("author_id") not in (None, False, "")
-                    else None
-                )
-                if claimed_emp is not None and claimed_emp in emp_ref_to_partner:
+                norm_author_id = normalize_partner_ref(crow.get("author_id"))
+                if norm_author_id is not None and norm_author_id in customer_partner_norms:
+                    author_pid = None
+                elif claimed_emp is not None and claimed_emp in emp_ref_to_partner:
                     expected_partner = emp_ref_to_partner[claimed_emp]
-                    if raw_author_id is None or raw_author_id == expected_partner:
+                    if norm_author_id is None or norm_author_id == expected_partner:
                         author_pid = expected_partner
-                elif raw_author_id is not None and raw_author_id in staff_partner_to_emp:
-                    author_pid = raw_author_id
+                elif norm_author_id is not None and norm_author_id in tenant_staff_map:
+                    author_pid = norm_author_id
 
                 svc_dt = (
                     parent_we.service_timestamp
@@ -723,7 +791,7 @@ class ArchiveBundleAdapter:
                     external_source_model=m_model,
                     raw_body_html=str(crow.get("body") or ""),
                     author_partner_ref=author_pid,
-                    internal_staff_partner_to_emp=staff_partner_to_emp,
+                    internal_staff_partner_to_emp=tenant_staff_map,
                     service_timestamp=svc_dt,
                     timezone_iana=tz_by_tenant.get(tid, "UTC"),
                     external_event_ref=ev_ref_opt,
@@ -787,6 +855,6 @@ class ArchiveBundleAdapter:
             timesheets=timesheets,
             clauses=clauses,
             chatter_notes=chatter_notes,
-            studio_mappings=in_zip_studio_mappings,
+            studio_mappings=persisted_studio_mappings,
             diagnostics=diagnostics,
         )

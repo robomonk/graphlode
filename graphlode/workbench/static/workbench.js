@@ -175,8 +175,81 @@
         window.location.reload();
         return;
       }
+
+      if (action === "agreement-terms-form") {
+        var tAgrSel = form.querySelector("[name='agreement_id']");
+        var tArchSel = form.querySelector("[name='archetype']");
+        var tCapInp = form.querySelector("[name='prepaid_hours_cap']");
+        var tMrrInp = form.querySelector("[name='monthly_mrr']");
+        var tEhrInp = form.querySelector("[name='target_ehr_floor']");
+        var tRcEl = form.querySelector("[name='rate_card_json']");
+        var tAgrId = tAgrSel ? tAgrSel.value : "";
+        var tPayload = {};
+        if (tArchSel && tArchSel.value.trim()) {
+          tPayload.archetype = tArchSel.value.trim();
+        }
+        if (tCapInp && tCapInp.value.trim()) {
+          tPayload.prepaid_hours_cap = tCapInp.value.trim();
+        }
+        if (tMrrInp && tMrrInp.value.trim()) {
+          tPayload.monthly_mrr = tMrrInp.value.trim();
+        }
+        if (tEhrInp && tEhrInp.value.trim()) {
+          tPayload.target_ehr_floor = tEhrInp.value.trim();
+        }
+        if (tRcEl && tRcEl.value.trim()) {
+          tPayload.rate_card_matrix = JSON.parse(tRcEl.value);
+        }
+        await apiRequest(
+          "PUT",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) +
+            "/agreements/" + encodeURIComponent(tAgrId) + "/terms",
+          tPayload
+        );
+        window.location.reload();
+        return;
+      }
     } catch (err) {
       setStatus(err && err.message ? err.message : "Operation failed", true);
+    }
+  });
+
+  document.addEventListener("change", function (ev) {
+    var sel = ev.target;
+    if (!sel || sel.tagName !== "SELECT" || sel.name !== "agreement_id") {
+      return;
+    }
+    var form = sel.closest && sel.closest("form[data-action='agreement-terms-form']");
+    if (!form) {
+      return;
+    }
+    var opt = sel.options[sel.selectedIndex];
+    if (!opt) {
+      return;
+    }
+    var archEl = form.querySelector("[name='archetype']");
+    var capEl = form.querySelector("[name='prepaid_hours_cap']");
+    var mrrEl = form.querySelector("[name='monthly_mrr']");
+    var ehrEl = form.querySelector("[name='target_ehr_floor']");
+    var rcEl = form.querySelector("[name='rate_card_json']");
+    if (archEl && opt.getAttribute("data-archetype")) {
+      archEl.value = opt.getAttribute("data-archetype");
+    }
+    if (capEl && opt.getAttribute("data-prepaid-cap") !== null) {
+      capEl.value = opt.getAttribute("data-prepaid-cap");
+    }
+    if (mrrEl && opt.getAttribute("data-mrr") !== null) {
+      mrrEl.value = opt.getAttribute("data-mrr");
+    }
+    if (ehrEl && opt.getAttribute("data-ehr-floor") !== null) {
+      ehrEl.value = opt.getAttribute("data-ehr-floor");
+    }
+    if (rcEl && opt.getAttribute("data-rate-card")) {
+      try {
+        rcEl.value = JSON.stringify(JSON.parse(opt.getAttribute("data-rate-card")), null, 2);
+      } catch (_e) {
+        rcEl.value = opt.getAttribute("data-rate-card");
+      }
     }
   });
 

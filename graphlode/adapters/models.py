@@ -2,12 +2,62 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from graphlode.sandbox.outbox import validate_tenant_slug
+
+StaffRole = Literal["ENGINEER", "COMMERCIAL_APPROVER"]
+ALLOWED_CONTROL_EMPLOYEE_FIELDS: frozenset[str] = frozenset(
+    {"loaded_hourly_cost", "hourly_cost", "skill_tags"}
+)
+_PARTNER_PREFIX_RE = re.compile(r"^(?:res\.partner|partner):", flags=re.IGNORECASE)
+
+
+def normalize_partner_ref(raw: Any, tenant_id: str | None = None) -> str | None:
+    """Mirror SQL graphlode.normalize_partner_ref(TEXT, TEXT) deterministically in Python."""
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        raw = raw[0]
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if tenant_id:
+        prefix = f"{tenant_id}:"
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+    cleaned = _PARTNER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned or None
+
+
+def resolve_positive_hourly_cost(
+    rec: dict[str, Any],
+    default_cost: Decimal,
+) -> Decimal:
+    """Resolve positive finite hourly cost from loaded_hourly_cost then hourly_cost."""
+    for field_name in ("loaded_hourly_cost", "hourly_cost"):
+        raw = rec.get(field_name)
+        if raw in (None, False, ""):
+            continue
+        try:
+            val = Decimal(str(raw))
+        except Exception as exc:
+            raise ValueError(f"Invalid decimal for {field_name}: {raw!r}") from exc
+        if not val.is_finite():
+            raise ValueError(f"Non-finite decimal for {field_name}: {raw!r}")
+        q_val = val.quantize(Decimal("0.01"))
+        if q_val > Decimal("0.00"):
+            return q_val
+    return default_cost.quantize(Decimal("0.01"))
+
 
 WorkCalendarCode = Literal["ANZ_MON_FRI", "UAE_MON_FRI_FRI_PRAYER", "KSA_SUN_THU"]
 AgreementArchetype = Literal["AYCE", "PREPAID_BLOCK", "RETAINER", "TM"]
@@ -248,6 +298,37 @@ class StudioMappingSpec(_StrictAdapterModel):
     defaults: dict[str, Any] = Field(default_factory=dict)
 
 
+class ControlEmployeeMappingSpec(_StrictAdapterModel):
+    """Control-plane-only non-security hr.employee field mapping (cost & skill_tags only)."""
+
+    field_aliases: dict[str, str] = Field(default_factory=dict)
+    value_maps: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    defaults: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _enforce_non_security_allowlist(self) -> ControlEmployeeMappingSpec:
+        for bucket_name, mapping in (
+            ("field_aliases", self.field_aliases),
+            ("value_maps", self.value_maps),
+            ("defaults", self.defaults),
+        ):
+            for key in mapping:
+                if key not in ALLOWED_CONTROL_EMPLOYEE_FIELDS:
+                    raise ValueError(
+                        f"ControlEmployeeMappingSpec.{bucket_name} forbids security/unsupported "
+                        f"target field {key!r}; allowed: {sorted(ALLOWED_CONTROL_EMPLOYEE_FIELDS)}"
+                    )
+        return self
+
+    def to_studio_mapping_spec(self) -> StudioMappingSpec:
+        return StudioMappingSpec(
+            source_model="hr.employee",
+            field_aliases=dict(self.field_aliases),
+            value_maps={k: dict(v) for k, v in self.value_maps.items()},
+            defaults=dict(self.defaults),
+        )
+
+
 class SyncCursorRecord(_StrictAdapterModel):
     """Per-tenant incremental sync cursor row stored in graphlode_ops.sync_cursors."""
 
@@ -304,6 +385,7 @@ class ArchiveIngestRequest(_StrictAdapterModel):
     sync_engineers: bool = True
     refresh_hourly_costs: bool = False
     unlink_after_ingest: bool = False
+    employee_mapping: ControlEmployeeMappingSpec | None = None
 
 
 class ArchiveIngestResponse(_StrictAdapterModel):
@@ -371,3 +453,114 @@ class SyncCursorsResponse(_StrictAdapterModel):
 
     tenant_id: str
     cursors: list[SyncCursorRecord] = Field(default_factory=list)
+
+
+class EngineerCostUpdateItem(_StrictAdapterModel):
+    """Single control-plane engineer loaded_hourly_cost (and optional skill_tags) update."""
+
+    engineer_id: str = Field(min_length=1, max_length=128)
+    loaded_hourly_cost: Decimal = Field(
+        gt=Decimal("0.00"),
+        le=Decimal("99999999.99"),
+        allow_inf_nan=False,
+    )
+    skill_tags: list[str] | None = None
+
+    @field_validator("engineer_id")
+    @classmethod
+    def _strip_eng_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("engineer_id must be non-empty")
+        return clean
+
+    @field_validator("loaded_hourly_cost")
+    @classmethod
+    def _quantize_cost(cls, value: Decimal) -> Decimal:
+        if not value.is_finite():
+            raise ValueError("loaded_hourly_cost must be finite")
+        q_val = value.quantize(Decimal("0.01"))
+        if q_val <= Decimal("0.00"):
+            raise ValueError("loaded_hourly_cost must be > 0.00 after 2-decimal quantization")
+        return q_val
+
+
+class EngineerCostBatchUpdateRequest(_StrictAdapterModel):
+    """PUT /rpc/v1/ingest/control/engineers/costs atomic batch request."""
+
+    items: list[EngineerCostUpdateItem] = Field(min_length=1, max_length=200)
+
+
+class EngineerCostBatchUpdateResponse(_StrictAdapterModel):
+    """PUT /rpc/v1/ingest/control/engineers/costs batch response."""
+
+    updated_count: int
+    updated_engineer_ids: list[str] = Field(default_factory=list)
+
+
+class StaffApproverRegistrationSpec(_StrictAdapterModel):
+    """Verified non-engineer MSP COMMERCIAL_APPROVER staff registration for GL004."""
+
+    approver_id: str = Field(min_length=1, max_length=128)
+    external_system: str = Field(default="archive_bundle", pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    partner_ref: str = Field(min_length=1, max_length=128)
+    commercial_partner_ref: str = Field(min_length=1, max_length=128)
+    allowed_tenant_ids: list[str] | None = None
+
+    @field_validator("approver_id")
+    @classmethod
+    def _clean_approver_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("approver_id must be non-empty")
+        return clean
+
+    @field_validator("partner_ref", "commercial_partner_ref")
+    @classmethod
+    def _clean_partner_ref(cls, value: str) -> str:
+        clean = value.strip()
+        if normalize_partner_ref(clean) is None:
+            raise ValueError("partner_ref and commercial_partner_ref must contain a non-empty ID")
+        return clean
+
+    @field_validator("allowed_tenant_ids")
+    @classmethod
+    def _validate_allowed_tids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return [validate_tenant_slug(t) for t in value]
+
+
+class StaffApproverBatchRequest(_StrictAdapterModel):
+    """PUT /rpc/v1/ingest/control/staff_approvers batch registration request."""
+
+    approvers: list[StaffApproverRegistrationSpec] = Field(min_length=1, max_length=200)
+
+
+class StaffApproverBatchResponse(_StrictAdapterModel):
+    """PUT /rpc/v1/ingest/control/staff_approvers response."""
+
+    registered_count: int
+    approver_ids: list[str] = Field(default_factory=list)
+
+
+class ControlStaffRosterItem(_StrictAdapterModel):
+    """Practice-wide capacity_allocations roster entry (ENGINEER or COMMERCIAL_APPROVER)."""
+
+    engineer_id: str
+    staff_role: StaffRole
+    external_system: str
+    external_engineer_ref: str
+    partner_ref: str | None = None
+    commercial_partner_ref: str | None = None
+    loaded_hourly_cost: Decimal
+    shift_minutes_free: int
+    held_clearances: list[str] = Field(default_factory=list)
+    skill_tags: list[str] = Field(default_factory=list)
+    allowed_tenant_ids: list[str] | None = None
+
+
+class ControlStaffRosterResponse(_StrictAdapterModel):
+    """GET /rpc/v1/ingest/control/staff response."""
+
+    items: list[ControlStaffRosterItem] = Field(default_factory=list)

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
+import psycopg
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
@@ -22,8 +23,14 @@ from graphlode.adapters.ingestion import (
 from graphlode.adapters.models import (
     ArchiveIngestRequest,
     ArchiveIngestResponse,
+    ControlStaffRosterResponse,
+    EngineerCostBatchUpdateRequest,
+    EngineerCostBatchUpdateResponse,
     OdooSyncRequest,
     OdooSyncResponse,
+    StaffApproverBatchRequest,
+    StaffApproverBatchResponse,
+    StaffRole,
     StudioMappingSpec,
     StudioMappingUpsertRequest,
     StudioMappingUpsertResponse,
@@ -82,6 +89,19 @@ def create_ingest_router(
                 staging_root=staging_root,
                 tenant_id=expected_tid,
             )
+            if request.employee_mapping is not None and not request.sync_engineers:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "employee_mapping requires sync_engineers=True"},
+                )
+            if request.employee_mapping is not None and not control_dsn:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": "GRAPHLODE_CONTROL_DSN is not configured for employee_mapping"
+                    },
+                )
+
             p_inst = pool() if callable(pool) else pool
             existing_mappings: dict[tuple[str, str], StudioMappingSpec] = {}
             with p_inst.connection() as conn:
@@ -98,11 +118,17 @@ def create_ingest_router(
                     for src_model, m_spec in t_map.items():
                         existing_mappings[(m_tid, src_model)] = m_spec
 
+            verified_approvers = coordinator.load_verified_staff_approvers(
+                target_tids=target_tids,
+                external_system="archive_bundle",
+            )
             bundle = archive_adapter.load_bundle(
                 verified_path,
                 staging_root=staging_root,
                 expected_tenant_id=expected_tid,
                 existing_studio_mappings=existing_mappings,
+                control_employee_mapping=request.employee_mapping,
+                verified_staff_approvers=verified_approvers,
             )
             if request.sync_engineers and bundle.engineers and not control_dsn:
                 return JSONResponse(
@@ -120,9 +146,9 @@ def create_ingest_router(
             return resp
         except GraphlodeConstraintError as exc:
             return constraint_error_json(exc)
-        except ArchiveSecurityError as exc:
+        except (ArchiveSecurityError, ValueError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
-        except AgreementWindowConflictError as exc:
+        except (AgreementWindowConflictError, psycopg.errors.UniqueViolation) as exc:
             return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @router.post("/odoo/sync", response_model=OdooSyncResponse)
@@ -144,9 +170,9 @@ def create_ingest_router(
             return coordinator.sync_from_external_odoo(odoo_adapter, request)
         except GraphlodeConstraintError as exc:
             return constraint_error_json(exc)
-        except OdooOriginSecurityError as exc:
+        except (OdooOriginSecurityError, ValueError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
-        except AgreementWindowConflictError as exc:
+        except (AgreementWindowConflictError, psycopg.errors.UniqueViolation) as exc:
             return JSONResponse(status_code=409, content={"detail": str(exc)})
         except (OdooPayloadTooLargeError, OdooRpcError) as exc:
             return JSONResponse(status_code=502, content={"detail": str(exc)})
@@ -157,6 +183,64 @@ def create_ingest_router(
     ) -> StudioMappingUpsertResponse | JSONResponse:
         try:
             return coordinator.upsert_studio_mapping(request)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @router.put("/control/engineers/costs", response_model=EngineerCostBatchUpdateResponse)
+    def put_control_engineer_costs(
+        request: EngineerCostBatchUpdateRequest,
+    ) -> EngineerCostBatchUpdateResponse | JSONResponse:
+        if not control_dsn:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "GRAPHLODE_CONTROL_DSN is not configured for control-plane staff"
+                },
+            )
+        try:
+            return coordinator.update_engineer_hourly_costs(request)
+        except LookupError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @router.put("/control/staff_approvers", response_model=StaffApproverBatchResponse)
+    def put_control_staff_approvers(
+        request: StaffApproverBatchRequest,
+    ) -> StaffApproverBatchResponse | JSONResponse:
+        if not control_dsn:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "GRAPHLODE_CONTROL_DSN is not configured for control-plane staff"
+                },
+            )
+        try:
+            return coordinator.register_staff_approvers(request)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except psycopg.errors.UniqueViolation as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @router.get("/control/staff", response_model=ControlStaffRosterResponse)
+    def get_control_staff(
+        staff_role: Annotated[StaffRole | None, Query()] = None,
+    ) -> ControlStaffRosterResponse | JSONResponse:
+        if not control_dsn:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "GRAPHLODE_CONTROL_DSN is not configured for control-plane staff"
+                },
+            )
+        try:
+            return coordinator.list_control_staff(staff_role=staff_role)
         except GraphlodeConstraintError as exc:
             return constraint_error_json(exc)
 

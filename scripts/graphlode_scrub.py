@@ -646,6 +646,102 @@ _PII_KEY_DENYLIST_RE = re.compile(
     r"caller|sponsor|owner|manager|approver|poc|lead|vip)(?:$|_)"
 )
 
+_DECLARED_ENUM_ORDINARY_OPS_NOUNS = frozenset(
+    {
+        "beacon",
+        "sensor",
+        "thermal",
+        "bay",
+        "gateway",
+        "bridge",
+        "relay",
+        "probe",
+        "signal",
+        "pulse",
+        "cluster",
+        "node",
+        "rack",
+        "blade",
+        "core",
+        "edge",
+        "grid",
+        "proxy",
+        "cache",
+        "queue",
+        "stream",
+        "tunnel",
+        "fiber",
+        "fibre",
+        "radio",
+        "optic",
+        "backup",
+        "mirror",
+        "power",
+        "cold",
+        "chiller",
+        "boiler",
+        "pump",
+        "valve",
+        "meter",
+        "gauge",
+        "panel",
+        "board",
+        "tray",
+        "shelf",
+        "slot",
+        "cage",
+        "room",
+        "hall",
+        "ward",
+        "clinic",
+        "store",
+        "kiosk",
+        "lane",
+        "ramp",
+        "gate",
+        "door",
+        "lift",
+        "alarm",
+        "alert",
+        "port",
+        "hub",
+        "link",
+        "mesh",
+        "dock",
+        "depot",
+        "plant",
+        "fleet",
+    }
+)
+_OPS_MAILBOX_SUFFIX_WORDS = frozenset({"desk", "support", "team", "ops"})
+_AR_HARAKAT_RE = re.compile(r"[\u064B-\u065F\u0670]")
+_CAMEL_SPLIT_RE = re.compile(
+    r"(?<=[a-z\u00DF-\u00FF])(?=[A-Z\u00C0-\u00DE])|(?<=[A-Z\u00C0-\u00DE])(?=[A-Z\u00C0-\u00DE][a-z\u00DF-\u00FF])"
+)
+_NON_LETTER_SPLIT_RE = re.compile(r"(?:[^\w]|[\d_])+", flags=re.UNICODE)
+_COMPACT_LETTER_STRIP_RE = re.compile(r"[^A-Za-z\u00C0-\u024F\u0600-\u06FF]+")
+
+
+def _normalize_auth_text(raw: str) -> str:
+    norm = normalize_bilingual_text(raw)
+    norm = norm.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
+    norm = _AR_HARAKAT_RE.sub("", norm)
+    return _HORIZ_SPACE_RE.sub(" ", norm).strip()
+
+
+def _split_boundary_tokens(raw: str) -> list[str]:
+    norm = _normalize_auth_text(_decode_non_markup_entities(raw.translate(_ZERO_WIDTH_TABLE)))
+    if not norm:
+        return []
+    camel_split = _CAMEL_SPLIT_RE.sub(" ", norm)
+    return [tok.casefold() for tok in _NON_LETTER_SPLIT_RE.split(camel_split) if tok]
+
+
+def _is_ops_mailbox_display_name(raw_name: str) -> bool:
+    words = [w.strip(".,،؛:&()[]{}\"'").casefold() for w in raw_name.split() if w.strip()]
+    return bool(words) and words[-1] in _OPS_MAILBOX_SUFFIX_WORDS
+
+
 _SAFE_OPERATIONAL_LITERALS = frozenset(
     {
         "0",
@@ -948,10 +1044,10 @@ _ROLE_TITLE_WORDS = frozenset(
 _EN_NAME_TOKEN_PAT = r"[A-Z](?:[a-z]*'[A-Z])?[a-z]{1,}(?:-[A-Z][a-z]{1,})?"
 _EN_NAME_LINE_RE = re.compile(rf"^{_EN_NAME_TOKEN_PAT}(?: +{_EN_NAME_TOKEN_PAT}){{0,3}}$")
 _EN_SIGNOFF_LINE_RE = re.compile(
-    r"(?i)^(?:kind\s+regards|best\s+regards|warm(?:est)?\s+regards|regards|best\s+wishes|"
-    r"all\s+the\s+best|best|sincerely|yours\s+(?:sincerely|faithfully|truly)|many\s+thanks|"
-    r"thanks(?:\s+again|\s+so\s+much|\s+a\s+lot)?|thank\s+you|cheers|respectfully|cordially)"
-    r"[,!.:-]*$|^(?:--|\u2014|\u2013|___+)$"
+    r"(?i)(?:^|[.!?]\s+)(?:kind\s+regards|best\s+regards|warm(?:est)?\s+regards|regards|"
+    r"best\s+wishes|all\s+the\s+best|best|sincerely|yours\s+(?:sincerely|faithfully|truly)|"
+    r"many\s+thanks|thanks(?:\s+again|\s+so\s+much|\s+a\s+lot)?|thank\s+you|cheers|"
+    r"respectfully|cordially)[,!.:-]*$|^(?:--|\u2014|\u2013|___+)$"
 )
 _AR_SIGNOFF_LINE_RE = re.compile(
     r"^(?:مع\s+تحيات|مع\s+خالص\s+التحية|مع\s+فائق\s+الاحترام|"
@@ -1184,6 +1280,12 @@ class _JumpBoxScrubber:
         self._partner_tokens: dict[str, dict[str, str]] = {}
         self._employee_tokens: dict[str, dict[str, str]] = {}
         self._harvested_substrings: set[str] = set()
+        self._auth_full_names: set[str] = set()
+        self._auth_compact_full_names: set[str] = set()
+        self._auth_exact_company_stems: set[str] = set()
+        self._auth_person_tokens: set[str] = set()
+        self._auth_distinctive_company_stems: set[str] = set()
+        self._auth_structured_identifiers: set[str] = set()
         self._structural_ref_map: dict[str, str] = {}
         self._mapped_studio_keys: set[tuple[str, str]] = set()
         self._mapped_studio_enum_values: dict[tuple[str, str], set[str]] = {}
@@ -1214,7 +1316,109 @@ class _JumpBoxScrubber:
             if len(v_clean) >= 3 and v_clean not in self._alias_map:
                 self._alias_map[v_clean] = replacement
 
-    def _register_person_name(self, raw_name: str, person_tok: str) -> None:
+    def _index_auth_structured_id(self, raw_id: str) -> None:
+        cleaned = raw_id.strip()
+        if not cleaned:
+            return
+        cf = cleaned.casefold()
+        if len(cf) >= 5:
+            self._auth_structured_identifiers.add(cf)
+        compact = _normalize_compact_id(cleaned).casefold()
+        if len(compact) >= 5:
+            self._auth_structured_identifiers.add(compact)
+
+    def _index_auth_person(self, raw_name: str) -> None:
+        norm = _normalize_auth_text(raw_name)
+        if not norm:
+            return
+        toks = _split_boundary_tokens(norm)
+        if len(toks) >= 2:
+            self._auth_full_names.add(" ".join(toks))
+            compact = "".join(toks)
+            if len(compact) >= 6:
+                self._auth_compact_full_names.add(compact)
+        for ptok in _extract_person_tokens(norm):
+            cf = ptok.casefold()
+            self._auth_person_tokens.add(cf)
+            if "'" in cf or "-" in cf:
+                no_sep = cf.replace("'", "").replace("-", "")
+                has_ar_no_sep = any(_is_arabic_letter(ord(c)) for c in no_sep)
+                if (
+                    len(no_sep) >= (3 if has_ar_no_sep else 4)
+                    and no_sep not in _STEM_STOPWORDS
+                    and no_sep not in _NAME_PARTICLE_STOPWORDS
+                ):
+                    self._auth_person_tokens.add(no_sep)
+                for sub in re.split(r"['-]+", cf):
+                    has_ar = any(_is_arabic_letter(ord(c)) for c in sub)
+                    if (
+                        len(sub) >= (3 if has_ar else 4)
+                        and sub not in _STEM_STOPWORDS
+                        and sub not in _NAME_PARTICLE_STOPWORDS
+                    ):
+                        self._auth_person_tokens.add(sub)
+            for sub in _split_boundary_tokens(ptok):
+                has_ar = any(_is_arabic_letter(ord(c)) for c in sub)
+                if (
+                    len(sub) >= (3 if has_ar else 4)
+                    and sub not in _STEM_STOPWORDS
+                    and sub not in _NAME_PARTICLE_STOPWORDS
+                ):
+                    self._auth_person_tokens.add(sub)
+
+    def _index_auth_company(self, raw_name: str) -> None:
+        norm = _normalize_auth_text(raw_name)
+        if not norm:
+            return
+        stems = _extract_company_stems(norm)
+        if not stems:
+            return
+        raw_words = [w for w in norm.split() if w]
+        is_literal_single_word = len(raw_words) == 1
+        for stem in stems:
+            s_norm = _normalize_auth_text(stem)
+            if not s_norm:
+                continue
+            self._auth_exact_company_stems.add(s_norm.casefold())
+            s_toks = _split_boundary_tokens(s_norm)
+            if len(s_toks) >= 2:
+                self._auth_full_names.add(" ".join(s_toks))
+                compact = "".join(s_toks)
+                if len(compact) >= 6:
+                    self._auth_compact_full_names.add(compact)
+            elif len(s_toks) == 1:
+                tok = s_toks[0]
+                has_ar = any(_is_arabic_letter(ord(c)) for c in tok)
+                if (
+                    len(tok) >= (3 if has_ar else 4)
+                    and tok not in _STEM_STOPWORDS
+                    and (is_literal_single_word or tok not in _DECLARED_ENUM_ORDINARY_OPS_NOUNS)
+                ):
+                    self._auth_distinctive_company_stems.add(tok)
+
+        shortest = _normalize_auth_text(stems[-1])
+        if shortest:
+            if "-" in shortest or "'" in shortest:
+                compact_sh = _COMPACT_LETTER_STRIP_RE.sub("", shortest).casefold()
+                if len(compact_sh) >= 6 and compact_sh not in _DECLARED_ENUM_ORDINARY_OPS_NOUNS:
+                    self._auth_compact_full_names.add(compact_sh)
+            for part in _split_boundary_tokens(shortest):
+                has_ar = any(_is_arabic_letter(ord(c)) for c in part)
+                if (
+                    len(part) >= (3 if has_ar else 4)
+                    and part not in _STEM_STOPWORDS
+                    and part not in _NAME_PARTICLE_STOPWORDS
+                    and (is_literal_single_word or part not in _DECLARED_ENUM_ORDINARY_OPS_NOUNS)
+                ):
+                    self._auth_distinctive_company_stems.add(part)
+
+    def _register_person_name(
+        self,
+        raw_name: str,
+        person_tok: str,
+        *,
+        authoritative: bool = False,
+    ) -> None:
         cleaned = raw_name.strip()
         if not cleaned:
             return
@@ -1222,14 +1426,24 @@ class _JumpBoxScrubber:
         self._add_alias(cleaned, person_tok)
         for ptok in _extract_person_tokens(cleaned):
             self._add_alias(ptok, person_tok)
+        if authoritative:
+            self._index_auth_person(cleaned)
 
-    def _register_company_name(self, raw_name: str, org_tok: str) -> None:
+    def _register_company_name(
+        self,
+        raw_name: str,
+        org_tok: str,
+        *,
+        authoritative: bool = False,
+    ) -> None:
         cleaned = raw_name.strip()
         if not cleaned:
             return
         self._record_token(org_tok, cleaned)
         for stem in _extract_company_stems(cleaned):
             self._add_alias(stem, org_tok)
+        if authoritative:
+            self._index_auth_company(cleaned)
 
     def _harvest_conversational_names(self, raw_text: str) -> None:
         if not raw_text:
@@ -1254,7 +1468,7 @@ class _JumpBoxScrubber:
             stripped_ln = line.strip()
             if not stripped_ln:
                 continue
-            if _EN_SIGNOFF_LINE_RE.fullmatch(stripped_ln):
+            if _EN_SIGNOFF_LINE_RE.search(stripped_ln):
                 for nxt in lines[idx + 1 : idx + 4]:
                     nxt_clean = nxt.strip()
                     if not nxt_clean:
@@ -1389,22 +1603,23 @@ class _JumpBoxScrubber:
             if is_comp:
                 name_tok = self._record_token(org_tok, raw_name)
                 email_tok = f"billing@{org_domain}" if prow.get("email") else ""
-                self._register_company_name(raw_name, org_tok)
+                self._register_company_name(raw_name, org_tok, authoritative=True)
             else:
                 c_hex = _hmac_token(self._salt, f"contact:{root_comm}:{pid}")
                 name_tok = self._record_token(f"CONTACT_{c_hex}", raw_name)
                 email_tok = f"contact-{c_hex.lower()}@{org_domain}" if prow.get("email") else ""
-                self._register_person_name(raw_name, name_tok)
+                self._register_person_name(raw_name, name_tok, authoritative=True)
 
             for comp_field in ("commercial_company_name", "parent_name"):
                 cval = str(prow.get(comp_field) or "").strip()
                 if cval:
-                    self._register_company_name(cval, org_tok)
+                    self._register_company_name(cval, org_tok, authoritative=True)
 
             raw_email = str(prow.get("email") or "").strip()
             if raw_email:
                 self._record_token(email_tok, raw_email)
                 self._add_alias(raw_email, email_tok)
+                self._index_auth_structured_id(raw_email)
 
             raw_phone = str(prow.get("phone") or "").strip()
             phone_tok = ""
@@ -1416,6 +1631,7 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_phone, phone_tok, track_substring=False)
                 self._add_alias(norm_ph, phone_tok, track_substring=False)
+                self._index_auth_structured_id(raw_phone)
 
             raw_mobile = str(prow.get("mobile") or "").strip()
             mobile_tok = ""
@@ -1427,6 +1643,7 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_mobile, mobile_tok, track_substring=False)
                 self._add_alias(norm_mob, mobile_tok, track_substring=False)
+                self._index_auth_structured_id(raw_mobile)
 
             raw_vat = str(prow.get("vat") or "").strip()
             vat_tok = ""
@@ -1438,6 +1655,7 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_vat, vat_tok, track_substring=False)
                 self._add_alias(norm_vat, vat_tok, track_substring=False)
+                self._index_auth_structured_id(raw_vat)
 
             raw_iban = str(prow.get("iban") or "").strip()
             iban_tok = ""
@@ -1449,6 +1667,7 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_iban, iban_tok, track_substring=False)
                 self._add_alias(norm_ib, iban_tok, track_substring=False)
+                self._index_auth_structured_id(raw_iban)
 
             tok_dict: dict[str, str] = {
                 "name": name_tok,
@@ -1474,7 +1693,7 @@ class _JumpBoxScrubber:
             e_hex = _hmac_token(self._salt, f"emp:{eid}")
             raw_name = str(erow.get("name") or "").strip()
             eng_tok = self._record_token(f"ENG_{e_hex}", raw_name)
-            self._register_person_name(raw_name, eng_tok)
+            self._register_person_name(raw_name, eng_tok, authoritative=True)
 
             raw_email = str(erow.get("email") or erow.get("work_email") or "").strip()
             email_tok = ""
@@ -1484,6 +1703,10 @@ class _JumpBoxScrubber:
                     raw_email,
                 )
                 self._add_alias(raw_email, email_tok)
+            for ef in ("email", "work_email"):
+                ev = str(erow.get(ef) or "").strip()
+                if ev:
+                    self._index_auth_structured_id(ev)
 
             raw_phone = str(erow.get("phone") or erow.get("work_phone") or "").strip()
             phone_tok = ""
@@ -1495,6 +1718,10 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_phone, phone_tok, track_substring=False)
                 self._add_alias(norm_ph, phone_tok, track_substring=False)
+            for pf in ("phone", "work_phone"):
+                pv = str(erow.get(pf) or "").strip()
+                if pv:
+                    self._index_auth_structured_id(pv)
 
             raw_mob = str(erow.get("mobile_phone") or "").strip()
             mob_tok = ""
@@ -1506,6 +1733,7 @@ class _JumpBoxScrubber:
                 )
                 self._add_alias(raw_mob, mob_tok, track_substring=False)
                 self._add_alias(norm_m, mob_tok, track_substring=False)
+                self._index_auth_structured_id(raw_mob)
 
             emp_dict: dict[str, str] = {
                 "name": eng_tok,
@@ -1581,7 +1809,11 @@ class _JumpBoxScrubber:
                 ptok = (
                     existing or f"CONTACT_{_hmac_token(self._salt, f'person:{a_name.casefold()}')}"
                 )
-                self._register_person_name(a_name, ptok)
+                self._register_person_name(
+                    a_name,
+                    ptok,
+                    authoritative=not _is_ops_mailbox_display_name(a_name),
+                )
             for hdr_field in ("email_from", "reply_to"):
                 hdr_val = str(crow.get(hdr_field) or "").strip()
                 if hdr_val:
@@ -1593,7 +1825,11 @@ class _JumpBoxScrubber:
                             ptok = existing or (
                                 f"CONTACT_{_hmac_token(self._salt, f'person:{dname.casefold()}')}"
                             )
-                            self._register_person_name(dname, ptok)
+                            self._register_person_name(
+                                dname,
+                                ptok,
+                                authoritative=not _is_ops_mailbox_display_name(dname),
+                            )
 
         for fname, rows in jsonl_rows_by_file.items():
             if fname == "studio_mappings.jsonl":
@@ -1682,6 +1918,155 @@ class _JumpBoxScrubber:
                 return True
         return self.scrub_free_text(val) != val
 
+    def _has_pii_regex_match(self, val: str) -> bool:
+        if not val:
+            return False
+        decoded = _decode_non_markup_entities(val.translate(_ZERO_WIDTH_TABLE))
+        scrubbed = self._scrub_text_core(
+            val,
+            apply_aliases=False,
+            protect_currency_and_clauses=False,
+            record_escrow=False,
+        )
+        return scrubbed != decoded
+
+    def _contains_authoritative_pii_for_declared_enum(self, val: str) -> bool:
+        if not val:
+            return False
+        decoded = _decode_non_markup_entities(val.translate(_ZERO_WIDTH_TABLE))
+        norm = _normalize_auth_text(decoded)
+        if not norm:
+            return False
+        norm_cf = norm.casefold()
+        if norm_cf in self._auth_exact_company_stems or norm_cf in self._auth_full_names:
+            return True
+
+        toks = _split_boundary_tokens(decoded)
+        for tok in toks:
+            if tok in self._auth_person_tokens or tok in self._auth_distinctive_company_stems:
+                return True
+
+        t_len = len(toks)
+        for n_sz in (2, 3, 4):
+            if t_len < n_sz:
+                continue
+            for idx in range(t_len - n_sz + 1):
+                span = toks[idx : idx + n_sz]
+                if " ".join(span) in self._auth_full_names:
+                    return True
+                if "".join(span) in self._auth_compact_full_names:
+                    return True
+
+        compact_letters = _COMPACT_LETTER_STRIP_RE.sub("", norm).casefold()
+        if len(compact_letters) >= 6:
+            for c_full in self._auth_compact_full_names:
+                if c_full in compact_letters:
+                    return True
+
+        compact_id = _normalize_compact_id(decoded).casefold()
+        for auth_id in self._auth_structured_identifiers:
+            if auth_id in norm_cf or (compact_id and auth_id in compact_id):
+                return True
+
+        return self._has_pii_regex_match(val)
+
+    def _scrub_studio_mapping_container(
+        self,
+        x_key: str,
+        value: Any,
+        *,
+        is_pii_key: bool,
+    ) -> Any:
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            if is_pii_key:
+                if self._is_closed_operational_scalar_str(value.strip()):
+                    return value
+                return self._mint_custom_token(x_key, value)
+            if self._contains_authoritative_pii_for_declared_enum(value):
+                return self._mint_custom_token(x_key, value)
+            return value
+        if isinstance(value, list):
+            return [
+                self._scrub_studio_mapping_container(x_key, it, is_pii_key=is_pii_key)
+                for it in value
+            ]
+        if isinstance(value, dict):
+            return {
+                str(k): self._scrub_studio_mapping_container(
+                    f"{x_key}_{k}",
+                    v,
+                    is_pii_key=is_pii_key or bool(_PII_KEY_DENYLIST_RE.search(str(k))),
+                )
+                for k, v in value.items()
+            }
+        return self._mint_custom_token(x_key, str(value))
+
+    def _scrub_studio_mapping_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        canonical_to_x: dict[str, str] = {}
+        f_aliases = record.get("field_aliases")
+        if isinstance(f_aliases, Mapping):
+            for raw_k, raw_v in f_aliases.items():
+                k_str = str(raw_k).strip()
+                v_str = str(raw_v).strip() if isinstance(raw_v, str) else ""
+                if k_str.startswith("x_") and v_str:
+                    canonical_to_x.setdefault(v_str, k_str)
+                elif v_str.startswith("x_") and k_str:
+                    canonical_to_x.setdefault(k_str, v_str)
+
+        for k, v in record.items():
+            if k == "value_maps" and isinstance(v, Mapping):
+                scrubbed_vmaps: dict[str, Any] = {}
+                for vm_key, vm_dict in v.items():
+                    vm_k_str = str(vm_key)
+                    if not isinstance(vm_dict, Mapping):
+                        scrubbed_vmaps[vm_k_str] = vm_dict
+                        continue
+                    x_key = (
+                        vm_k_str
+                        if vm_k_str.startswith("x_")
+                        else canonical_to_x.get(vm_k_str, vm_k_str)
+                    )
+                    is_pii_key = bool(_PII_KEY_DENYLIST_RE.search(x_key))
+                    new_map: dict[str, Any] = {}
+                    for raw_ek, raw_ev in vm_dict.items():
+                        ek_str = str(raw_ek)
+                        if is_pii_key or self._contains_authoritative_pii_for_declared_enum(ek_str):
+                            new_ek = self._mint_custom_token(x_key, ek_str)
+                        else:
+                            new_ek = ek_str
+                        if isinstance(raw_ev, str) and raw_ev == ek_str:
+                            new_ev: Any = new_ek
+                        else:
+                            new_ev = self._scrub_studio_mapping_container(
+                                x_key,
+                                raw_ev,
+                                is_pii_key=is_pii_key,
+                            )
+                        new_map[new_ek] = new_ev
+                    scrubbed_vmaps[vm_k_str] = new_map
+                out[k] = scrubbed_vmaps
+            elif k == "defaults" and isinstance(v, Mapping):
+                scrubbed_defs: dict[str, Any] = {}
+                for dk, dv in v.items():
+                    dk_str = str(dk)
+                    x_key = (
+                        dk_str if dk_str.startswith("x_") else canonical_to_x.get(dk_str, dk_str)
+                    )
+                    scrubbed_defs[dk_str] = self._scrub_studio_mapping_container(
+                        x_key,
+                        dv,
+                        is_pii_key=bool(_PII_KEY_DENYLIST_RE.search(x_key)),
+                    )
+                out[k] = scrubbed_defs
+            elif k not in _CANONICAL_FILE_KEYS["studio_mappings.jsonl"]:
+                out[k] = self._scrub_custom_field_value("studio_mappings.jsonl", k, v)
+            else:
+                out[k] = self._scrub_json_value(k, v)
+        return out
+
     def _is_closed_operational_scalar_str(self, s_val: str) -> bool:
         if not s_val:
             return True
@@ -1712,7 +2097,10 @@ class _JumpBoxScrubber:
                 return self._mint_custom_token(key, value)
             if isinstance(value, str):
                 allowed_enums = self._mapped_studio_enum_values.get((filename, key), set())
-                if value in allowed_enums and not self._contains_harvested_or_pii(value):
+                if (
+                    value in allowed_enums
+                    and not self._contains_authoritative_pii_for_declared_enum(value)
+                ):
                     return value
                 if self._is_closed_operational_scalar_str(value.strip()):
                     return value
@@ -1759,6 +2147,21 @@ class _JumpBoxScrubber:
         return self._mint_custom_token(key, value)
 
     def scrub_free_text(self, text: str) -> str:
+        return self._scrub_text_core(
+            text,
+            apply_aliases=True,
+            protect_currency_and_clauses=True,
+            record_escrow=True,
+        )
+
+    def _scrub_text_core(
+        self,
+        text: str,
+        *,
+        apply_aliases: bool,
+        protect_currency_and_clauses: bool,
+        record_escrow: bool,
+    ) -> str:
         if not text:
             return text
 
@@ -1774,7 +2177,8 @@ class _JumpBoxScrubber:
 
         def _mint_tok(token: str, raw_orig: str) -> str:
             nonlocal seq
-            self._record_token(token, raw_orig)
+            if record_escrow:
+                self._record_token(token, raw_orig)
             key = f"__GL_TOK_{self._nonce}_{seq}__"
             seq += 1
             sentinels[key] = token
@@ -1796,26 +2200,27 @@ class _JumpBoxScrubber:
         # Pre-pass: strip zero-width chars and decode non-markup HTML character references
         working = _decode_non_markup_entities(text.translate(_ZERO_WIDTH_TABLE))
 
-        # Step 1: Protect ISO-8601 dates/timestamps, bilingual clause headers, and currency amounts
+        # Step 1: Protect ISO-8601 dates/timestamps, and (for free text) clauses & currency amounts
         working = _ISO_DATE_OR_TS_RE.sub(lambda m: _mint_keep(m.group(0)), working)
-        working = _transform_non_sentinels(
-            working,
-            lambda chunk: _CLAUSE_KEEP_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda chunk: _CURRENCY_PREFIX_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda chunk: _CURRENCY_SUFFIX_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
-        )
+        if protect_currency_and_clauses:
+            working = _transform_non_sentinels(
+                working,
+                lambda chunk: _CLAUSE_KEEP_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
+            )
+            working = _transform_non_sentinels(
+                working,
+                lambda chunk: _CURRENCY_PREFIX_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
+            )
+            working = _transform_non_sentinels(
+                working,
+                lambda chunk: _CURRENCY_SUFFIX_RE.sub(lambda m: _mint_keep(m.group(0)), chunk),
+            )
 
         # Step 2: Scrub mailto:/tel: URIs and longest-first entity/contact/employee/ref aliases
         def _scrub_mailto(chunk: str) -> str:
             def _rep(m: re.Match[str]) -> str:
                 addr = urllib.parse.unquote(html.unescape(m.group(1))).strip()
-                mapped = self._alias_map.get(addr)
+                mapped = self._alias_map.get(addr) if apply_aliases else None
                 if mapped is None:
                     mapped = f"EMAIL_{_hmac_token(self._salt, f'email:{addr.casefold()}')}"
                 return f"mailto:{_mint_tok(mapped, addr)}"
@@ -1826,7 +2231,7 @@ class _JumpBoxScrubber:
             def _rep(m: re.Match[str]) -> str:
                 ph = m.group(1).strip()
                 norm_ph = _normalize_compact_id(ph)
-                mapped = self._alias_map.get(norm_ph) or (
+                mapped = (self._alias_map.get(norm_ph) if apply_aliases else None) or (
                     f"PHONE_{_hmac_token(self._salt, f'phone:{norm_ph}')}"
                 )
                 return f"tel:{_mint_tok(mapped, ph)}"
@@ -1836,14 +2241,16 @@ class _JumpBoxScrubber:
         working = _transform_non_sentinels(working, _scrub_mailto)
         working = _transform_non_sentinels(working, _scrub_tel)
 
-        def _apply_alias_pattern(pat: re.Pattern[str], tok: str, src_text: str) -> str:
-            def _sub_chunk(chunk: str) -> str:
-                return pat.sub(lambda m: _mint_tok(tok, m.group(0)), chunk)
+        if apply_aliases:
 
-            return _transform_non_sentinels(src_text, _sub_chunk)
+            def _apply_alias_pattern(pat: re.Pattern[str], tok: str, src_text: str) -> str:
+                def _sub_chunk(chunk: str) -> str:
+                    return pat.sub(lambda m: _mint_tok(tok, m.group(0)), chunk)
 
-        for pat, tok in self._compiled_aliases:
-            working = _apply_alias_pattern(pat, tok, working)
+                return _transform_non_sentinels(src_text, _sub_chunk)
+
+            for pat, tok in self._compiled_aliases:
+                working = _apply_alias_pattern(pat, tok, working)
 
         # Step 3: Arabic-Indic-normalized residual PII sweeps
         def _sweep_pattern(
@@ -1978,6 +2385,8 @@ class _JumpBoxScrubber:
         *,
         pdf_rewrite_map: Mapping[str, str],
     ) -> dict[str, Any]:
+        if filename == "studio_mappings.jsonl":
+            return self._scrub_studio_mapping_record(record)
         out: dict[str, Any] = {}
         rec_id = str(record.get("id", ""))
         p_toks = self._partner_tokens.get(rec_id) if filename == "partners.jsonl" else None

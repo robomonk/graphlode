@@ -1071,3 +1071,424 @@ def test_e2e_runtime_triage_sweep_over_world_gen_anz_rpc_and_gcc_archive_cohorts
                 "DELETE FROM graphlode.capacity_allocations "
                 "WHERE engineer_id LIKE 'rpc_eng_sim_%' OR engineer_id LIKE 'arc_eng_sim_%';"
             )
+
+
+def test_defect_2026_011_triage_queue_stage_defer_and_resolve_e2e(
+    db_endpoints: DbEndpoints,
+    tmp_path: Path,
+) -> None:
+    """DEFECT-2026-011: black-box P3/P4 staging RPC, defer_settlement=True, and resolve E2E."""
+    import uuid as _uuid
+
+    from fastapi.testclient import TestClient
+
+    from graphlode.sandbox.api import create_sandbox_app
+
+    token = "stage-v013-secret-token-0123456789abcdef"
+    hdrs = {"X-Graphlode-Internal-Token": token}
+    tid = f"t_stage_{_uuid.uuid4().hex[:8]}"
+    other_tid = f"t_other_{_uuid.uuid4().hex[:8]}"
+    eng_id = f"eng_stage_{_uuid.uuid4().hex[:8]}"
+    ev_p3 = _uuid.uuid4()
+    ev_p4 = _uuid.uuid4()
+    ev_no_ts = _uuid.uuid4()
+    ev_other = _uuid.uuid4()
+    agr_id = _uuid.uuid4()
+    other_agr_id = _uuid.uuid4()
+    clause_uid = _uuid.uuid4()
+
+    try:
+        with (
+            psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
+            cconn.cursor() as ccur,
+        ):
+            ccur.execute(
+                """
+                INSERT INTO graphlode.capacity_allocations (
+                    engineer_id, external_system, external_engineer_ref,
+                    held_clearances, skill_tags, shift_minutes_free, loaded_hourly_cost
+                ) VALUES (%s, 'archive_bundle', %s, ARRAY['DISP'], ARRAY['ad'], 480, 120.00);
+                """,
+                (eng_id, eng_id),
+            )
+
+        with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as conn, conn.cursor() as cur:
+            for cur_tid, cur_agr in ((tid, agr_id), (other_tid, other_agr_id)):
+                set_tenant(cur, cur_tid)
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.tenants (
+                        tenant_id, external_system, external_tenant_ref,
+                        currency_code, work_calendar_code, timezone_iana, required_clearances
+                    ) VALUES (
+                        %s, 'archive_bundle', %s, 'AUD',
+                        'ANZ_MON_FRI', 'Australia/Sydney', ARRAY['DISP']
+                    );
+                    """,
+                    (cur_tid, f"{cur_tid}:res.partner:1"),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.agreements (
+                        agreement_id, tenant_id, external_system, external_agreement_ref,
+                        archetype, valid_window, monthly_mrr, target_ehr_floor,
+                        prepaid_hours_cap, rate_card_matrix, ruleset_status,
+                        signed_off_by, signed_off_at
+                    ) VALUES (
+                        %s, %s, 'archive_bundle', 'AGR-STAGE-01',
+                        'TM', '[2026-01-01T00:00:00Z,2026-12-31T23:59:59Z)',
+                        0.00, 150.00, 0.00,
+                        '{"STANDARD":"245.00","AFTER_HOURS":"365.00"}'::jsonb,
+                        'SDM_SIGNED_OFF', 'sdm@msp', now()
+                    );
+                    """,
+                    (cur_agr, cur_tid),
+                )
+
+            set_tenant(cur, other_tid)
+            cur.execute(
+                """
+                INSERT INTO graphlode.work_events (
+                    event_id, tenant_id, agreement_id, external_system,
+                    external_source_model, external_event_ref, priority_level,
+                    service_timestamp, escalation_tier
+                ) VALUES (
+                    %s, %s, %s, 'archive_bundle', 'helpdesk.ticket', 'TKT-OTHER-1',
+                    'P3', '2026-06-16T02:00:00Z', 'L2'
+                );
+                """,
+                (ev_other, other_tid, other_agr_id),
+            )
+
+            set_tenant(cur, tid)
+            cur.execute(
+                """
+                INSERT INTO graphlode.domain_entities (
+                    entity_uid, tenant_id, external_system, external_entity_ref,
+                    entity_type, schema_version, canonical_payload, valid_window
+                ) VALUES (
+                    %s, %s, 'archive_bundle', 'AGR-STAGE-01:clause:A2',
+                    'contract_clause', '1.0.0',
+                    jsonb_build_object(
+                        'external_agreement_ref', 'AGR-STAGE-01',
+                        'clause_code', 'A2',
+                        'clause_category', 'scope_exclusion',
+                        'language', 'en',
+                        'sanitized_text',
+                        'Approved project changes billed at AUD 245.00 per hour (standard).',
+                        'rate_overrides', '{"STANDARD":"245.00"}'::jsonb
+                    ),
+                    '[2026-01-01T00:00:00Z,2026-12-31T23:59:59Z)'
+                );
+                """,
+                (clause_uid, tid),
+            )
+            cur.execute(
+                """
+                UPDATE graphlode.agreements
+                   SET signed_terms_sha256 = graphlode.compute_agreement_terms_sha256(%s, %s)
+                 WHERE tenant_id = %s AND agreement_id = %s;
+                """,
+                (tid, agr_id, tid, agr_id),
+            )
+            for ev_id, ref, prio in (
+                (ev_p3, "TKT-STAGE-P3", "P3"),
+                (ev_p4, "TKT-STAGE-P4", "P4"),
+                (ev_no_ts, "TKT-STAGE-NOTS", "P3"),
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.work_events (
+                        event_id, tenant_id, agreement_id, external_system,
+                        external_source_model, external_event_ref, priority_level,
+                        service_timestamp, escalation_tier
+                    ) VALUES (
+                        %s, %s, %s, 'archive_bundle', 'helpdesk.ticket', %s,
+                        %s, '2026-06-16T02:00:00Z', 'L2'
+                    );
+                    """,
+                    (ev_id, tid, agr_id, ref, prio),
+                )
+            for idx, ev_id in enumerate((ev_p3, ev_p4), start=1):
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.domain_entities (
+                        tenant_id, external_system, external_entity_ref,
+                        entity_type, schema_version, canonical_payload, valid_window
+                    ) VALUES (
+                        %s, 'archive_bundle', %s,
+                        'timesheet_entry', '1.0.0',
+                        jsonb_build_object(
+                            'event_id', %s::text,
+                            'engineer_id', %s::text,
+                            'hours', '2.00'
+                        ),
+                        '[2026-06-16T02:00:00Z,infinity)'
+                    );
+                    """,
+                    (tid, f"TS-STAGE-{idx}", str(ev_id), eng_id),
+                )
+            conn.commit()
+
+        app = create_sandbox_app(
+            app_dsn=db_endpoints.app_dsn,
+            control_dsn=db_endpoints.control_dsn,
+            runtime_dir=tmp_path,
+            internal_rpc_token=token,
+        )
+        with TestClient(app) as client:
+            # 1. Fail-closed auth & caller proposed_payload rejection (extra="forbid")
+            r_unauth = client.post(
+                "/rpc/v1/runtime/triage_queue/stage",
+                json={"tenant_id": tid, "event_ids": [str(ev_p3)], "reason": "harness"},
+            )
+            assert r_unauth.status_code == 401
+
+            r_forbid = client.post(
+                "/rpc/v1/runtime/triage_queue/stage",
+                headers=hdrs,
+                json={
+                    "tenant_id": tid,
+                    "event_ids": [str(ev_p3)],
+                    "reason": "harness",
+                    "proposed_payload": {"injected": True},
+                },
+            )
+            assert r_forbid.status_code == 422
+
+            # Blank or ASCII-control-char reason rejected by validator (422)
+            for bad_reason in ("   ", "bad\nreason"):
+                r_br = client.post(
+                    "/rpc/v1/runtime/triage_queue/stage",
+                    headers=hdrs,
+                    json={"tenant_id": tid, "event_ids": [str(ev_p3)], "reason": bad_reason},
+                )
+                assert r_br.status_code == 422
+
+            # 2. Cross-tenant UUID fails atomically with 404 and zero partial inserts
+            r_xten = client.post(
+                "/rpc/v1/runtime/triage_queue/stage",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_ids": [str(ev_p3), str(ev_other)], "reason": "x"},
+            )
+            assert r_xten.status_code == 404
+            r_q0 = client.get(
+                f"/rpc/v1/runtime/triage_queue?tenant_id={tid}&status=OPEN",
+                headers=hdrs,
+            )
+            assert r_q0.status_code == 200 and r_q0.json()["items"] == []
+
+            # 3. Stage P3 (UNSETTLED) + ev_no_ts (AWAITING_TIMESHEETS)
+            r_stage = client.post(
+                "/rpc/v1/runtime/triage_queue/stage",
+                headers=hdrs,
+                json={
+                    "tenant_id": tid,
+                    "event_ids": [str(ev_p3), str(ev_no_ts)],
+                    "reason": "blackbox_harness_stage",
+                },
+            )
+            assert r_stage.status_code == 200, r_stage.text
+            st_data = r_stage.json()
+            assert len(st_data["items"]) == 2
+            p3_item, nots_item = st_data["items"]
+            assert p3_item["event_id"] == str(ev_p3)
+            assert p3_item["status"] == "OPEN"
+            assert p3_item["created"] is True
+            triage_id_p3 = p3_item["triage_id"]
+            assert triage_id_p3 is not None
+            assert nots_item["event_id"] == str(ev_no_ts)
+            assert nots_item["triage_id"] is None
+            assert nots_item["status"] == "AWAITING_TIMESHEETS"
+            assert nots_item["created"] is False
+
+            # 4. Simulate candidate_dry_run_request on OPEN row; re-stage MUST NOT clobber
+            with (
+                psycopg.connect(db_endpoints.app_dsn, autocommit=False) as conn,
+                conn.cursor() as cur,
+            ):
+                set_tenant(cur, tid)
+                cur.execute(
+                    """
+                    UPDATE graphlode_ops.triage_queue
+                       SET proposed_payload = jsonb_set(
+                           proposed_payload,
+                           '{candidate_dry_run_request}',
+                           '{"sentinel":"keep_me"}'::jsonb
+                       )
+                     WHERE tenant_id = %s AND triage_id = %s;
+                    """,
+                    (tid, triage_id_p3),
+                )
+                conn.commit()
+
+            r_stage2 = client.post(
+                "/rpc/v1/runtime/triage_queue/stage",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_ids": [str(ev_p3)], "reason": "second_call"},
+            )
+            assert r_stage2.status_code == 200
+            assert r_stage2.json()["items"][0]["triage_id"] == triage_id_p3
+            assert r_stage2.json()["items"][0]["created"] is False
+
+            # Option 2: triage_event(defer_settlement=True) on P3 (non-clobber) & P4 (new)
+            r_def_p3 = client.post(
+                "/rpc/v1/runtime/triage_event",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_id": str(ev_p3), "defer_settlement": True},
+            )
+            assert r_def_p3.status_code == 200, r_def_p3.text
+            assert r_def_p3.json()["outcome"] == "ESCALATED_CHECK_REQUIRED"
+            assert r_def_p3.json()["triage_id"] == triage_id_p3
+
+            r_def_p4 = client.post(
+                "/rpc/v1/runtime/triage_event",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_id": str(ev_p4), "defer_settlement": True},
+            )
+            assert r_def_p4.status_code == 200, r_def_p4.text
+            assert r_def_p4.json()["outcome"] == "ESCALATED_CHECK_REQUIRED"
+            assert r_def_p4.json()["triage_id"] is not None
+
+            # Confirm candidate_dry_run_request was NEVER clobbered and ledger still has 0 rows
+            r_q1 = client.get(
+                f"/rpc/v1/runtime/triage_queue?tenant_id={tid}&status=OPEN",
+                headers=hdrs,
+            )
+            p3_qrow = next(it for it in r_q1.json()["items"] if it["triage_id"] == triage_id_p3)
+            assert p3_qrow["proposed_payload"]["candidate_dry_run_request"] == {
+                "sentinel": "keep_me"
+            }
+
+            # 5. Dry-run (commit=False) then settle via /triage_queue/{id}/resolve -> QBR pack
+            settlement_payload = {
+                "tenant_id": tid,
+                "commit": False,
+                "ledger_entries": [
+                    {
+                        "event_id": str(ev_p3),
+                        "agreement_id": str(agr_id),
+                        "engineer_id": eng_id,
+                        "bucket": "ENGINEER_CAPACITY_SOURCE",
+                        "credit_hours": "2.00",
+                        "debit_hours": "0.00",
+                        "economic_value": "0.00",
+                    },
+                    {
+                        "event_id": str(ev_p3),
+                        "agreement_id": str(agr_id),
+                        "engineer_id": eng_id,
+                        "bucket": "VARIATION_DRAFT_OR_APPROVED",
+                        "realization_class": "HARD_EXTERNAL_CASH",
+                        "debit_hours": "2.00",
+                        "credit_hours": "0.00",
+                        "economic_value": "490.00",
+                        "provenance_entity_uid": str(clause_uid),
+                    },
+                ],
+            }
+            r_dry = client.post("/rpc/v1/sandbox/dry_run", headers=hdrs, json=settlement_payload)
+            assert r_dry.status_code == 200 and r_dry.json()["valid"] is True
+
+            r_res = client.post(
+                f"/rpc/v1/runtime/triage_queue/{triage_id_p3}/resolve",
+                headers=hdrs,
+                json={
+                    "tenant_id": tid,
+                    "action": "APPROVE",
+                    "actor": "blackbox_harness",
+                    "notes": "Verified via dry_run",
+                    "settlement_request": settlement_payload,
+                },
+            )
+            assert r_res.status_code == 200, r_res.text
+            assert r_res.json()["status"] == "APPROVED"
+            assert r_res.json()["resolved_tx_batch_id"] is not None
+
+            # Verify QBR pack reports exact server-computed 490.00 and valid hash chain
+            r_qbr = client.get(
+                f"/rpc/v1/workbench/tenants/{tid}/qbr_pack.json"
+                "?period_start=2026-06-01T00:00:00Z&period_end=2026-07-01T00:00:00Z",
+                headers=hdrs,
+            )
+            assert r_qbr.status_code == 200, r_qbr.text
+            sc = r_qbr.json()["scorecard"]
+            assert Decimal(str(sc["column_a_hard_external_cash"])) == Decimal("490.00")
+            assert sc["chain_proof"]["valid"] is True
+            assert sc["chain_proof"]["checked_rows"] == 2
+
+            # Post-settlement re-stage & defer_settlement=True both report ALREADY_SETTLED cleanly
+            r_st_done = client.post(
+                "/rpc/v1/runtime/triage_queue/stage",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_ids": [str(ev_p3)], "reason": "post_settle"},
+            )
+            assert r_st_done.status_code == 200
+            assert r_st_done.json()["items"][0]["status"] == "ALREADY_SETTLED"
+            assert r_st_done.json()["items"][0]["triage_id"] is None
+            r_def_done = client.post(
+                "/rpc/v1/runtime/triage_event",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_id": str(ev_p3), "defer_settlement": True},
+            )
+            assert r_def_done.status_code == 200
+            assert r_def_done.json()["outcome"] == "ALREADY_SETTLED"
+
+            # Verify NEGATIVE_DRIFT under defer_settlement=True escalates without clobbering
+            with (
+                psycopg.connect(db_endpoints.app_dsn, autocommit=False) as conn,
+                conn.cursor() as cur,
+            ):
+                set_tenant(cur, tid)
+                cur.execute(
+                    """
+                    UPDATE graphlode.domain_entities
+                       SET tx_superseded_at = now()
+                     WHERE tenant_id = %s
+                       AND entity_type = 'timesheet_entry'
+                       AND canonical_payload->>'event_id' = %s;
+                    """,
+                    (tid, str(ev_p3)),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.domain_entities (
+                        tenant_id, external_system, external_entity_ref,
+                        entity_type, schema_version, canonical_payload, valid_window
+                    ) VALUES (
+                        %s, 'archive_bundle', 'TS-STAGE-NEG',
+                        'timesheet_entry', '1.0.0',
+                        jsonb_build_object(
+                            'event_id', %s::text,
+                            'engineer_id', %s::text,
+                            'hours', '1.00'
+                        ),
+                        '[2026-06-16T02:00:00Z,infinity)'
+                    );
+                    """,
+                    (tid, str(ev_p3), eng_id),
+                )
+                conn.commit()
+            r_def_neg = client.post(
+                "/rpc/v1/runtime/triage_event",
+                headers=hdrs,
+                json={"tenant_id": tid, "event_id": str(ev_p3), "defer_settlement": True},
+            )
+            assert r_def_neg.status_code == 200, r_def_neg.text
+            assert r_def_neg.json()["outcome"] == "ESCALATED_CHECK_REQUIRED"
+            assert r_def_neg.json()["triage_id"] is not None
+    finally:
+        with (
+            psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
+            cconn.cursor() as ccur,
+        ):
+            for t in (tid, other_tid):
+                ccur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (t,))
+        with (
+            psycopg.connect(db_endpoints.migrator_dsn, autocommit=True) as mconn,
+            mconn.cursor() as mcur,
+        ):
+            mcur.execute(
+                "DELETE FROM graphlode.capacity_allocations WHERE engineer_id = %s;",
+                (eng_id,),
+            )

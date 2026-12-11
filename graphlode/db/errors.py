@@ -111,9 +111,22 @@ class ClearanceMismatchError(GraphlodeConstraintError):
     )
 
     def _summary(self) -> str:
+        if self.detail.context.get("reason") == "non_engineer_staff_role_ineligible":
+            return (
+                "Assigned staff record is a non-engineer COMMERCIAL_APPROVER and is "
+                "ineligible as a conservation_ledger.engineer_id."
+            )
         if self.detail.context.get("tenant_visible") is False:
             return "Assigned engineer is excluded from this tenant's capacity allowlist."
         return "Assigned engineer does not hold every required security clearance for this tenant."
+
+    def _remediation(self) -> str:
+        if self.detail.context.get("reason") == "non_engineer_staff_role_ineligible":
+            return (
+                "Assign an active billable ENGINEER from graphlode.capacity_allocations "
+                "for ledger settlement entries."
+            )
+        return self.REMEDIATION_TEMPLATE
 
 
 class WaiverExpiredError(GraphlodeConstraintError):
@@ -127,9 +140,22 @@ class WaiverExpiredError(GraphlodeConstraintError):
     )
 
     def _summary(self) -> str:
+        if self.detail.context.get("reason") == "customer_tenant_partner_forbidden_in_staff_roster":
+            return (
+                "Customer-tenant partner or commercial_partner_id cannot be registered "
+                "in the internal MSP staff-authority roster."
+            )
         if self.detail.context.get("tx_superseded_at") is not None:
             return "Cited chatter waiver or promise has been superseded by a newer contract rule."
         return "Work event service_timestamp falls outside the cited waiver's valid_window."
+
+    def _remediation(self) -> str:
+        if self.detail.context.get("reason") == "customer_tenant_partner_forbidden_in_staff_roster":
+            return (
+                "Register only internal MSP staff partner_ref and MSP commercial_partner_ref "
+                "identifiers that do not belong to any customer tenant."
+            )
+        return self.REMEDIATION_TEMPLATE
 
 
 class EntitlementMismatchError(GraphlodeConstraintError):

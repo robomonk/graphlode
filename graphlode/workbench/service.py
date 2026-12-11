@@ -69,6 +69,8 @@ from graphlode.sandbox.undo import RuleUndoOrchestrator
 from graphlode.workbench.models import (
     AgreementSignOffRequest,
     AgreementSignOffResponse,
+    AgreementTermsUpdateRequest,
+    AgreementTermsUpdateResponse,
     BatchTriageResolveItemResult,
     BatchTriageResolveRequest,
     BatchTriageResolveResponse,
@@ -952,6 +954,169 @@ class WorkbenchService:
             signed_off_by=signed_by,
             signed_off_at=signed_at,
             signed_terms_sha256=signed_sha or None,
+            latency_us=elapsed_us,
+        )
+
+    def update_agreement_terms(
+        self,
+        tenant_id: str,
+        agreement_id: UUID,
+        request: AgreementTermsUpdateRequest,
+    ) -> AgreementTermsUpdateResponse:
+        t0 = time.perf_counter_ns()
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        p_inst, coord, _, _, _, _ = self._get_components()
+
+        sign_off_demoted = False
+        ext_ref = ""
+        final_arch: AgreementArchetype = "AYCE"
+        final_mrr = Decimal("0.00")
+        final_ehr = Decimal("1.00")
+        final_cap = Decimal("0.00")
+        final_rc: dict[str, Decimal] = {}
+        final_status: Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"] = "DRAFT_UNVERIFIED"
+        terms_changed = False
+        post_sha = ""
+
+        try:
+            with p_inst.connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    SELECT external_agreement_ref,
+                           archetype,
+                           monthly_mrr,
+                           target_ehr_floor,
+                           prepaid_hours_cap,
+                           rate_card_matrix,
+                           ruleset_status,
+                           COALESCE(
+                               NULLIF(pg_catalog.btrim(signed_terms_sha256), ''),
+                               graphlode.compute_agreement_terms_sha256(%s, agreement_id)
+                           ) AS prior_sha
+                      FROM graphlode.agreements
+                     WHERE tenant_id = %s AND agreement_id = %s
+                     FOR UPDATE;
+                    """,
+                    (tid, tid, agreement_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise LookupError(f"Agreement {str(agreement_id)!r} not found")
+
+                ext_ref = str(row[0])
+                cur_arch = cast(AgreementArchetype, str(row[1]))
+                cur_mrr = Decimal(str(row[2])).quantize(Decimal("0.01"))
+                cur_ehr = Decimal(str(row[3])).quantize(Decimal("0.01"))
+                cur_cap = Decimal(str(row[4])).quantize(Decimal("0.01"))
+                rc_raw = _decode_json_dict(row[5])
+                cur_rc = {
+                    str(k): Decimal(str(v)).quantize(Decimal("0.01")) for k, v in rc_raw.items()
+                }
+                was_signed_off = str(row[6]) == "SDM_SIGNED_OFF"
+                prior_sha = str(row[7]).strip() if row[7] is not None else ""
+
+                final_arch = request.archetype if request.archetype is not None else cur_arch
+                final_mrr = request.monthly_mrr if request.monthly_mrr is not None else cur_mrr
+                final_ehr = (
+                    request.target_ehr_floor if request.target_ehr_floor is not None else cur_ehr
+                )
+                final_cap = (
+                    request.prepaid_hours_cap if request.prepaid_hours_cap is not None else cur_cap
+                )
+                final_rc = (
+                    dict(request.rate_card_matrix)
+                    if request.rate_card_matrix is not None
+                    else cur_rc
+                )
+                rc_json = json.dumps(
+                    {k: f"{v:.2f}" for k, v in sorted(final_rc.items())},
+                    sort_keys=True,
+                )
+
+                cur.execute(
+                    """
+                    UPDATE graphlode.agreements
+                       SET archetype = %s,
+                           monthly_mrr = %s::numeric,
+                           target_ehr_floor = %s::numeric,
+                           prepaid_hours_cap = %s::numeric,
+                           rate_card_matrix = %s::jsonb
+                     WHERE tenant_id = %s AND agreement_id = %s;
+                    """,
+                    (final_arch, final_mrr, final_ehr, final_cap, rc_json, tid, agreement_id),
+                )
+                cur.execute(
+                    "SELECT graphlode.compute_agreement_terms_sha256(%s, %s);",
+                    (tid, agreement_id),
+                )
+                sha_row = cur.fetchone()
+                post_sha = str(sha_row[0]).strip() if sha_row and sha_row[0] is not None else ""
+                terms_changed = post_sha != prior_sha
+                final_status = "SDM_SIGNED_OFF" if was_signed_off else "DRAFT_UNVERIFIED"
+
+                if was_signed_off and terms_changed:
+                    cur.execute(
+                        """
+                        UPDATE graphlode.agreements
+                           SET ruleset_status = 'DRAFT_UNVERIFIED',
+                               signed_off_by = NULL,
+                               signed_off_at = NULL,
+                               signed_terms_sha256 = NULL
+                         WHERE tenant_id = %s AND agreement_id = %s;
+                        """,
+                        (tid, agreement_id),
+                    )
+                    sign_off_demoted = True
+                    final_status = "DRAFT_UNVERIFIED"
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        # Post-commit diagnostic merge (safe under pool_max_size=1)
+        if sign_off_demoted:
+            coord.merge_tenant_diagnostics(
+                tid,
+                [
+                    IngestionDiagnostic(
+                        code="agreement_sign_off_demoted",
+                        message=(
+                            f"Agreement {ext_ref} commercial terms modified on Screen B; "
+                            "SDM re-sign-off required."
+                        ),
+                        tenant_id=tid,
+                        external_record_ref=ext_ref,
+                    )
+                ],
+            )
+
+        elapsed_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+        return AgreementTermsUpdateResponse(
+            tenant_id=tid,
+            agreement_id=agreement_id,
+            external_agreement_ref=ext_ref,
+            archetype=final_arch,
+            monthly_mrr=final_mrr,
+            target_ehr_floor=final_ehr,
+            prepaid_hours_cap=final_cap,
+            rate_card_matrix=final_rc,
+            ruleset_status=final_status,
+            terms_changed=terms_changed,
+            sign_off_demoted=sign_off_demoted,
+            current_terms_sha256=post_sha,
             latency_us=elapsed_us,
         )
 

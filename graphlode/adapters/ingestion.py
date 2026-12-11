@@ -26,17 +26,25 @@ from graphlode.adapters.models import (
     CanonicalIngestionBundle,
     CanonicalTimesheetEntry,
     CanonicalWorkEvent,
+    ControlStaffRosterItem,
+    ControlStaffRosterResponse,
+    EngineerCostBatchUpdateRequest,
+    EngineerCostBatchUpdateResponse,
     IngestionDiagnostic,
     OdooSyncRequest,
     OdooSyncResponse,
+    StaffApproverBatchRequest,
+    StaffApproverBatchResponse,
+    StaffRole,
     StudioMappingUpsertRequest,
     StudioMappingUpsertResponse,
     SyncCursorRecord,
     SyncCursorsResponse,
+    normalize_partner_ref,
 )
 from graphlode.adapters.odoo_rpc import ExternalOdooAdapter
 from graphlode.adapters.studio_mapper import load_tenant_mappings
-from graphlode.db.errors import map_psycopg_error
+from graphlode.db.errors import ConstraintDetail, WaiverExpiredError, map_psycopg_error
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
@@ -207,12 +215,44 @@ class IngestionCoordinator:
                         for eng in batch:
                             cur.execute(
                                 """
+                                SELECT engineer_id, staff_role
+                                  FROM graphlode.capacity_allocations
+                                 WHERE engineer_id = %s
+                                    OR (external_system = %s AND external_engineer_ref = %s)
+                                    OR (
+                                        %s::text IS NOT NULL
+                                        AND external_system = %s
+                                        AND graphlode.normalize_partner_ref(partner_ref, NULL)
+                                            = graphlode.normalize_partner_ref(%s::text, NULL)
+                                    )
+                                 FOR UPDATE;
+                                """,
+                                (
+                                    eng.engineer_id,
+                                    eng.external_system,
+                                    eng.external_engineer_ref,
+                                    eng.partner_ref,
+                                    eng.external_system,
+                                    eng.partner_ref,
+                                ),
+                            )
+                            for ex_id, ex_role in cur.fetchall():
+                                if str(ex_role) != "ENGINEER":
+                                    conn.rollback()
+                                    raise ValueError(
+                                        f"Engineer {eng.engineer_id!r} collides with existing "
+                                        f"COMMERCIAL_APPROVER {ex_id!r}"
+                                    )
+                            cur.execute(
+                                """
                                 INSERT INTO graphlode.capacity_allocations (
                                     engineer_id, external_system, external_engineer_ref,
+                                    staff_role, partner_ref,
                                     held_clearances, skill_tags, shift_minutes_free,
                                     loaded_hourly_cost, allowed_tenant_ids
                                 ) VALUES (
                                     %s, %s, %s,
+                                    'ENGINEER', %s,
                                     %s::text[], %s::text[], %s,
                                     %s::numeric, %s::text[]
                                 )
@@ -220,6 +260,10 @@ class IngestionCoordinator:
                                 SET held_clearances = EXCLUDED.held_clearances,
                                     skill_tags = EXCLUDED.skill_tags,
                                     shift_minutes_free = EXCLUDED.shift_minutes_free,
+                                    partner_ref = COALESCE(
+                                        EXCLUDED.partner_ref,
+                                        graphlode.capacity_allocations.partner_ref
+                                    ),
                                     loaded_hourly_cost = CASE
                                         WHEN %s THEN EXCLUDED.loaded_hourly_cost
                                         ELSE graphlode.capacity_allocations.loaded_hourly_cost
@@ -248,6 +292,7 @@ class IngestionCoordinator:
                                     eng.engineer_id,
                                     eng.external_system,
                                     eng.external_engineer_ref,
+                                    eng.partner_ref,
                                     eng.held_clearances,
                                     eng.skill_tags,
                                     eng.shift_minutes_free,
@@ -264,6 +309,303 @@ class IngestionCoordinator:
                 raise mapped from exc
             raise
         return synced
+
+    def update_engineer_hourly_costs(
+        self,
+        request: EngineerCostBatchUpdateRequest,
+    ) -> EngineerCostBatchUpdateResponse:
+        if not self._control_dsn:
+            raise RuntimeError("control_dsn is required to update engineer hourly costs")
+        updated_ids: list[str] = []
+        try:
+            with (
+                psycopg.connect(self._control_dsn, autocommit=False) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                for item in request.items:
+                    cur.execute(
+                        """
+                        SELECT staff_role
+                          FROM graphlode.capacity_allocations
+                         WHERE engineer_id = %s
+                         FOR UPDATE;
+                        """,
+                        (item.engineer_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        raise LookupError(f"Engineer {item.engineer_id!r} not found")
+                    if str(row[0]) != "ENGINEER":
+                        conn.rollback()
+                        raise ValueError(
+                            f"Staff record {item.engineer_id!r} has staff_role={row[0]!r}; "
+                            "only ENGINEER rows support loaded_hourly_cost updates"
+                        )
+                    if item.skill_tags is not None:
+                        cur.execute(
+                            """
+                            UPDATE graphlode.capacity_allocations
+                               SET loaded_hourly_cost = %s::numeric,
+                                   skill_tags = %s::text[]
+                             WHERE engineer_id = %s;
+                            """,
+                            (item.loaded_hourly_cost, item.skill_tags, item.engineer_id),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE graphlode.capacity_allocations
+                               SET loaded_hourly_cost = %s::numeric
+                             WHERE engineer_id = %s;
+                            """,
+                            (item.loaded_hourly_cost, item.engineer_id),
+                        )
+                    updated_ids.append(item.engineer_id)
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return EngineerCostBatchUpdateResponse(
+            updated_count=len(updated_ids),
+            updated_engineer_ids=updated_ids,
+        )
+
+    def register_staff_approvers(
+        self,
+        request: StaffApproverBatchRequest,
+    ) -> StaffApproverBatchResponse:
+        if not self._control_dsn:
+            raise RuntimeError("control_dsn is required to register staff approvers")
+
+        # Pre-check customer tenants via graphlode_app pool (list_tenant_directory ACL)
+        customer_refs_by_sys: dict[str, set[str]] = {}
+        with self._get_pool().connection() as app_conn, app_conn.cursor() as app_cur:
+            app_cur.execute("SET LOCAL statement_timeout = '2s';")
+            app_cur.execute(
+                "SELECT tenant_id, external_system, external_tenant_ref "
+                "FROM graphlode_ops.list_tenant_directory();"
+            )
+            for t_id, ext_sys, ext_ref in app_cur.fetchall():
+                sys_str = str(ext_sys)
+                refs = customer_refs_by_sys.setdefault(sys_str, set())
+                n1 = normalize_partner_ref(ext_ref, str(t_id))
+                n2 = normalize_partner_ref(ext_ref, None)
+                if n1 is not None:
+                    refs.add(n1)
+                if n2 is not None:
+                    refs.add(n2)
+            app_conn.rollback()
+
+        for appr in request.approvers:
+            sys_refs = customer_refs_by_sys.get(appr.external_system, set())
+            np = normalize_partner_ref(appr.partner_ref)
+            nc = normalize_partner_ref(appr.commercial_partner_ref)
+            if (np is not None and np in sys_refs) or (nc is not None and nc in sys_refs):
+                raise WaiverExpiredError(
+                    ConstraintDetail(
+                        code="GL004",
+                        error="WaiverExpiredError",
+                        tenant_id=None,
+                        tx_batch_id=None,
+                        context={
+                            "engineer_id": appr.approver_id,
+                            "staff_role": "COMMERCIAL_APPROVER",
+                            "external_system": appr.external_system,
+                            "partner_ref": appr.partner_ref,
+                            "commercial_partner_ref": appr.commercial_partner_ref,
+                            "reason": "customer_tenant_partner_forbidden_in_staff_roster",
+                        },
+                    )
+                )
+
+        registered_ids: list[str] = []
+        try:
+            with (
+                psycopg.connect(self._control_dsn, autocommit=False) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                for appr in request.approvers:
+                    ext_ref = f"approver:{appr.approver_id}"
+                    cur.execute(
+                        """
+                        SELECT engineer_id, staff_role
+                          FROM graphlode.capacity_allocations
+                         WHERE engineer_id = %s
+                            OR (external_system = %s AND external_engineer_ref = %s)
+                         FOR UPDATE;
+                        """,
+                        (appr.approver_id, appr.external_system, ext_ref),
+                    )
+                    for ex_id, ex_role in cur.fetchall():
+                        if str(ex_role) != "COMMERCIAL_APPROVER":
+                            conn.rollback()
+                            raise ValueError(
+                                f"Approver {appr.approver_id!r} collides with existing "
+                                f"ENGINEER {ex_id!r}"
+                            )
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.capacity_allocations (
+                            engineer_id, external_system, external_engineer_ref,
+                            staff_role, partner_ref, commercial_partner_ref,
+                            held_clearances, skill_tags, shift_minutes_free,
+                            loaded_hourly_cost, allowed_tenant_ids
+                        ) VALUES (
+                            %s, %s, %s,
+                            'COMMERCIAL_APPROVER', %s, %s,
+                            '{}'::text[], '{}'::text[], 0,
+                            1.00::numeric, %s::text[]
+                        )
+                        ON CONFLICT (external_system, external_engineer_ref) DO UPDATE
+                        SET partner_ref = EXCLUDED.partner_ref,
+                            commercial_partner_ref = EXCLUDED.commercial_partner_ref,
+                            allowed_tenant_ids = EXCLUDED.allowed_tenant_ids;
+                        """,
+                        (
+                            appr.approver_id,
+                            appr.external_system,
+                            ext_ref,
+                            appr.partner_ref,
+                            appr.commercial_partner_ref,
+                            appr.allowed_tenant_ids,
+                        ),
+                    )
+                    registered_ids.append(appr.approver_id)
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return StaffApproverBatchResponse(
+            registered_count=len(registered_ids),
+            approver_ids=registered_ids,
+        )
+
+    def list_control_staff(
+        self,
+        *,
+        staff_role: StaffRole | None = None,
+    ) -> ControlStaffRosterResponse:
+        if not self._control_dsn:
+            raise RuntimeError("control_dsn is required to read control staff roster")
+        try:
+            with (
+                psycopg.connect(self._control_dsn, autocommit=False) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                if staff_role is not None:
+                    cur.execute(
+                        """
+                        SELECT engineer_id, staff_role, external_system, external_engineer_ref,
+                               partner_ref, commercial_partner_ref, loaded_hourly_cost,
+                               shift_minutes_free, held_clearances, skill_tags, allowed_tenant_ids
+                          FROM graphlode.capacity_allocations
+                         WHERE staff_role = %s
+                         ORDER BY staff_role ASC, engineer_id ASC;
+                        """,
+                        (staff_role,),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT engineer_id, staff_role, external_system, external_engineer_ref,
+                               partner_ref, commercial_partner_ref, loaded_hourly_cost,
+                               shift_minutes_free, held_clearances, skill_tags, allowed_tenant_ids
+                          FROM graphlode.capacity_allocations
+                         ORDER BY staff_role ASC, engineer_id ASC;
+                        """
+                    )
+                rows = cur.fetchall()
+                conn.rollback()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return ControlStaffRosterResponse(
+            items=[
+                ControlStaffRosterItem(
+                    engineer_id=str(r[0]),
+                    staff_role="COMMERCIAL_APPROVER"
+                    if str(r[1]) == "COMMERCIAL_APPROVER"
+                    else "ENGINEER",
+                    external_system=str(r[2]),
+                    external_engineer_ref=str(r[3]),
+                    partner_ref=str(r[4]) if r[4] is not None else None,
+                    commercial_partner_ref=str(r[5]) if r[5] is not None else None,
+                    loaded_hourly_cost=Decimal(str(r[6])).quantize(Decimal("0.01")),
+                    shift_minutes_free=int(r[7]),
+                    held_clearances=[str(x) for x in (r[8] or [])],
+                    skill_tags=[str(x) for x in (r[9] or [])],
+                    allowed_tenant_ids=[str(x) for x in r[10]] if r[10] is not None else None,
+                )
+                for r in rows
+            ]
+        )
+
+    def load_verified_staff_approvers(
+        self,
+        *,
+        target_tids: Sequence[str] | None = None,
+        external_system: str | None = None,
+    ) -> list[ControlStaffRosterItem]:
+        """Load persisted COMMERCIAL_APPROVER rows via control_dsn or tenant-scoped fallback."""
+        if self._control_dsn:
+            all_approvers = self.list_control_staff(staff_role="COMMERCIAL_APPROVER").items
+            if external_system is not None:
+                return [a for a in all_approvers if a.external_system == external_system]
+            return all_approvers
+
+        by_id: dict[str, ControlStaffRosterItem] = {}
+        for tid in target_tids or ():
+            clean_tid = validate_tenant_slug(tid)
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (clean_tid,),
+                )
+                cur.execute(
+                    """
+                    SELECT engineer_id, staff_role, external_system, external_engineer_ref,
+                           partner_ref, commercial_partner_ref, loaded_hourly_cost,
+                           shift_minutes_free, held_clearances, skill_tags, allowed_tenant_ids
+                      FROM graphlode.capacity_allocations
+                     WHERE staff_role = 'COMMERCIAL_APPROVER'
+                       AND (%s::text IS NULL OR external_system = %s::text)
+                     ORDER BY engineer_id ASC;
+                    """,
+                    (external_system, external_system),
+                )
+                for r in cur.fetchall():
+                    eid = str(r[0])
+                    if eid not in by_id:
+                        by_id[eid] = ControlStaffRosterItem(
+                            engineer_id=eid,
+                            staff_role="COMMERCIAL_APPROVER",
+                            external_system=str(r[2]),
+                            external_engineer_ref=str(r[3]),
+                            partner_ref=str(r[4]) if r[4] is not None else None,
+                            commercial_partner_ref=str(r[5]) if r[5] is not None else None,
+                            loaded_hourly_cost=Decimal(str(r[6])).quantize(Decimal("0.01")),
+                            shift_minutes_free=int(r[7]),
+                            held_clearances=[str(x) for x in (r[8] or [])],
+                            skill_tags=[str(x) for x in (r[9] or [])],
+                            allowed_tenant_ids=(
+                                [str(x) for x in r[10]] if r[10] is not None else None
+                            ),
+                        )
+                conn.rollback()
+        return list(by_id.values())
 
     def _begin_tenant_tx(self, cur: psycopg.Cursor[Any], tenant_id: str) -> None:
         cur.execute("SET LOCAL lock_timeout = '250ms';")
@@ -562,7 +904,15 @@ class IngestionCoordinator:
         request: StudioMappingUpsertRequest,
     ) -> StudioMappingUpsertResponse:
         tid = validate_tenant_slug(request.tenant_id)
-        payload = request.mapping.model_dump(mode="json")
+        src_model = request.mapping.source_model.strip()
+        if src_model.casefold() == "hr.employee":
+            raise ValueError(
+                "hr.employee mappings are practice-wide and forbidden on tenant-scoped "
+                "studio_mapping endpoints; use control-plane employee_mapping or "
+                "/rpc/v1/ingest/control/engineers/costs instead"
+            )
+        normalized_mapping = request.mapping.model_copy(update={"source_model": src_model})
+        payload = normalized_mapping.model_dump(mode="json")
         try:
             with self._get_pool().connection() as conn:
                 with conn.cursor() as cur:
@@ -571,7 +921,7 @@ class IngestionCoordinator:
                         cur,
                         tenant_id=tid,
                         external_system="graphlode_local",
-                        external_entity_ref=request.mapping.source_model,
+                        external_entity_ref=src_model,
                         entity_type="x_studio_mapping",
                         payload=payload,
                         valid_from_iso="-infinity",
@@ -588,7 +938,7 @@ class IngestionCoordinator:
 
         return StudioMappingUpsertResponse(
             tenant_id=tid,
-            source_model=request.mapping.source_model,
+            source_model=src_model,
             entity_uid=uid,
             superseded_entity_uid=sup_uid,
             unchanged=unchanged,
@@ -859,9 +1209,29 @@ class IngestionCoordinator:
             for n in bundle.chatter_notes
         ]
 
+        # Pre-check bundle engineers' partner_ref against bundle tenants before sync_engineers
+        bundle_tenant_refs_by_sys: dict[str, set[str]] = {}
+        for t_obj in bundle.tenants:
+            t_refs = bundle_tenant_refs_by_sys.setdefault(t_obj.external_system, set())
+            n1 = normalize_partner_ref(t_obj.external_tenant_ref, t_obj.tenant_id)
+            n2 = normalize_partner_ref(t_obj.external_tenant_ref, None)
+            if n1 is not None:
+                t_refs.add(n1)
+            if n2 is not None:
+                t_refs.add(n2)
+        sanitized_engineers: list[CanonicalEngineer] = []
+        for eng_obj in bundle.engineers:
+            eng_np = normalize_partner_ref(eng_obj.partner_ref)
+            if eng_np is not None and eng_np in bundle_tenant_refs_by_sys.get(
+                eng_obj.external_system, set()
+            ):
+                sanitized_engineers.append(eng_obj.model_copy(update={"partner_ref": None}))
+            else:
+                sanitized_engineers.append(eng_obj)
+
         eng_count = (
-            self.sync_engineers(bundle.engineers, refresh_hourly_costs=refresh_hourly_costs)
-            if (sync_engineers and bundle.engineers)
+            self.sync_engineers(sanitized_engineers, refresh_hourly_costs=refresh_hourly_costs)
+            if (sync_engineers and sanitized_engineers)
             else 0
         )
 
@@ -970,13 +1340,18 @@ class IngestionCoordinator:
                                 )
                                 tenants_synced += 1
                             for m_spec in t_maps:
+                                clean_model = m_spec.source_model.strip()
+                                if clean_model.casefold() == "hr.employee":
+                                    continue
                                 self._upsert_domain_entity(
                                     cur,
                                     tenant_id=tid,
                                     external_system="graphlode_local",
-                                    external_entity_ref=m_spec.source_model,
+                                    external_entity_ref=clean_model,
                                     entity_type="x_studio_mapping",
-                                    payload=m_spec.model_dump(mode="json"),
+                                    payload=m_spec.model_copy(
+                                        update={"source_model": clean_model}
+                                    ).model_dump(mode="json"),
                                     valid_from_iso="-infinity",
                                     valid_to_iso="infinity",
                                     valid_window_str="[-infinity,infinity)",
@@ -1656,7 +2031,8 @@ class IngestionCoordinator:
         ev_id, agr_id = ev_row[0], ev_row[1]
 
         cur.execute(
-            "SELECT 1 FROM graphlode.capacity_allocations WHERE engineer_id = %s;",
+            "SELECT 1 FROM graphlode.capacity_allocations "
+            "WHERE engineer_id = %s AND staff_role = 'ENGINEER';",
             (ts.engineer_id,),
         )
         if cur.fetchone() is None:
@@ -1815,7 +2191,7 @@ class IngestionCoordinator:
         if request.sync_engineers and not self._control_dsn:
             raise RuntimeError("control_dsn is required when sync_engineers=True")
 
-        # Short read-only transaction to read existing cursors & active x_studio_mapping rows
+        # Short read-only transaction to read existing cursors, mappings & verified staff approvers
         with self._get_pool().connection() as conn:
             studio_mappings = load_tenant_mappings(conn, tid)
             conn.rollback()
@@ -1823,6 +2199,10 @@ class IngestionCoordinator:
             c.source_model: c
             for c in self.get_sync_cursors(tid, external_system="odoo_ext").cursors
         }
+        verified_approvers = self.load_verified_staff_approvers(
+            target_tids=[tid],
+            external_system="odoo_ext",
+        )
 
         # Stage 1: Lock-free External-Odoo HTTP fetches (ZERO open DB connections)
         engineers = (
@@ -1832,6 +2212,7 @@ class IngestionCoordinator:
             tid,
             existing_cursors=existing_cursors,
             studio_mappings=studio_mappings,
+            verified_staff_approvers=verified_approvers,
             page_size=request.page_size,
         )
         combined = delta_bundle.model_copy(update={"engineers": engineers})

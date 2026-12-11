@@ -187,7 +187,7 @@ else:
     raise SystemExit("Source PostgreSQL failed to start")
 
 expected_count = len(discover_migrations())
-assert expected_count >= 11, f"Expected >= 11 migrations, discovered={expected_count}"
+assert expected_count >= 12, f"Expected >= 12 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
 assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
@@ -423,9 +423,11 @@ import uuid
 from pathlib import Path
 import psycopg
 from graphlode.db.errors import (
+    ClearanceMismatchError,
     EntitlementMismatchError,
     PublicChatterLeakError,
     TenantContextError,
+    WaiverExpiredError,
     map_psycopg_error,
 )
 from graphlode.sandbox.skill_store import SkillProjectionStore
@@ -439,7 +441,7 @@ vec_lit = "[" + ",".join(["0.500000"] + ["0.001000"] * 1023) + "]"
 with psycopg.connect(mig_dsn, autocommit=True) as mc, mc.cursor() as mcur:
     mcur.execute("SELECT count(*) FROM graphlode.schema_migrations;")
     mig_cnt = int(mcur.fetchone()[0])
-    assert mig_cnt >= 11, f"Expected >= 11 restored schema_migrations rows, got {mig_cnt}"
+    assert mig_cnt >= 12, f"Expected >= 12 restored schema_migrations rows, got {mig_cnt}"
 
 skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
 
@@ -767,6 +769,120 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
         )
         assert cur.fetchone() is not None
     ac.commit()
+
+# Verify 0012 COMMERCIAL_APPROVER registration, customer-partner GL004 trigger, GL003 rejection, and probe coexistence
+with psycopg.connect(ctrl_dsn, autocommit=False) as cc, cc.cursor() as ccur:
+    # 1. Seed a valid non-engineer COMMERCIAL_APPROVER sorting before eng_bak_1
+    ccur.execute(
+        """
+        INSERT INTO graphlode.capacity_allocations (
+            engineer_id, external_system, external_engineer_ref,
+            staff_role, partner_ref, commercial_partner_ref,
+            held_clearances, skill_tags, shift_minutes_free, loaded_hourly_cost
+        ) VALUES (
+            'aa_approver_bak', 'odoo_ext', 'approver:99',
+            'COMMERCIAL_APPROVER', 'res.partner:99', 'res.partner:900',
+            '{}'::text[], '{}'::text[], 0, 1.00
+        );
+        """
+    )
+    # 2. Verify customer-tenant partner is rejected with GL004
+    ccur.execute("SAVEPOINT sp_0012_cust_partner;")
+    try:
+        ccur.execute(
+            """
+            INSERT INTO graphlode.capacity_allocations (
+                engineer_id, external_system, external_engineer_ref,
+                staff_role, partner_ref, commercial_partner_ref,
+                held_clearances, skill_tags, shift_minutes_free, loaded_hourly_cost
+            ) VALUES (
+                'aa_bad_cust_bak', 'odoo_ext', 'approver:bad',
+                'COMMERCIAL_APPROVER', 'res.partner:501', 'p:tenant_bak_au',
+                '{}'::text[], '{}'::text[], 0, 1.00
+            );
+            """
+        )
+        raise SystemExit("Expected GL004 rejection for customer-tenant partner in staff roster")
+    except psycopg.Error as exc:
+        mapped_c = map_psycopg_error(exc)
+        assert isinstance(mapped_c, WaiverExpiredError), f"Expected GL004, got {exc}"
+    ccur.execute("ROLLBACK TO SAVEPOINT sp_0012_cust_partner; RELEASE SAVEPOINT sp_0012_cust_partner;")
+    cc.commit()
+
+with psycopg.connect(app_dsn, autocommit=False) as ac_0012, ac_0012.cursor() as cur_0012:
+    cur_0012.execute("SELECT set_config('graphlode.tenant_id', 'tenant_post_restore', true);")
+    cur_0012.execute("SELECT event_id, agreement_id FROM graphlode.work_events LIMIT 1;")
+    ev_post, ag_post = cur_0012.fetchone()
+    # Verify COMMERCIAL_APPROVER rejected by GL003 under both DEFERRED and pre-INSERT IMMEDIATE
+    for imm_before in (False, True):
+        bad_eng_batch = uuid.uuid4()
+        cur_0012.execute("SAVEPOINT sp_0012_gl003;")
+        try:
+            if imm_before:
+                cur_0012.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+            cur_0012.execute(
+                """
+                INSERT INTO graphlode.conservation_ledger (
+                    tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                    engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                    economic_value, provenance_entity_uid, prev_hash, row_hash
+                ) VALUES
+                    (%s, 'tenant_post_restore', 0, %s, %s, 'aa_approver_bak', 'ENGINEER_CAPACITY_SOURCE', NULL,
+                     0.00, 1.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
+                    (%s, 'tenant_post_restore', 0, %s, %s, 'aa_approver_bak', 'COVERED_AYCE_DELIVERY', NULL,
+                     1.00, 0.00, 0.00, NULL, repeat('0', 64), repeat('0', 64));
+                """,
+                (bad_eng_batch, ev_post, ag_post, bad_eng_batch, ev_post, ag_post),
+            )
+            if not imm_before:
+                cur_0012.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+            raise SystemExit(
+                f"Expected GL003 rejection for COMMERCIAL_APPROVER engineer_id (imm_before={imm_before})"
+            )
+        except psycopg.Error as exc:
+            mapped_g3 = map_psycopg_error(exc)
+            assert isinstance(mapped_g3, ClearanceMismatchError), f"Expected GL003, got {exc}"
+        cur_0012.execute(
+            "ROLLBACK TO SAVEPOINT sp_0012_gl003; "
+            "RELEASE SAVEPOINT sp_0012_gl003; "
+            "SET CONSTRAINTS ALL DEFERRED;"
+        )
+
+    # Verify probe_candidate_batches succeeds on required_clearances='{}' tenant with aa_approver_bak present!
+    probe_payload = json.dumps(
+        [
+            {
+                "event_id": str(ev_post),
+                "agreement_id": str(ag_post),
+                "baseline_engineer_id": "eng_bak_1",
+                "baseline_prepaid_net_hours": "0.00",
+                "legs": [
+                    {
+                        "event_id": str(ev_post),
+                        "agreement_id": str(ag_post),
+                        "engineer_id": "eng_bak_1",
+                        "bucket": "ENGINEER_CAPACITY_SOURCE",
+                        "debit_hours": "0.00",
+                        "credit_hours": "1.00",
+                    },
+                    {
+                        "event_id": str(ev_post),
+                        "agreement_id": str(ag_post),
+                        "engineer_id": "eng_bak_1",
+                        "bucket": "COVERED_AYCE_DELIVERY",
+                        "debit_hours": "1.00",
+                        "credit_hours": "0.00",
+                    },
+                ],
+            }
+        ]
+    )
+    cur_0012.execute("SELECT event_id, passed, gl_code FROM graphlode_ops.probe_candidate_batches(%s::jsonb);", (probe_payload,))
+    probe_res = cur_0012.fetchall()
+    assert len(probe_res) == 1 and probe_res[0][1] is True, (
+        f"Expected probe_candidate_batches to ignore aa_approver_bak and pass, got {probe_res}"
+    )
+    ac_0012.rollback()
 
 # Verify probe_candidate_batches EXECUTE denied to graphlode_control and deprovision works cleanly
 with psycopg.connect(ctrl_dsn, autocommit=False) as cc, cc.cursor() as ccur:

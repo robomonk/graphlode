@@ -495,7 +495,7 @@ def create_sandbox_app(
 
     app = FastAPI(
         title="Graphlode Savepoint Sandbox & 60s Undo RPC",
-        version="0.1.2",
+        version="0.1.3",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

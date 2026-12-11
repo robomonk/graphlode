@@ -45,6 +45,8 @@ from graphlode.runtime.models import (
     TriageQueueItem,
     TriageQueueKind,
     TriageQueueListResponse,
+    TriageQueueStageRequest,
+    TriageQueueStageResponse,
     TriageQueueStatus,
     TriageResolveRequest,
     TriageResolveResponse,
@@ -311,6 +313,21 @@ def _commit_explicit_settlement(
                      WHERE tenant_id = %s AND triage_id = %s;
                     """,
                     (actor, notes, dry_resp.tx_batch_id, tenant_id, triage_id),
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode_ops.triage_queue
+                       SET status = 'SUPERSEDED',
+                           resolved_tx_batch_id = COALESCE(resolved_tx_batch_id, %s),
+                           updated_at = now(),
+                           resolved_at = COALESCE(resolved_at, now())
+                     WHERE tenant_id = %s
+                       AND event_id = %s
+                       AND triage_id <> %s
+                       AND status = 'OPEN'
+                       AND queue_kind IN ('P1_P2_DEFERRED_SETTLEMENT', 'EGM_CHECK_REQUIRED');
+                    """,
+                    (dry_resp.tx_batch_id, tenant_id, event_id, triage_id),
                 )
             conn.commit()
     except psycopg.Error as exc:
@@ -741,6 +758,20 @@ def create_runtime_router(
         try:
             _, _, _, _, h2 = _get_services()
             return h2.compile_proposal(request)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except (VllmOriginSecurityError, ValidationError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @router.post("/triage_queue/stage", response_model=TriageQueueStageResponse)
+    def post_stage_triage_queue(
+        request: TriageQueueStageRequest,
+    ) -> TriageQueueStageResponse | JSONResponse:
+        try:
+            _, _, _, egm, _ = _get_services()
+            return egm.stage_triage_events(request)
+        except LookupError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
         except GraphlodeConstraintError as exc:
             return constraint_error_json(exc)
         except (VllmOriginSecurityError, ValidationError, ValueError) as exc:

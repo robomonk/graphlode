@@ -1100,3 +1100,347 @@ def test_v0_1_2_defect_2026_006_html_chatter_abn_landline_and_signature_blocks(
         assert "CR-1042" in ev_parsed[0]["name"]
         assert "10.13.24.68" in ev_parsed[1]["name"]
         assert "AUD 240.00" in ev_parsed[1]["name"]
+
+
+def test_defect_2026_008_declared_enum_preservation_and_whole_zip_pii_hygiene(
+    tmp_path: Path,
+) -> None:
+    """DEFECT-2026-008: preserve clean declared enums while catching PII everywhere in out.zip."""
+    import html as std_html
+    import unicodedata
+    import urllib.parse
+
+    raw_dir = tmp_path / "raw_008"
+    (raw_dir / "contracts").mkdir(parents=True)
+    (raw_dir / "manifest.json").write_text(
+        json.dumps({"tenants": ["demo_t"], "scrubbed": False}),
+        encoding="utf-8",
+    )
+    partners = [
+        {
+            "id": "res.partner:1",
+            "tenant_id": "demo_t",
+            "is_company": True,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Beacon Services Pty Ltd",
+            "email": "billing@beacon-ops.invalid",
+            "phone": "0412 345 678",
+        },
+        {
+            "id": "res.partner:2",
+            "tenant_id": "demo_t",
+            "is_company": True,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Acme Pty Ltd",
+        },
+        {
+            "id": "res.partner:3",
+            "tenant_id": "demo_t",
+            "is_company": True,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Al-Futtaim Trading LLC",
+        },
+        {
+            "id": "res.partner:4",
+            "tenant_id": "demo_t",
+            "is_company": True,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Zephyrine Quokka Logistics Pty Ltd",
+        },
+        {
+            "id": "res.partner:5",
+            "tenant_id": "demo_t",
+            "is_company": True,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Apex",  # Literal single-word company MUST NOT be exempted
+        },
+        {
+            "id": "res.partner:6",
+            "tenant_id": "demo_t",
+            "is_company": False,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Saffron O'Connor",
+        },
+        {
+            "id": "res.partner:7",
+            "tenant_id": "demo_t",
+            "is_company": False,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Lukas Müller",
+        },
+        {
+            "id": "res.partner:8",
+            "tenant_id": "demo_t",
+            "is_company": False,
+            "commercial_partner_id": "res.partner:1",
+            "name": "Tariq Al-Mansoor",
+        },
+    ]
+    (raw_dir / "partners.jsonl").write_text(
+        "\n".join(json.dumps(p, ensure_ascii=False) for p in partners) + "\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "employees.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "hr.employee:10",
+                "engineer_id": "eng_10",
+                "name": "John Smith",
+                "work_email": "john.smith@msp-demo.invalid",
+                "work_phone": "02 9555 0199",
+                "mobile_phone": "0411 222 333",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "chatter.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "mail.message:1",
+                        "tenant_id": "demo_t",
+                        "model": "helpdesk.ticket",
+                        "res_id": "helpdesk.ticket:1",
+                        "author_name": "Thermal Bay Desk",
+                        "date": "2025-01-15T00:00:00Z",
+                        "body": (
+                            "<p>Hi Thermal Bay Desk, Beacon Services Pty Ltd asked about sensor 2. "
+                            "Regards,<br>Eleanor Vance</p>"
+                        ),
+                    }
+                )
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "studio_mappings.jsonl").write_text(
+        json.dumps(
+            {
+                "tenant_id": "demo_t",
+                "source_model": "helpdesk.ticket",
+                "field_aliases": {
+                    "x_studio_severity": "x_studio_severity",
+                    "x_studio_priority": "x_studio_priority",
+                    "x_studio_pii_enum": "x_studio_pii_enum",
+                },
+                "value_maps": {
+                    "x_studio_severity": {
+                        "Beacon offline": "Beacon offline",
+                        "Normal window": "Normal window",
+                    },
+                    "x_studio_priority": {
+                        "Thermal bay urgent": "Thermal bay urgent",
+                        "Normal window": "Normal window",
+                    },
+                    "x_studio_pii_enum": {
+                        "Acme_Urgent": "Acme_Urgent",
+                        "JohnSmith-P1": "JohnSmith-P1",
+                        "johnsmithp1": "johnsmithp1",
+                        "BeaconServices-P1": "BeaconServices-P1",
+                        "Beacon": "Beacon",
+                        "Al-Futtaim-P1": "Al-Futtaim-P1",
+                        "AlFuttaim-P1": "AlFuttaim-P1",
+                        "O'Connor-P1": "O'Connor-P1",
+                        "Müller-P1": "Müller-P1",
+                        "Zephyrine_P1": "Zephyrine_P1",
+                        "Apex-VIP": "Apex-VIP",
+                        "AUD 1098765432": "AUD 1098765432",
+                        "almansoor-p1": "almansoor-p1",
+                        "ALMANSOOR_URGENT": "ALMANSOOR_URGENT",
+                    },
+                },
+                "defaults": {
+                    "x_studio_default_list": ["John Smith", "Normal window"],
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ev_rows = [
+        {
+            "id": "helpdesk.ticket:1",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_severity": "Beacon offline",
+            "x_studio_priority": "Thermal bay urgent",
+            "x_studio_pii_enum": "Acme_Urgent",
+        },
+        {
+            "id": "helpdesk.ticket:2",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_severity": "Normal window",
+            "x_studio_priority": "Normal window",
+            "x_studio_pii_enum": "JohnSmith-P1",
+        },
+        {
+            "id": "helpdesk.ticket:3",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "johnsmithp1",
+        },
+        {
+            "id": "helpdesk.ticket:4",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "BeaconServices-P1",
+        },
+        {
+            "id": "helpdesk.ticket:5",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "Beacon",
+        },
+        {
+            "id": "helpdesk.ticket:6",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "Al-Futtaim-P1",
+        },
+        {
+            "id": "helpdesk.ticket:7",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "AlFuttaim-P1",
+        },
+        {
+            "id": "helpdesk.ticket:8",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "O'Connor-P1",
+        },
+        {
+            "id": "helpdesk.ticket:9",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "Müller-P1",
+        },
+        {
+            "id": "helpdesk.ticket:10",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "Zephyrine_P1",
+        },
+        {
+            "id": "helpdesk.ticket:11",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "Apex-VIP",
+        },
+        {
+            "id": "helpdesk.ticket:12",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "AUD 1098765432",
+        },
+        {
+            "id": "helpdesk.ticket:13",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "almansoor-p1",
+        },
+        {
+            "id": "helpdesk.ticket:14",
+            "tenant_id": "demo_t",
+            "service_timestamp": "2025-01-15T00:00:00Z",
+            "x_studio_pii_enum": "ALMANSOOR_URGENT",
+        },
+    ]
+    (raw_dir / "work_events.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in ev_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    salt_file = tmp_path / "salt_008.hex"
+    salt_file.write_text(("b4" * 32) + "\n", encoding="utf-8")
+    out_zip = tmp_path / "out_008.zip"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRUB_SCRIPT),
+            "--input-dir",
+            str(raw_dir),
+            "--output-zip",
+            str(out_zip),
+            "--salt-file",
+            str(salt_file),
+            "--require-salt",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        events = [
+            json.loads(ln)
+            for ln in zf.read("work_events.jsonl").decode("utf-8").splitlines()
+            if ln.strip()
+        ]
+        # 1. Clean declared operational picklists MUST survive verbatim!
+        assert events[0]["x_studio_severity"] == "Beacon offline"
+        assert events[0]["x_studio_priority"] == "Thermal bay urgent"
+        assert events[1]["x_studio_severity"] == "Normal window"
+        assert events[1]["x_studio_priority"] == "Normal window"
+
+        # 2. Every PII-bearing declared enum MUST be hashed to CUSTOM_<HEX10>
+        for idx in range(len(events)):
+            assert events[idx]["x_studio_pii_enum"].startswith("CUSTOM_"), (
+                f"PII enum on ticket {idx + 1} leaked: {events[idx]['x_studio_pii_enum']!r}"
+            )
+
+        # 3. Free-text Board Gate 5 non-regression in chatter.jsonl
+        chatter_txt = zf.read("chatter.jsonl").decode("utf-8")
+        assert "Beacon Services" not in chatter_txt
+        assert "Eleanor" not in chatter_txt
+        assert "Vance" not in chatter_txt
+        assert "ORG_" in chatter_txt
+        assert "CONTACT_" in chatter_txt
+
+        # 4. Whole-zip scan (INCLUDING studio_mappings.jsonl!) MUST have 0 PII canary survivors
+        all_zip_txt = "\n".join(zf.read(name).decode("utf-8") for name in zf.namelist())
+        decoded_views = [
+            all_zip_txt,
+            std_html.unescape(all_zip_txt),
+            urllib.parse.unquote(all_zip_txt),
+            unicodedata.normalize("NFKC", std_html.unescape(all_zip_txt)),
+        ]
+        must_vanish_everywhere = [
+            "Acme_Urgent",
+            "JohnSmith",
+            "johnsmithp1",
+            "John Smith",
+            "BeaconServices",
+            "Al-Futtaim",
+            "AlFuttaim",
+            "O'Connor",
+            "Müller",
+            "Zephyrine",
+            "Apex-VIP",
+            "1098765432",
+            "Eleanor",
+            "Vance",
+            "almansoor",
+            "Al-Mansoor",
+        ]
+        for needle in must_vanish_everywhere:
+            for view in decoded_views:
+                assert needle.casefold() not in view.casefold(), (
+                    f"Canary {needle!r} survived in scrubbed zip!"
+                )
+
+        # 5. studio_mappings.jsonl preserves clean enums while hashing rejected enums identically
+        smap_row = json.loads(zf.read("studio_mappings.jsonl").decode("utf-8").splitlines()[0])
+        assert "Beacon offline" in smap_row["value_maps"]["x_studio_severity"]
+        assert "Thermal bay urgent" in smap_row["value_maps"]["x_studio_priority"]
+        assert events[0]["x_studio_pii_enum"] in smap_row["value_maps"]["x_studio_pii_enum"]
+        assert smap_row["defaults"]["x_studio_default_list"][0].startswith("CUSTOM_")
+        assert smap_row["defaults"]["x_studio_default_list"][1] == "Normal window"

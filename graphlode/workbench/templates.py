@@ -343,11 +343,25 @@ def render_onboarding_page(
 
     agr_rows = []
     agr_opts = []
+    terms_opts = []
     for ag in state.agreements:
         ag_id_esc = _esc(ag.agreement_id)
+        rc_json_str = json.dumps(
+            {k: f"{v:.2f}" for k, v in sorted(ag.rate_card_matrix.items())},
+            sort_keys=True,
+        )
         agr_opts.append(
             f'<option value="{ag_id_esc}">{_esc(ag.external_agreement_ref)} '
             f"({_esc(ag.archetype)})</option>"
+        )
+        terms_opts.append(
+            f'<option value="{ag_id_esc}" '
+            f'data-archetype="{_esc(ag.archetype)}" '
+            f'data-mrr="{_esc(ag.monthly_mrr)}" '
+            f'data-ehr-floor="{_esc(ag.target_ehr_floor)}" '
+            f'data-prepaid-cap="{_esc(ag.prepaid_hours_cap)}" '
+            f'data-rate-card="{_esc(rc_json_str)}">'
+            f"{_esc(ag.external_agreement_ref)} ({_esc(ag.archetype)})</option>"
         )
         status_badge = (
             '<span class="badge badge-ok">SDM_SIGNED_OFF</span>'
@@ -370,6 +384,43 @@ def render_onboarding_page(
             f"<td>{status_badge}</td>"
             f"<td>{btn_html}</td>"
             "</tr>"
+        )
+
+    terms_card_html = ""
+    if state.agreements:
+        first_ag = state.agreements[0]
+        first_rc = json.dumps(
+            {k: f"{v:.2f}" for k, v in sorted(first_ag.rate_card_matrix.items())},
+            indent=2,
+            sort_keys=True,
+        )
+        arch_options = "".join(
+            f'<option value="{a}"{" selected" if a == first_ag.archetype else ""}>{a}</option>'
+            for a in ("AYCE", "PREPAID_BLOCK", "RETAINER", "TM")
+        )
+        terms_card_html = (
+            '<section class="card">\n'
+            "  <h2>Verify / Edit Agreement Commercial Terms &amp; Rate Card</h2>\n"
+            f'  <form data-action="agreement-terms-form" data-tenant-id="{tid_esc}">\n'
+            '    <div class="form-row"><label>Target Agreement</label>'
+            f'<select name="agreement_id">{"".join(terms_opts)}</select></div>\n'
+            '    <div class="form-row"><label>Archetype</label>'
+            f'<select name="archetype">{arch_options}</select></div>\n'
+            '    <div class="form-row"><label>Prepaid Hours Cap</label>'
+            f'<input type="text" name="prepaid_hours_cap" class="mono" '
+            f'value="{_esc(first_ag.prepaid_hours_cap)}"></div>\n'
+            '    <div class="form-row"><label>Monthly MRR</label>'
+            f'<input type="text" name="monthly_mrr" class="mono" '
+            f'value="{_esc(first_ag.monthly_mrr)}"></div>\n'
+            '    <div class="form-row"><label>Target EHR Floor</label>'
+            f'<input type="text" name="target_ehr_floor" class="mono" '
+            f'value="{_esc(first_ag.target_ehr_floor)}"></div>\n'
+            '    <div class="form-row"><label>Rate Card Matrix JSON</label>'
+            f'<textarea name="rate_card_json" class="mono">{_esc(first_rc)}</textarea></div>\n'
+            '    <button type="submit" class="btn btn-primary">'
+            "Save Verified Terms (Demotes Sign-Off on Change)</button>\n"
+            "  </form>\n"
+            "</section>\n"
         )
 
     clause_rows = (
@@ -413,6 +464,7 @@ def render_onboarding_page(
         '<th class="num">Clauses</th><th>Status</th><th>Action</th>'
         f"</tr></thead><tbody>{''.join(agr_rows)}</tbody></table>\n"
         "</section>\n"
+        f"{terms_card_html}"
         '<div class="grid-2">\n'
         '  <section class="card">\n'
         "    <h2>Upload Bilingual (.txt/.md) Contract Rider or Supersede Clauses</h2>\n"

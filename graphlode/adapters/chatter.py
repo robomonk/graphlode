@@ -30,9 +30,52 @@ _WAIVER_KEYWORDS = (
     "استثناء من البند",
 )
 
-_CLAUSE_REF_RE = re.compile(
-    r"(?i)(?:Clause|Section|Article|Schedule|البند|المادة|الملحق)\s+([0-9]+(?:\.[0-9A-Za-z]+)*)\b"
+_STRUCT_CLAUSE_BODY = r"(?:ORG_[0-9A-F]{10}|[A-Z]{2,8})-[A-Z]{2,12}-[0-9]{1,4}"
+_NON_CLAUSE_PREFIX_GUARD = (
+    r"(?!(?:AGR|SO|TKT|TASK|INC|CHG|PRB|REQ|WO|PO|INV|REF|MSG|TS|CR|SR|ISO)-)"
 )
+
+_CLAUSE_REF_KW_RE = re.compile(
+    rf"(?:(?i:Clause|Section|Article|Schedule)|البند|المادة|الملحق)[ \t]+"
+    rf"(?P<kw_code>[A-Za-z]?[0-9]{{1,4}}(?:\.[0-9A-Za-z]{{1,8}}){{0,6}}|{_STRUCT_CLAUSE_BODY})"
+    rf"(?![A-Za-z0-9-])"
+    rf"|(?i:Annex)[ \t]+(?P<annex_code>[A-Z](?:\.[0-9]{{1,3}}){{0,4}}|"
+    rf"[0-9]{{1,3}}(?:\.[0-9A-Za-z]{{1,4}}){{0,4}})(?![A-Za-z0-9-])"
+)
+_CLAUSE_REF_CUED_RE = re.compile(
+    rf"(?i:\b(?:per|under|see)[ \t]+)(?:"
+    rf"{_NON_CLAUSE_PREFIX_GUARD}(?P<cued_struct>{_STRUCT_CLAUSE_BODY})(?![A-Za-z0-9-])"
+    rf"|(?!(?:P[0-4]|L[1-4]|S[0-4]|Q[1-4]|E[1-5])(?![.][0-9]))"
+    rf"(?P<cued_short>[A-Z][0-9]{{1,2}}(?:\.[0-9A-Za-z]{{1,6}}){{0,4}})(?![A-Za-z0-9-])"
+    rf")"
+)
+_CLAUSE_REF_BARE_STRUCT_RE = re.compile(
+    rf"\b{_NON_CLAUSE_PREFIX_GUARD}(?P<bare_code>{_STRUCT_CLAUSE_BODY})(?![A-Za-z0-9-])"
+)
+
+
+def _extract_clause_ref(
+    sanitized: str,
+    *,
+    external_agreement_ref: str | None,
+    external_event_ref: str | None,
+) -> str | None:
+    excluded = {r for r in (external_agreement_ref, external_event_ref) if r}
+    kw_match = _CLAUSE_REF_KW_RE.search(sanitized)
+    if kw_match is not None:
+        if kw_match.group("annex_code") is not None:
+            return f"Annex {kw_match.group('annex_code')}"
+        return kw_match.group("kw_code")
+    for cued_m in _CLAUSE_REF_CUED_RE.finditer(sanitized):
+        cand = cued_m.group("cued_struct") or cued_m.group("cued_short")
+        if cand and cand not in excluded:
+            return cand
+    for bare_m in _CLAUSE_REF_BARE_STRUCT_RE.finditer(sanitized):
+        cand = bare_m.group("bare_code")
+        if cand and cand not in excluded:
+            return cand
+    return None
+
 
 _WAIVER_DATES_RE = re.compile(
     r"(?i)(?:from|effective|valid|between|من)\s+(\d{4}-\d{2}-\d{2})\s+"
@@ -145,9 +188,12 @@ class ChatterSanitizer:
             else:
                 valid_to = service_timestamp + timedelta(days=self._default_waiver_days)
 
-            clause_match = _CLAUSE_REF_RE.search(sanitized)
-            if clause_match and external_agreement_ref:
-                clause_code = clause_match.group(1)
+            clause_code = _extract_clause_ref(
+                sanitized,
+                external_agreement_ref=external_agreement_ref,
+                external_event_ref=external_event_ref,
+            )
+            if clause_code and external_agreement_ref:
                 entity_kind = "waiver"
                 waived_clause_ref = f"{external_agreement_ref}:clause:{clause_code}"
             else:

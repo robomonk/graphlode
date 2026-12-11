@@ -303,11 +303,7 @@ class FastCardService:
                         for r in cur.fetchall():
                             rb_uid = r[0] if isinstance(r[0], UUID) else UUID(str(r[0]))
                             raw_pay = r[1]
-                            pay = (
-                                raw_pay
-                                if isinstance(raw_pay, dict)
-                                else json.loads(str(raw_pay))
-                            )
+                            pay = raw_pay if isinstance(raw_pay, dict) else json.loads(str(raw_pay))
                             dist = float(r[2])
                             rb_cis = [str(x) for x in pay.get("applicable_ci_refs", [])]
                             rb_prios = [str(x) for x in pay.get("priority_levels", [])]
@@ -349,11 +345,7 @@ class FastCardService:
                         for r in cur.fetchall():
                             rb_uid = r[0] if isinstance(r[0], UUID) else UUID(str(r[0]))
                             raw_pay = r[1]
-                            pay = (
-                                raw_pay
-                                if isinstance(raw_pay, dict)
-                                else json.loads(str(raw_pay))
-                            )
+                            pay = raw_pay if isinstance(raw_pay, dict) else json.loads(str(raw_pay))
                             rb_cis = [str(x) for x in pay.get("applicable_ci_refs", [])]
                             rb_prios = [str(x) for x in pay.get("priority_levels", [])]
                             title = str(pay.get("title", ""))
@@ -372,9 +364,7 @@ class FastCardService:
                             rb_tokens = _tokenize(f"{title}\n{steps_md}\n{' '.join(rb_cis)}")
                             union_sz = len(q_tokens | rb_tokens)
                             jaccard = (
-                                len(q_tokens & rb_tokens) / float(union_sz)
-                                if union_sz > 0
-                                else 0.0
+                                len(q_tokens & rb_tokens) / float(union_sz) if union_sz > 0 else 0.0
                             )
                             score = round((2.0 * ci_ratio) + (0.5 * prio_match) + jaccard, 6)
                             summary = MatchedRunbookSummary(
@@ -396,7 +386,8 @@ class FastCardService:
                         """
                         SELECT engineer_id, shift_minutes_free, held_clearances, skill_tags
                           FROM graphlode.capacity_allocations
-                         WHERE shift_minutes_free > 0
+                         WHERE staff_role = 'ENGINEER'
+                           AND shift_minutes_free > 0
                            AND held_clearances @> %s::text[]
                          ORDER BY shift_minutes_free DESC, engineer_id ASC
                          LIMIT 3;
@@ -413,9 +404,7 @@ class FastCardService:
                         for crow in cur.fetchall()
                     ]
 
-                    sla_label = (
-                        sla_due_at.isoformat() if sla_due_at is not None else "UNSET"
-                    )
+                    sla_label = sla_due_at.isoformat() if sla_due_at is not None else "UNSET"
                     ci_label = ", ".join(affected_ci_refs) if affected_ci_refs else "NONE"
                     resp_label = (
                         ", ".join(
@@ -505,9 +494,7 @@ class FastCardService:
                         )
                         ob_row = cur.fetchone()
                     assert ob_row is not None
-                    outbox_id = (
-                        ob_row[0] if isinstance(ob_row[0], UUID) else UUID(str(ob_row[0]))
-                    )
+                    outbox_id = ob_row[0] if isinstance(ob_row[0], UUID) else UUID(str(ob_row[0]))
 
                     init_status: TriageQueueStatus = (
                         "AUTO_COMMITTED" if is_already_settled else "OPEN"
@@ -569,9 +556,7 @@ class FastCardService:
                         )
                         tq_row = cur.fetchone()
                     assert tq_row is not None
-                    triage_id = (
-                        tq_row[0] if isinstance(tq_row[0], UUID) else UUID(str(tq_row[0]))
-                    )
+                    triage_id = tq_row[0] if isinstance(tq_row[0], UUID) else UUID(str(tq_row[0]))
                     triage_status = cast(TriageQueueStatus, str(tq_row[1]))
                 conn.commit()
         except psycopg.Error as exc:

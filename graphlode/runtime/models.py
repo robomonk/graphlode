@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from graphlode.sandbox.models import (
     BehavioralContrastReport,
@@ -27,6 +27,16 @@ TriageQueueStatus = Literal[
     "APPROVED",
     "REJECTED",
     "SUPERSEDED",
+]
+TriageStageStatus = Literal[
+    "OPEN",
+    "AUTO_COMMITTED",
+    "APPROVED",
+    "REJECTED",
+    "SUPERSEDED",
+    "AWAITING_TIMESHEETS",
+    "ALREADY_SETTLED",
+    "NEGATIVE_DRIFT",
 ]
 FastCardRetrievalMode = Literal["HNSW_VECTOR", "LEXICAL_CI_FALLBACK"]
 TriageOutcome = Literal[
@@ -293,4 +303,39 @@ class TriageResolveResponse(_StrictModel):
     resolved_tx_batch_id: UUID | None = None
     resolved_rule_entity_uid: UUID | None = None
     outbox_ids: list[UUID] = Field(default_factory=list)
+    latency_us: int
+
+
+class TriageQueueStageRequest(_StrictModel):
+    """Server-authoritative request to stage OPEN triage_queue rows for unsettled work_events."""
+
+    tenant_id: str
+    event_ids: list[UUID] = Field(min_length=1, max_length=200)
+    reason: str = Field(default="external_triage_stage", min_length=1, max_length=256)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("reason must be non-empty")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise ValueError("reason must not contain ASCII control characters")
+        return cleaned
+
+
+class TriageQueueStageItem(_StrictModel):
+    """Per-event outcome from server-authoritative triage_queue staging."""
+
+    event_id: UUID
+    triage_id: UUID | None = None
+    status: TriageStageStatus
+    created: bool
+
+
+class TriageQueueStageResponse(_StrictModel):
+    """Response summarizing staged or reconciled triage_queue items."""
+
+    tenant_id: str
+    items: list[TriageQueueStageItem] = Field(default_factory=list)
     latency_us: int

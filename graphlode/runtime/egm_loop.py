@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 import psycopg
@@ -34,6 +34,10 @@ from graphlode.runtime.models import (
     TriageBatchResponse,
     TriageEventRequest,
     TriageEventResponse,
+    TriageQueueStageItem,
+    TriageQueueStageRequest,
+    TriageQueueStageResponse,
+    TriageStageStatus,
 )
 from graphlode.runtime.vllm_client import VllmInferenceClient, VllmTransportError
 from graphlode.sandbox.engine import ConnectionCheckoutPool, SandboxEngine
@@ -1247,6 +1251,191 @@ class EgmRuntimeEngine:
             conn.commit()
         return triage_id
 
+    @staticmethod
+    def _insert_egm_check_required_if_absent(
+        cur: psycopg.Cursor[Any],
+        *,
+        tenant_id: str,
+        event_id: UUID,
+        agreement_id: UUID,
+        unsettled_by_engineer: Mapping[str, Decimal],
+        unsettled_sha16: str,
+        reason: str,
+    ) -> tuple[UUID, TriageStageStatus, bool]:
+        idem_key = f"egm_check:{event_id}:{unsettled_sha16}"
+        payload: dict[str, Any] = {
+            "reason": reason,
+            "unsettled_by_engineer": {
+                k: f"{v:.2f}" for k, v in sorted(unsettled_by_engineer.items())
+            },
+            "unsettled_sha16": unsettled_sha16,
+            "candidate_dry_run_request": None,
+            "goldfish_verdict": None,
+            "last_gl_code": None,
+            "last_constraint_detail": None,
+        }
+        cur.execute(
+            """
+            INSERT INTO graphlode_ops.triage_queue (
+                tenant_id, queue_kind, status, idempotency_key,
+                event_id, agreement_id, episode_id, proposed_payload
+            ) VALUES (
+                %s, 'EGM_CHECK_REQUIRED', 'OPEN', %s,
+                %s, %s, NULL, %s::jsonb
+            )
+            ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+            RETURNING triage_id, status;
+            """,
+            (
+                tenant_id,
+                idem_key,
+                event_id,
+                agreement_id,
+                json.dumps(payload, sort_keys=True),
+            ),
+        )
+        row = cur.fetchone()
+        if row is not None:
+            tq_id = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
+            return tq_id, cast(TriageStageStatus, str(row[1])), True
+
+        cur.execute(
+            """
+            SELECT triage_id, status
+              FROM graphlode_ops.triage_queue
+             WHERE tenant_id = %s AND idempotency_key = %s;
+            """,
+            (tenant_id, idem_key),
+        )
+        existing = cur.fetchone()
+        assert existing is not None
+        tq_id = existing[0] if isinstance(existing[0], UUID) else UUID(str(existing[0]))
+        return tq_id, cast(TriageStageStatus, str(existing[1])), False
+
+    def _stage_egm_check_required_no_clobber(
+        self,
+        *,
+        tenant_id: str,
+        event_id: UUID,
+        agreement_id: UUID,
+        unsettled_by_engineer: Mapping[str, Decimal],
+        unsettled_sha16: str,
+        reason: str,
+    ) -> UUID:
+        pool = self._get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tenant_id,),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
+                    (tenant_id,),
+                )
+                tq_id, _, _ = self._insert_egm_check_required_if_absent(
+                    cur,
+                    tenant_id=tenant_id,
+                    event_id=event_id,
+                    agreement_id=agreement_id,
+                    unsettled_by_engineer=unsettled_by_engineer,
+                    unsettled_sha16=unsettled_sha16,
+                    reason=reason,
+                )
+            conn.commit()
+        return tq_id
+
+    def stage_triage_events(
+        self,
+        request: TriageQueueStageRequest,
+    ) -> TriageQueueStageResponse:
+        """Idempotently stage server-authoritative OPEN triage_queue items (DO NOTHING)."""
+        t0 = time.perf_counter()
+        tid = validate_tenant_slug(request.tenant_id)
+        ordered_ids = list(dict.fromkeys(request.event_ids))
+        pool = self._get_pool()
+        items: list[TriageQueueStageItem] = []
+
+        try:
+            with pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '250ms';")
+                    cur.execute("SET LOCAL statement_timeout = '2s';")
+                    cur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tid,),
+                    )
+                    cur.execute(
+                        "SELECT pg_catalog.pg_advisory_xact_lock("
+                        "pg_catalog.hashtextextended(%s, 0));",
+                        (tid,),
+                    )
+                    cur.execute(
+                        """
+                        SELECT event_id, agreement_id
+                          FROM graphlode.work_events
+                         WHERE tenant_id = %s
+                           AND event_id = ANY(%s::uuid[]);
+                        """,
+                        (tid, ordered_ids),
+                    )
+                    ev_to_agr: dict[UUID, UUID] = {}
+                    for r in cur.fetchall():
+                        ev_u = r[0] if isinstance(r[0], UUID) else UUID(str(r[0]))
+                        ag_u = r[1] if isinstance(r[1], UUID) else UUID(str(r[1]))
+                        ev_to_agr[ev_u] = ag_u
+
+                    for ev_id in ordered_ids:
+                        if ev_id not in ev_to_agr:
+                            conn.rollback()
+                            raise LookupError(f"work_event {ev_id} not found for tenant {tid!r}")
+
+                    for ev_id in ordered_ids:
+                        st_code, unsettled_map, sha16 = compute_unsettled_by_engineer(
+                            cur, tid, ev_id
+                        )
+                        if st_code != "UNSETTLED":
+                            items.append(
+                                TriageQueueStageItem(
+                                    event_id=ev_id,
+                                    triage_id=None,
+                                    status=st_code,
+                                    created=False,
+                                )
+                            )
+                            continue
+                        tq_id, tq_status, created = self._insert_egm_check_required_if_absent(
+                            cur,
+                            tenant_id=tid,
+                            event_id=ev_id,
+                            agreement_id=ev_to_agr[ev_id],
+                            unsettled_by_engineer=unsettled_map,
+                            unsettled_sha16=sha16,
+                            reason=request.reason,
+                        )
+                        items.append(
+                            TriageQueueStageItem(
+                                event_id=ev_id,
+                                triage_id=tq_id,
+                                status=tq_status,
+                                created=created,
+                            )
+                        )
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        return TriageQueueStageResponse(
+            tenant_id=tid,
+            items=items,
+            latency_us=max(1, int((time.perf_counter() - t0) * 1_000_000)),
+        )
+
     def _compute_leg_economic_value(
         self,
         *,
@@ -1467,6 +1656,8 @@ class EgmRuntimeEngine:
         early_sha16 = ""
         early_agr_id: UUID | None = None
         early_prio = "P3"
+        early_unsettled: dict[str, Decimal] = {}
+        defer_p3_p4 = False
         has_open_triage = False
 
         with pool.connection() as conn:
@@ -1539,11 +1730,13 @@ class EgmRuntimeEngine:
                 st_code, unsettled_map, sha16 = compute_unsettled_by_engineer(
                     cur, tenant_id, event_id
                 )
-                if st_code != "UNSETTLED":
+                defer_p3_p4 = bool(should_defer and priority_level in ("P3", "P4"))
+                if st_code != "UNSETTLED" or defer_p3_p4:
                     early_state = st_code
                     early_sha16 = sha16
                     early_agr_id = agr_id
                     early_prio = priority_level
+                    early_unsettled = unsettled_map
                     if st_code == "ALREADY_SETTLED":
                         cur.execute(
                             """
@@ -1580,6 +1773,7 @@ class EgmRuntimeEngine:
                         """
                         SELECT engineer_id, held_clearances, shift_minutes_free, loaded_hourly_cost
                           FROM graphlode.capacity_allocations
+                         WHERE staff_role = 'ENGINEER'
                          ORDER BY shift_minutes_free DESC, engineer_id ASC;
                         """
                     )
@@ -1825,19 +2019,52 @@ class EgmRuntimeEngine:
                     t0,
                 )
 
-            tq_neg = self._upsert_egm_check_required(
-                tenant_id=tenant_id,
-                event_id=event_id,
-                agreement_id=early_agr_id,
-                episode_id=None,
-                unsettled_by_engineer={},
-                unsettled_sha16=early_sha16,
-                reason="negative_unsettled_timesheet_delta",
-                candidate_dry_run_request=None,
-                goldfish_verdict=None,
-                last_gl_code=None,
-                last_constraint_detail=None,
-            )
+            if early_state == "UNSETTLED":
+                tq_def = self._stage_egm_check_required_no_clobber(
+                    tenant_id=tenant_id,
+                    event_id=event_id,
+                    agreement_id=early_agr_id,
+                    unsettled_by_engineer=early_unsettled,
+                    unsettled_sha16=early_sha16,
+                    reason="deferred_p3_p4_triage",
+                )
+                return (
+                    "EARLY_EXIT",
+                    TriageEventResponse(
+                        tenant_id=tenant_id,
+                        event_id=event_id,
+                        outcome="ESCALATED_CHECK_REQUIRED",
+                        triage_id=tq_def,
+                        verify_verdict="CHECK_REQUIRED",
+                        latency_us=max(1, int((time.perf_counter() - t0) * 1_000_000)),
+                    ),
+                    None,
+                    t0,
+                )
+
+            if defer_p3_p4:
+                tq_neg = self._stage_egm_check_required_no_clobber(
+                    tenant_id=tenant_id,
+                    event_id=event_id,
+                    agreement_id=early_agr_id,
+                    unsettled_by_engineer={},
+                    unsettled_sha16=early_sha16,
+                    reason="negative_unsettled_drift",
+                )
+            else:
+                tq_neg = self._upsert_egm_check_required(
+                    tenant_id=tenant_id,
+                    event_id=event_id,
+                    agreement_id=early_agr_id,
+                    episode_id=None,
+                    unsettled_by_engineer={},
+                    unsettled_sha16=early_sha16,
+                    reason="negative_unsettled_timesheet_delta",
+                    candidate_dry_run_request=None,
+                    goldfish_verdict=None,
+                    last_gl_code=None,
+                    last_constraint_detail=None,
+                )
             return (
                 "EARLY_EXIT",
                 TriageEventResponse(

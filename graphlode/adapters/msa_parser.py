@@ -50,9 +50,26 @@ _SCRUB_TOKEN_RE = re.compile(
     r"\b(?:ORG|CONTACT|ENG|EMAIL|PHONE|TAX|IBAN|GOVID|REF|CUSTOM)_[0-9A-F]{10}\b"
 )
 
+_STRUCT_CLAUSE_BODY = r"(?:ORG_[0-9A-F]{10}|[A-Z]{2,8})-[A-Z]{2,12}-[0-9]{1,4}"
+_NON_CLAUSE_PREFIX_GUARD = (
+    r"(?!(?:AGR|SO|TKT|TASK|INC|CHG|PRB|REQ|WO|PO|INV|REF|MSG|TS|CR|SR|ISO)-)"
+)
+
 _CLAUSE_HEADER_RE = re.compile(
-    r"(?im)^\s*(?:Clause|Section|Article|Schedule|البند|المادة|الملحق)\s+"
-    r"([0-9]+(?:\.[0-9A-Za-z]+)*)\b[:.\s-]*"
+    rf"^[ \t]*(?:"
+    rf"(?:(?i:Clause|Section|Article|Schedule)|البند|المادة|الملحق)[ \t]+"
+    rf"(?P<kw_code>[A-Za-z]?[0-9]{{1,4}}(?:\.[0-9A-Za-z]{{1,8}}){{0,6}}|{_STRUCT_CLAUSE_BODY})"
+    rf"(?![A-Za-z0-9-])[^\n]*"
+    rf"|(?i:Annex)[ \t]+(?P<annex_code>[A-Z](?:\.[0-9]{{1,3}}){{0,4}}|"
+    rf"[0-9]{{1,3}}(?:\.[0-9A-Za-z]{{1,4}}){{0,4}})"
+    rf"(?=[ \t]*(?:[.:\u2013\u2014-][ \t]*\S|[ \t]+[A-Z\u0600-\u06FF]))[^\n]*"
+    rf"|{_NON_CLAUSE_PREFIX_GUARD}(?P<struct_code>{_STRUCT_CLAUSE_BODY})"
+    rf"(?![A-Za-z0-9-])(?=[ \t]*(?:[.:\u2013\u2014-][ \t]*\S|[ \t]+[A-Z\u0600-\u06FF]))[^\n]*"
+    rf"|(?!(?:P[0-4]|L[1-4]|S[0-4]|Q[1-4]|E[1-5])(?![.][0-9]))"
+    rf"(?P<short_code>[A-Z][0-9]{{1,2}}(?:\.[0-9A-Za-z]{{1,6}}){{0,4}})"
+    rf"(?=[ \t]*(?:[.:\u2013\u2014-][ \t]*\S|[ \t]+[A-Z\u0600-\u06FF]))[^\n]*"
+    rf")",
+    flags=re.MULTILINE,
 )
 
 _DATE_WINDOW_RE = re.compile(
@@ -65,20 +82,191 @@ _RATE_TIER_RE = re.compile(
     r"[\s:=$-]*(?:[A-Z]{3}\s*)?(\d+(?:\.\d{1,2})?)"
 )
 
+_AMOUNT_PAT = (
+    r"(?<![0-9,.])(?:[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?"
+    r"|[0-9]{1,6}(?:\.[0-9]{1,2})?)(?![0-9]|,[0-9]|\.[0-9])"
+)
+_CURR_PAT = r"(?:AUD|NZD|AED|SAR|QAR|BHD|KWD|OMR|USD|EUR|GBP|A\$|NZ\$|US\$|\$|ريال|درهم)"
+_CURR_AMOUNT_PAT = (
+    rf"(?:{_CURR_PAT}[ \t]*(?P<amt_pre>{_AMOUNT_PAT})"
+    rf"|(?P<amt_post>{_AMOUNT_PAT})[ \t]*{_CURR_PAT})"
+)
+_HOURLY_SUFFIX_PAT = (
+    r"(?:[ \t]*/[ \t]*(?i:hr|hour)s?(?![A-Za-z])"
+    r"|[ \t]+(?i:per[ \t]+hour|hourly)(?![A-Za-z])"
+    r"|[ \t]+(?:للساعة|في[ \t]+الساعة))"
+)
+_TIER_LABEL_PAT = (
+    r"(?P<tier>"
+    r"(?i:friday[ \t]+prayer(?:[ \t]+window)?"
+    r"|weekend(?:[ \t]*/[ \t]*holiday)?"
+    r"|public[ \t]+holiday"
+    r"|after[- \t]+hours?"
+    r"|out[- \t]+of[- \t]+hours?"
+    r"|standard"
+    r"|business[ \t]+hours?"
+    r"|normal[ \t]+hours?)"
+    r"|صلاة[ \t]+الجمعة"
+    r"|(?:عطلة[ \t]+)?نهاية[ \t]+الأسبوع"
+    r"|خارج[ \t]+(?:ساعات|أوقات)[ \t]+العمل"
+    r"|القياسي|ساعات[ \t]+العمل[ \t]+الرسمية|ساعات[ \t]+العمل[ \t]+العادية|الساعات[ \t]+العادية"
+    r")"
+)
+_TIER_SEARCH_RE = re.compile(_TIER_LABEL_PAT)
+_NON_RATE_QUALIFIER_RE = re.compile(
+    r"(?i)\b(?:cap|capped|retainer|penalty|penalties|credit|credits|maximum|minimum|"
+    r"annual|annum|monthly|month|fixed|damages|fine|fines|covered|included|outside)\b"
+)
+_RATE_PASS1_RE = re.compile(
+    rf"{_CURR_AMOUNT_PAT}{_HOURLY_SUFFIX_PAT}"
+    rf"[ \t]*(?:\([ \t]*|(?i:for|during|in)[ \t]+)?{_TIER_LABEL_PAT}"
+)
+_RATE_PASS2_RE = re.compile(
+    rf"{_TIER_LABEL_PAT}(?P<gap>[^.,;()\n]{{0,32}}?){_CURR_AMOUNT_PAT}{_HOURLY_SUFFIX_PAT}"
+)
+_RATE_PASS3_RE = re.compile(
+    r"(?P<prefix>(?i:hourly[ \t]+(?:rate|fee|billing[ \t]+rate|charge)|rate[ \t]+per[ \t]+hour)"
+    r"|سعر[ \t]+الساعة|الأجر[ \t]+للساعة)"
+    rf"(?P<conn>[ \t]*(?:(?i:of|is|at)[ \t]+)?[:=-]?[ \t]*){_CURR_AMOUNT_PAT}"
+)
 
-def _is_arabic_letter(cp: int) -> bool:
-    return (
-        (0x0600 <= cp <= 0x065F)
-        or (0x066E <= cp <= 0x06D3)
-        or (0x06FA <= cp <= 0x06FF)
-        or (0xFB50 <= cp <= 0xFDFF)
-        or (0xFE70 <= cp <= 0xFEFF)
-    )
+
+def _canonicalize_tier_label(raw_tier: str) -> str:
+    t = raw_tier.strip().casefold()
+    if "friday" in t or "صلاة" in t:
+        return "FRIDAY_PRAYER_WINDOW"
+    if "weekend" in t or "holiday" in t or "نهاية" in t:
+        return "WEEKEND_HOLIDAY"
+    if "after" in t or "out" in t or "خارج" in t:
+        return "AFTER_HOURS"
+    return "STANDARD"
 
 
-def _is_non_lam_alef_presentation_form(cp: int) -> bool:
-    # Exclude U+FEF5..U+FEFC Lam-Alef ligatures which can appear in logical-order Arabic PDFs.
-    return (0xFB50 <= cp <= 0xFDFF) or (0xFE70 <= cp <= 0xFEF4) or (0xFEFD <= cp <= 0xFEFF)
+def _same_fragment_before(text: str, pos: int, max_chars: int = 28) -> str:
+    start = max(0, pos - max_chars)
+    chunk = text[start:pos]
+    for sep in (".", ";", "\n"):
+        idx = chunk.rfind(sep)
+        if idx != -1:
+            chunk = chunk[idx + 1 :]
+    return chunk
+
+
+def _same_fragment_after(text: str, pos: int, max_chars: int = 28) -> str:
+    chunk = text[pos : pos + max_chars]
+    for sep in (".", ";", "\n"):
+        idx = chunk.find(sep)
+        if idx != -1:
+            chunk = chunk[:idx]
+    return chunk
+
+
+def _parse_positive_amount(raw_amt: str) -> Decimal | None:
+    try:
+        val = Decimal(raw_amt.replace(",", "")).quantize(Decimal("0.01"))
+    except Exception:
+        return None
+    if not val.is_finite() or val <= Decimal("0.00"):
+        return None
+    return val
+
+
+_HAS_DIGIT_RE = re.compile(r"\d")
+_ARABIC_LETTER_RE = re.compile(
+    r"[\u0600-\u065F\u066E-\u06D3\u06FA-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
+_NON_LAM_PRES_RE = re.compile(r"[\uFB50-\uFDFF\uFE70-\uFEF4\uFEFD-\uFEFF]")
+_ARABIC_RANGE_RE = re.compile(r"[\u0600-\u06FF]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+
+
+def _extract_rate_overrides(seg_text: str) -> dict[str, Decimal]:
+    if not _HAS_DIGIT_RE.search(seg_text):
+        return {}
+    rate_overrides: dict[str, Decimal] = {}
+    claimed_spans: list[tuple[int, int]] = []
+
+    def _is_claimed(span: tuple[int, int]) -> bool:
+        s0, e0 = span
+        return any(not (e0 <= cs or s0 >= ce) for cs, ce in claimed_spans)
+
+    def _amt_group(m: re.Match[str]) -> tuple[str | None, tuple[int, int]]:
+        if m.group("amt_pre") is not None:
+            return m.group("amt_pre"), m.span("amt_pre")
+        return m.group("amt_post"), m.span("amt_post")
+
+    # Pass 0: Exact enum tokens (STANDARD AUD 245.00, etc.)
+    for m0 in _RATE_TIER_RE.finditer(seg_text):
+        amt = _parse_positive_amount(m0.group(2))
+        if amt is None:
+            continue
+        rate_overrides[m0.group(1)] = amt
+        claimed_spans.append(m0.span(2))
+
+    # Pass 1: Amount + explicit hourly suffix + tight tier label
+    for m1 in _RATE_PASS1_RE.finditer(seg_text):
+        raw_amt, a_span = _amt_group(m1)
+        if raw_amt is None or _is_claimed(a_span):
+            continue
+        if _NON_RATE_QUALIFIER_RE.search(_same_fragment_before(seg_text, m1.start(), 28)):
+            continue
+        amt = _parse_positive_amount(raw_amt)
+        if amt is None:
+            continue
+        tier = _canonicalize_tier_label(m1.group("tier"))
+        rate_overrides.setdefault(tier, amt)
+        claimed_spans.append(a_span)
+
+    # Pass 2: Tier label + tight bounded gap + amount + explicit hourly suffix
+    for m2 in _RATE_PASS2_RE.finditer(seg_text):
+        raw_amt, a_span = _amt_group(m2)
+        if raw_amt is None or _is_claimed(a_span):
+            continue
+        gap = m2.group("gap")
+        if _TIER_SEARCH_RE.search(gap) or _NON_RATE_QUALIFIER_RE.search(gap):
+            continue
+        if _NON_RATE_QUALIFIER_RE.search(_same_fragment_before(seg_text, m2.start(), 24)):
+            continue
+        amt = _parse_positive_amount(raw_amt)
+        if amt is None:
+            continue
+        tier = _canonicalize_tier_label(m2.group("tier"))
+        rate_overrides.setdefault(tier, amt)
+        claimed_spans.append(a_span)
+
+    # Pass 3: Explicit rate-phrase hourly prefix + currency-qualified amount
+    for m3 in _RATE_PASS3_RE.finditer(seg_text):
+        raw_amt, a_span = _amt_group(m3)
+        if raw_amt is None or _is_claimed(a_span):
+            continue
+        before_28 = _same_fragment_before(seg_text, m3.start(), 28)
+        after_28 = _same_fragment_after(seg_text, m3.end(), 28)
+        if _NON_RATE_QUALIFIER_RE.search(before_28) or _NON_RATE_QUALIFIER_RE.search(after_28):
+            continue
+        amt = _parse_positive_amount(raw_amt)
+        if amt is None:
+            continue
+        before_40 = _same_fragment_before(seg_text, m3.start(), 40)
+        tier_matches = list(_TIER_SEARCH_RE.finditer(before_40))
+        tier = (
+            _canonicalize_tier_label(tier_matches[-1].group("tier")) if tier_matches else "STANDARD"
+        )
+        rate_overrides.setdefault(tier, amt)
+        claimed_spans.append(a_span)
+
+    return rate_overrides
+
+
+def _extract_clause_header_code(match: re.Match[str]) -> str:
+    if match.group("kw_code") is not None:
+        return match.group("kw_code")
+    if match.group("annex_code") is not None:
+        return f"Annex {match.group('annex_code')}"
+    if match.group("struct_code") is not None:
+        return match.group("struct_code")
+    short_code = match.group("short_code")
+    assert short_code is not None
+    return short_code
 
 
 def _reverse_visual_rtl_line(line: str) -> str:
@@ -93,14 +281,8 @@ def normalize_bilingual_text(raw_text: str) -> str:
     unified = raw_text.replace("\r\n", "\n").replace("\r", "\n")
     out_lines: list[str] = []
     for raw_line in unified.split("\n"):
-        total_ar = 0
-        non_lam_pres = 0
-        for ch in raw_line:
-            cp = ord(ch)
-            if _is_arabic_letter(cp):
-                total_ar += 1
-                if _is_non_lam_alef_presentation_form(cp):
-                    non_lam_pres += 1
+        total_ar = len(_ARABIC_LETTER_RE.findall(raw_line))
+        non_lam_pres = len(_NON_LAM_PRES_RE.findall(raw_line)) if total_ar > 0 else 0
 
         working = (
             _reverse_visual_rtl_line(raw_line)
@@ -140,14 +322,8 @@ def anchor_local_date_window(
 
 def _classify_clause_language(clause_text: str) -> ClauseLanguage:
     stripped = _SCRUB_TOKEN_RE.sub("", clause_text)
-    ar_count = 0
-    lat_count = 0
-    for ch in stripped:
-        cp = ord(ch)
-        if 0x0600 <= cp <= 0x06FF:
-            ar_count += 1
-        elif ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
-            lat_count += 1
+    ar_count = len(_ARABIC_RANGE_RE.findall(stripped))
+    lat_count = len(_LATIN_LETTER_RE.findall(stripped))
     total = ar_count + lat_count
     if total == 0 or ar_count == 0:
         return "en"
@@ -199,6 +375,8 @@ def _classify_clause_category(
     coverage_markers = (
         "included coverage",
         "covered services",
+        "scope of managed services",
+        "scope of services",
         "in scope",
         "included in ayce",
         "النطاق المشمول",
@@ -340,7 +518,7 @@ class BilingualMsaParser:
             segments.append(("1.0", normalized))
         else:
             for idx, match in enumerate(matches):
-                code = match.group(1)
+                code = _extract_clause_header_code(match)
                 seg_start = match.start()
                 seg_end = matches[idx + 1].start() if (idx + 1) < len(matches) else len(normalized)
                 seg_text = normalized[seg_start:seg_end].strip()
@@ -354,10 +532,7 @@ class BilingualMsaParser:
             seen_codes[raw_code] = occurrence
             clause_code = raw_code if occurrence == 1 else f"{raw_code}.{occurrence}"
 
-            rate_overrides: dict[str, Decimal] = {}
-            for rate_match in _RATE_TIER_RE.finditer(seg_text):
-                tier_name = rate_match.group(1)
-                rate_overrides[tier_name] = Decimal(rate_match.group(2)).quantize(Decimal("0.01"))
+            rate_overrides = _extract_rate_overrides(seg_text)
 
             valid_from = default_valid_from
             valid_to = default_valid_to
