@@ -1256,6 +1256,10 @@ class ExternalOdooAdapter:
                     if parent_we is not None
                     else _parse_odoo_utc(mrec.get("date") or mrec["write_date"])
                 )
+                raw_msg_ts = mrec.get("date") or mrec.get("write_date")
+                msg_ts = (
+                    _parse_odoo_utc(raw_msg_ts) if raw_msg_ts not in (None, False, "") else None
+                )
                 note = self._sanitizer.parse_message(
                     tenant_id=tenant_id,
                     external_system="odoo_ext",
@@ -1271,6 +1275,7 @@ class ExternalOdooAdapter:
                         parent_we.external_agreement_ref if parent_we else None
                     ),
                     write_date=_parse_odoo_utc(mrec["write_date"]),
+                    message_timestamp=msg_ts,
                 )
                 chatter_notes.append(note)
 
@@ -1291,11 +1296,32 @@ class ExternalOdooAdapter:
         output_dir: Path,
         *,
         tenant_ids: Sequence[str] | None = None,
+        allow_missing_company_lookup: bool = False,
     ) -> Path:
         """Export External-Odoo JSONL records and contract attachments into a jump-box folder."""
         output_dir.mkdir(parents=True, exist_ok=True)
         contracts_dir = output_dir / "contracts"
         contracts_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            company_rows = self._client.call_model(
+                "res.company",
+                "search_read",
+                domain=[],
+                fields=["id", "partner_id"],
+                order="id asc",
+                context={"active_test": False},
+            )
+        except OdooRpcError:
+            if not allow_missing_company_lookup:
+                raise
+            company_rows = []
+
+        msp_partner_norms: set[str] = set()
+        for comp_row in company_rows if isinstance(company_rows, list) else []:
+            comp_p_norm = normalize_partner_ref(comp_row.get("partner_id"))
+            if comp_p_norm is not None:
+                msp_partner_norms.add(comp_p_norm)
 
         emp_rows = self._client.call_model(
             "hr.employee",
@@ -1320,70 +1346,89 @@ class ExternalOdooAdapter:
             order="id asc",
             context={"active_test": False},
         )
-        partner_rows = self._client.call_model(
-            "res.partner",
-            "search_read",
-            domain=[],
-            fields=[
-                "id",
-                "name",
-                "email",
-                "phone",
-                "vat",
-                "iban",
-                "parent_id",
-                "commercial_partner_id",
-                "is_company",
-                "tenant_slug",
-                "currency_code",
-                "work_calendar_code",
-                "tz",
-                "holiday_dates",
-                "regulatory_profile",
-                "required_clearances",
-                "write_date",
-            ],
-            order="id asc",
-            context={"active_test": False},
-        )
+        partner_fields_base = [
+            "id",
+            "name",
+            "email",
+            "phone",
+            "vat",
+            "iban",
+            "parent_id",
+            "commercial_partner_id",
+            "is_company",
+            "tenant_slug",
+            "currency_code",
+            "work_calendar_code",
+            "tz",
+            "holiday_dates",
+            "regulatory_profile",
+            "required_clearances",
+            "write_date",
+        ]
+        try:
+            partner_rows = self._client.call_model(
+                "res.partner",
+                "search_read",
+                domain=[],
+                fields=[*partner_fields_base, "mobile"],
+                order="id asc",
+                context={"active_test": False},
+            )
+        except OdooRpcError:
+            # Odoo 19+ removed res.partner.mobile; fall back cleanly without losing export.
+            partner_rows = self._client.call_model(
+                "res.partner",
+                "search_read",
+                domain=[],
+                fields=partner_fields_base,
+                order="id asc",
+                context={"active_test": False},
+            )
+
+        raw_partner_list = partner_rows if isinstance(partner_rows, list) else []
+
+        # Transitively exclude MSP res.company root(s), subsidiaries (parent_id descendants),
+        # and MSP staff contacts from customer tenants and partners.jsonl.
+        changed = True
+        while changed:
+            changed = False
+            for prow in raw_partner_list:
+                p_norm = normalize_partner_ref(prow.get("id"))
+                parent_norm = normalize_partner_ref(prow.get("parent_id"))
+                comm_norm = normalize_partner_ref(
+                    prow.get("commercial_partner_id") or prow.get("id")
+                )
+                if p_norm is None:
+                    continue
+                if parent_norm in msp_partner_norms or comm_norm in msp_partner_norms:
+                    if p_norm not in msp_partner_norms:
+                        msp_partner_norms.add(p_norm)
+                        changed = True
+                    if (
+                        prow.get("is_company")
+                        and comm_norm is not None
+                        and comm_norm not in msp_partner_norms
+                    ):
+                        msp_partner_norms.add(comm_norm)
+                        changed = True
 
         allowed_tids = set(tenant_ids) if tenant_ids is not None else None
-        root_id_to_tid: dict[int, str] = {}
-        export_partners: list[dict[str, Any]] = []
-        for prow in partner_rows if isinstance(partner_rows, list) else []:
+        candidate_root_id_to_tid: dict[int, str] = {}
+        explicit_root_ids: set[int] = set()
+        for prow in raw_partner_list:
             pid = int(prow["id"])
             comm = int(_m2o_id(prow.get("commercial_partner_id")) or pid)
-            if prow.get("is_company") and comm == pid:
-                t_slug = str(prow.get("tenant_slug") or f"tenant_odoo_{pid}")
-                if allowed_tids is None or t_slug in allowed_tids:
-                    root_id_to_tid[pid] = t_slug
-
-        for prow in partner_rows if isinstance(partner_rows, list) else []:
-            pid = int(prow["id"])
-            comm = int(_m2o_id(prow.get("commercial_partner_id")) or pid)
-            if comm not in root_id_to_tid:
+            pid_norm = normalize_partner_ref(pid)
+            comm_norm = normalize_partner_ref(comm)
+            if pid_norm in msp_partner_norms or comm_norm in msp_partner_norms:
                 continue
-            parent_ref = _m2o_id(prow.get("parent_id"))
-            export_partners.append(
-                {
-                    "id": pid,
-                    "name": prow.get("name") or "",
-                    "email": prow.get("email") or "",
-                    "phone": prow.get("phone") or "",
-                    "vat": prow.get("vat") or "",
-                    "iban": prow.get("iban") or "",
-                    "parent_id": int(parent_ref) if parent_ref is not None else None,
-                    "commercial_partner_id": comm,
-                    "is_company": bool(prow.get("is_company", False)),
-                    "tenant_id": root_id_to_tid[comm],
-                    "currency_code": prow.get("currency_code") or "AUD",
-                    "work_calendar_code": prow.get("work_calendar_code") or "ANZ_MON_FRI",
-                    "timezone_iana": prow.get("tz") or "UTC",
-                    "holiday_dates": _as_str_list(prow.get("holiday_dates")),
-                    "regulatory_profile": _as_str_list(prow.get("regulatory_profile")),
-                    "required_clearances": _as_str_list(prow.get("required_clearances")),
-                }
-            )
+            if prow.get("is_company") and comm == pid:
+                raw_slug = str(prow.get("tenant_slug") or "").strip()
+                t_slug = raw_slug or f"tenant_odoo_{pid}"
+                if allowed_tids is None or t_slug in allowed_tids:
+                    candidate_root_id_to_tid[pid] = t_slug
+                    if raw_slug or (allowed_tids is not None and t_slug in allowed_tids):
+                        explicit_root_ids.add(pid)
 
         export_employees: list[dict[str, Any]] = []
         for erow in emp_rows if isinstance(emp_rows, list) else []:
@@ -1406,22 +1451,129 @@ class ExternalOdooAdapter:
                 }
             )
 
+        candidate_root_keys = sorted(candidate_root_id_to_tid.keys())
         so_rows = self._client.call_model(
             "sale.order",
             "search_read",
-            domain=[["partner_id", "in", sorted(root_id_to_tid.keys())]],
+            domain=[["partner_id", "in", candidate_root_keys]],
             fields=None,
             order="id asc",
             context={"active_test": False},
         )
-        so_id_to_meta: dict[int, tuple[str, str]] = {}
         raw_so_list = so_rows if isinstance(so_rows, list) else []
+
+        raw_events_by_model: dict[str, list[dict[str, Any]]] = {}
+        for src_model in ("helpdesk.ticket", "project.task"):
+            erows = self._client.call_model(
+                src_model,
+                "search_read",
+                domain=[["partner_id", "in", candidate_root_keys]],
+                fields=None,
+                order="id asc",
+                context={"active_test": False},
+            )
+            raw_events_by_model[src_model] = erows if isinstance(erows, list) else []
+
+        active_partner_ids: set[int] = set()
+        for srow in raw_so_list:
+            spid = int(_m2o_id(srow.get("partner_id")) or 0)
+            if spid in candidate_root_id_to_tid:
+                active_partner_ids.add(spid)
+        for erows_list in raw_events_by_model.values():
+            for erow in erows_list:
+                epid = int(_m2o_id(erow.get("partner_id")) or 0)
+                if epid in candidate_root_id_to_tid:
+                    active_partner_ids.add(epid)
+
+        root_id_to_tid: dict[int, str] = {
+            pid: t_slug
+            for pid, t_slug in candidate_root_id_to_tid.items()
+            if pid in explicit_root_ids or pid in active_partner_ids
+        }
+
+        export_partners: list[dict[str, Any]] = []
+        exported_customer_norms: set[str] = set()
+        for prow in raw_partner_list:
+            pid = int(prow["id"])
+            comm = int(_m2o_id(prow.get("commercial_partner_id")) or pid)
+            pid_norm = normalize_partner_ref(pid)
+            comm_norm = normalize_partner_ref(comm)
+            if comm not in root_id_to_tid or pid_norm in msp_partner_norms:
+                continue
+            parent_ref = _m2o_id(prow.get("parent_id"))
+            export_partners.append(
+                {
+                    "id": pid,
+                    "name": prow.get("name") or "",
+                    "email": prow.get("email") or "",
+                    "phone": prow.get("phone") or "",
+                    "mobile": prow.get("mobile") or "",
+                    "vat": prow.get("vat") or "",
+                    "iban": prow.get("iban") or "",
+                    "parent_id": int(parent_ref) if parent_ref is not None else None,
+                    "commercial_partner_id": comm,
+                    "is_company": bool(prow.get("is_company", False)),
+                    "tenant_id": root_id_to_tid[comm],
+                    "currency_code": prow.get("currency_code") or "AUD",
+                    "work_calendar_code": prow.get("work_calendar_code") or "ANZ_MON_FRI",
+                    "timezone_iana": prow.get("tz") or "UTC",
+                    "holiday_dates": _as_str_list(prow.get("holiday_dates")),
+                    "regulatory_profile": _as_str_list(prow.get("regulatory_profile")),
+                    "required_clearances": _as_str_list(prow.get("required_clearances")),
+                }
+            )
+            if pid_norm is not None:
+                exported_customer_norms.add(pid_norm)
+            if comm_norm is not None:
+                exported_customer_norms.add(comm_norm)
+            if parent_ref is not None:
+                p_parent_norm = normalize_partner_ref(parent_ref)
+                if p_parent_norm is not None:
+                    exported_customer_norms.add(p_parent_norm)
+
+        export_scrub_entities: list[dict[str, Any]] = []
+        for prow in raw_partner_list:
+            pid = int(prow["id"])
+            comm = int(_m2o_id(prow.get("commercial_partner_id")) or pid)
+            parent_ref = _m2o_id(prow.get("parent_id"))
+            pid_norm = normalize_partner_ref(pid)
+            comm_norm = normalize_partner_ref(comm)
+            parent_norm = normalize_partner_ref(parent_ref)
+            if comm in root_id_to_tid and pid_norm not in msp_partner_norms:
+                continue
+            if (
+                pid_norm in exported_customer_norms
+                or comm_norm in exported_customer_norms
+                or parent_norm in exported_customer_norms
+            ):
+                continue
+            export_scrub_entities.append(
+                {
+                    "id": pid,
+                    "name": prow.get("name") or "",
+                    "email": prow.get("email") or "",
+                    "phone": prow.get("phone") or "",
+                    "mobile": prow.get("mobile") or "",
+                    "vat": prow.get("vat") or "",
+                    "iban": prow.get("iban") or "",
+                    "parent_id": int(parent_ref) if parent_ref is not None else None,
+                    "commercial_partner_id": comm,
+                    "is_company": bool(prow.get("is_company", False)),
+                }
+            )
+
+        so_id_to_meta: dict[int, tuple[str, str]] = {}
+        filtered_so_list = [
+            srow
+            for srow in raw_so_list
+            if int(_m2o_id(srow.get("partner_id")) or 0) in root_id_to_tid
+        ]
         att_meta = self._client.call_model(
             "ir.attachment",
             "search_read",
             domain=[
                 ["res_model", "=", "sale.order"],
-                ["res_id", "in", [int(s["id"]) for s in raw_so_list]],
+                ["res_id", "in", [int(s["id"]) for s in filtered_so_list]],
             ],
             fields=["id", "name", "res_id", "file_size"],
             order="id asc",
@@ -1450,11 +1602,9 @@ class ExternalOdooAdapter:
                 contract_files.append(rel_p)
 
         export_agreements: list[dict[str, Any]] = []
-        for srow in raw_so_list:
+        for srow in filtered_so_list:
             so_id = int(srow["id"])
             pid = int(_m2o_id(srow.get("partner_id")) or 0)
-            if pid not in root_id_to_tid:
-                continue
             tid = root_id_to_tid[pid]
             agr_ref = str(srow.get("name") or f"SO-{so_id}")
             so_id_to_meta[so_id] = (tid, agr_ref)
@@ -1483,15 +1633,7 @@ class ExternalOdooAdapter:
         export_events: list[dict[str, Any]] = []
         ev_meta: dict[tuple[str, int], tuple[str, str | None, str]] = {}
         for src_model in ("helpdesk.ticket", "project.task"):
-            erows = self._client.call_model(
-                src_model,
-                "search_read",
-                domain=[["partner_id", "in", sorted(root_id_to_tid.keys())]],
-                fields=None,
-                order="id asc",
-                context={"active_test": False},
-            )
-            for erow in erows if isinstance(erows, list) else []:
+            for erow in raw_events_by_model[src_model]:
                 ev_id = int(erow["id"])
                 pid = int(_m2o_id(erow.get("partner_id")) or 0)
                 if pid not in root_id_to_tid:
@@ -1593,7 +1735,7 @@ class ExternalOdooAdapter:
                     "record_name": mrow.get("record_name") or "",
                     "subject": mrow.get("subject") or "",
                     "body": mrow.get("body") or "",
-                    "date": mrow.get("date") or svc_str,
+                    "date": mrow.get("date") or mrow.get("write_date") or svc_str,
                     "write_date": mrow.get("write_date"),
                 }
             )
@@ -1604,6 +1746,7 @@ class ExternalOdooAdapter:
 
         _write_jsonl("employees.jsonl", export_employees)
         _write_jsonl("partners.jsonl", export_partners)
+        _write_jsonl("scrub_entities.jsonl", export_scrub_entities)
         _write_jsonl("agreements.jsonl", export_agreements)
         _write_jsonl("work_events.jsonl", export_events)
         _write_jsonl("timesheets.jsonl", export_timesheets)
@@ -1613,6 +1756,7 @@ class ExternalOdooAdapter:
                 {
                     "format_version": "1.0",
                     "exported_at": datetime.now(UTC).isoformat(),
+                    "scrubbed": False,
                     "tenants": sorted(root_id_to_tid.values()),
                     "contract_files": sorted(contract_files),
                 },

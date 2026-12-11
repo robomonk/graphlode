@@ -52,7 +52,8 @@ _SCRUB_TOKEN_RE = re.compile(
 
 _STRUCT_CLAUSE_BODY = r"(?:ORG_[0-9A-F]{10}|[A-Z]{2,8})-[A-Z]{2,12}-[0-9]{1,4}"
 _NON_CLAUSE_PREFIX_GUARD = (
-    r"(?!(?:AGR|SO|TKT|TASK|INC|CHG|PRB|REQ|WO|PO|INV|REF|MSG|TS|CR|SR|ISO)-)"
+    r"(?!(?:AGR|SO|TKT|TASK|INC|CHG|PRB|REQ|WO|PO|INV|REF|MSG|TS|CR|SR|ISO|"
+    r"NIST|CIS|AWS|PCI|SOC|CVE|CWE|RFC|FIPS|IEEE|OWASP|AZURE|GCP)-)"
 )
 
 _CLAUSE_HEADER_RE = re.compile(
@@ -70,6 +71,41 @@ _CLAUSE_HEADER_RE = re.compile(
     rf"(?=[ \t]*(?:[.:\u2013\u2014-][ \t]*\S|[ \t]+[A-Z\u0600-\u06FF]))[^\n]*"
     rf")",
     flags=re.MULTILINE,
+)
+
+_S_SECTION_HEADER_RE = re.compile(
+    r"^[ \t]*(?P<s_code>S(?P<s_num>[1-9][0-9]?)(?:\.[0-9A-Za-z]{1,6}){0,4})"
+    r"(?=[ \t]*(?:[.:\u2013\u2014-][ \t]*\S|[ \t]+[A-Z\u0600-\u06FF]))"
+    r"(?P<s_rest>[^\n]*)",
+    flags=re.MULTILINE,
+)
+
+_S_SEVERITY_HEADING_RE = re.compile(
+    r"^[ \t]*[.:\u2013\u2014-]?[ \t]*(?i:"
+    r"p[0-4](?:\b|[.:;\u2013\u2014-])"
+    r"|(?:sev(?:erity)?|priority|prio)(?:[ \t-]*[1-4]\b|[ \t]+"
+    r"(?:critical|urgent|high|medium|normal|low|major|minor)\b)"
+    r"|(?:critical|urgent|emergency|catastrophic|high|medium|moderate|normal|"
+    r"low|minor|major|cosmetic|informational)"
+    r"(?:[ \t]+(?:severity|priority|incident|outage|alert|issue|ticket|event|"
+    r"response|sla|fault|disruption)s?)?"
+    r"|(?:outage|incident|severity|priority|response[ \t]+time)"
+    r")(?:\b|[.:;\u2013\u2014-]|$)"
+)
+
+_INLINE_STRUCT_CODE_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-]){_NON_CLAUSE_PREFIX_GUARD}"
+    rf"(?P<code>{_STRUCT_CLAUSE_BODY})(?![A-Za-z0-9-])"
+)
+
+_INLINE_LEGAL_CUE_RE = re.compile(
+    r"(?i)(?:\b(?:pursuant[ \t]+to|under|per|follow(?:s|ing)?|governed[ \t]+by|"
+    r"subject[ \t]+to|defined[ \t]+(?:in|under|by)|specified[ \t]+(?:in|under)|"
+    r"set[ \t]+(?:out|forth)[ \t]+in|referenced[ \t]+in|in[ \t]+accordance[ \t]+with|"
+    r"clause|section|article|schedule|provision|rule|code|terms[ \t]+of)|"
+    r"(?:بموجب|وفق(?:\u0627\u064b|\u064b\u0627|\u0627)?[ \t]+ل(?:ـ)?|"
+    r"وفق|حسب|تحت|لبند|البند|المادة|الملحق|الفقرة))"
+    r"[\s:()\-\u2013\u2014]{1,16}$"
 )
 
 _DATE_WINDOW_RE = re.compile(
@@ -269,6 +305,135 @@ def _extract_clause_header_code(match: re.Match[str]) -> str:
     return short_code
 
 
+def _recover_s_section_headers(
+    normalized: str,
+    base_matches: list[re.Match[str]],
+) -> list[tuple[int, str, bool]]:
+    """Recover S1..S9 headings when an ascending S1->S2 non-severity progression exists."""
+    merged: dict[int, tuple[str, bool]] = {
+        m.start(): (_extract_clause_header_code(m), m.group("struct_code") is not None)
+        for m in base_matches
+    }
+    s_candidates = [
+        m
+        for m in _S_SECTION_HEADER_RE.finditer(normalized)
+        if _S_SEVERITY_HEADING_RE.match(m.group("s_rest")) is None
+    ]
+    top_s1 = [m for m in s_candidates if m.group("s_code") == "S1" and m.group("s_num") == "1"]
+    top_s2 = [m for m in s_candidates if m.group("s_code") == "S2" and m.group("s_num") == "2"]
+    has_ascending_progression = False
+    if top_s1 and top_s2:
+        m1 = top_s1[0]
+        m2 = top_s2[-1]
+        if m1.start() < m2.start():
+            between = normalized[m1.end() : m2.start()]
+            if "\n\n" in between or between.strip() != "" or len(m1.group("s_rest").strip()) >= 25:
+                has_ascending_progression = True
+    if has_ascending_progression:
+        for sm in s_candidates:
+            merged.setdefault(sm.start(), (sm.group("s_code"), False))
+    return [(pos, code, is_struct) for pos, (code, is_struct) in sorted(merged.items())]
+
+
+def _extract_inline_structured_segments(
+    normalized: str,
+    external_agreement_ref: str,
+    *,
+    max_total_chars: int = 4_000_000,
+) -> list[tuple[str, str]]:
+    """Fallback paragraph segmentation for prose SOWs declaring inline structured clause codes."""
+    paras = [p.strip() for p in re.split(r"\n[ \t]*\n+", normalized) if p.strip()]
+    if len(paras) == 1 and "\n" in normalized:
+        lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
+        if len(lines) > 1:
+            paras = lines
+
+    prefix_codes: dict[str, set[str]] = {}
+    prefix_para_indices: dict[str, set[int]] = {}
+    cued_codes: set[str] = set()
+    raw_matches_per_para: list[list[str]] = []
+
+    for p_idx, para in enumerate(paras):
+        seen_in_para: list[str] = []
+        seen_set: set[str] = set()
+        for m in _INLINE_STRUCT_CODE_RE.finditer(para):
+            code = m.group("code")
+            if code == external_agreement_ref:
+                continue
+            prefix = code.split("-", 1)[0]
+            prefix_codes.setdefault(prefix, set()).add(code)
+            prefix_para_indices.setdefault(prefix, set()).add(p_idx)
+            ctx_before = para[max(0, m.start() - 48) : m.start()]
+            if _INLINE_LEGAL_CUE_RE.search(ctx_before) is not None:
+                cued_codes.add(code)
+            if code not in seen_set:
+                seen_set.add(code)
+                seen_in_para.append(code)
+        raw_matches_per_para.append(seen_in_para)
+
+    valid_codes = {
+        code
+        for pfx, codes in prefix_codes.items()
+        for code in codes
+        if code in cued_codes or (len(codes) >= 2 and len(prefix_para_indices.get(pfx, set())) >= 2)
+    }
+    if not valid_codes:
+        return []
+
+    para_codes: list[list[str]] = [
+        [c for c in p_codes if c in valid_codes] for p_codes in raw_matches_per_para
+    ]
+    para_langs: list[ClauseLanguage] = [_classify_clause_language(p) for p in paras]
+
+    dedicated_codes: set[str] = set()
+    dedicated_by_code_lang: set[tuple[str, ClauseLanguage]] = set()
+    assigned_paras: dict[str, list[int]] = {}
+
+    for idx, p_codes in enumerate(para_codes):
+        if len(p_codes) == 1:
+            code = p_codes[0]
+            dedicated_codes.add(code)
+            dedicated_by_code_lang.add((code, para_langs[idx]))
+            assigned_paras.setdefault(code, []).append(idx)
+
+    for idx, p_codes in enumerate(para_codes):
+        if len(p_codes) < 2 or len(p_codes) > 4:
+            continue
+        p_lang = para_langs[idx]
+        if all((c, p_lang) in dedicated_by_code_lang for c in p_codes):
+            continue
+        if all(c in dedicated_codes for c in p_codes) and (
+            len(p_codes) >= 3 or p_lang == "bilingual"
+        ):
+            continue
+        for c in p_codes:
+            if (c, p_lang) in dedicated_by_code_lang:
+                continue
+            if c in dedicated_codes and (len(p_codes) >= 3 or p_lang == "bilingual"):
+                continue
+            assigned_paras.setdefault(c, []).append(idx)
+
+    ordered_codes = sorted(assigned_paras.keys(), key=lambda c: min(assigned_paras[c]))
+    segments: list[tuple[str, str]] = []
+    emitted_chars = 0
+    for code in ordered_codes:
+        unique_indices = sorted(set(assigned_paras[code]))
+        chunks: list[str] = []
+        seen_chunks: set[str] = set()
+        for idx in unique_indices:
+            p_txt = paras[idx]
+            if p_txt not in seen_chunks:
+                seen_chunks.add(p_txt)
+                chunks.append(p_txt)
+        if chunks:
+            joined = "\n\n".join(chunks)
+            if emitted_chars + len(joined) > max_total_chars:
+                break
+            emitted_chars += len(joined)
+            segments.append((code, joined))
+    return segments
+
+
 def _reverse_visual_rtl_line(line: str) -> str:
     mirrored = line[::-1].translate(_BRACKET_MIRROR_TABLE)
     return _LTR_ISLAND_RE.sub(lambda m: m.group(0)[::-1], mirrored)
@@ -305,8 +470,11 @@ def anchor_local_date_window(
     """Anchor bare YYYY-MM-DD bounds to ZoneInfo(timezone_iana) local midnight in UTC."""
     tz = ZoneInfo(timezone_iana)
     start_local = datetime(start_date.year, start_date.month, start_date.day, 0, 0, tzinfo=tz)
-    start_utc = start_local.astimezone(UTC)
-    if end_date is None:
+    try:
+        start_utc = start_local.astimezone(UTC)
+    except OverflowError:
+        start_utc = datetime.min.replace(tzinfo=UTC)
+    if end_date is None or end_date >= date.max:
         return start_utc, None
     exclusive_day = end_date + timedelta(days=1)
     end_local = datetime(
@@ -512,18 +680,31 @@ class BilingualMsaParser:
         if not normalized:
             return [], []
 
-        matches = list(_CLAUSE_HEADER_RE.finditer(normalized))
+        headers = _recover_s_section_headers(
+            normalized,
+            list(_CLAUSE_HEADER_RE.finditer(normalized)),
+        )
         segments: list[tuple[str, str]] = []
-        if not matches:
-            segments.append(("1.0", normalized))
-        else:
-            for idx, match in enumerate(matches):
-                code = _extract_clause_header_code(match)
-                seg_start = match.start()
-                seg_end = matches[idx + 1].start() if (idx + 1) < len(matches) else len(normalized)
-                seg_text = normalized[seg_start:seg_end].strip()
-                if seg_text:
-                    segments.append((code, seg_text))
+        only_struct_or_none = (not headers) or all(is_struct for _, _, is_struct in headers)
+        if only_struct_or_none:
+            inline_segs = _extract_inline_structured_segments(
+                normalized,
+                external_agreement_ref,
+                max_total_chars=self._max_extracted_chars * 2,
+            )
+            header_codes = {code for _, code, _ in headers}
+            if inline_segs and (not headers or len(inline_segs) > len(header_codes)):
+                segments = inline_segs
+
+        if not segments:
+            if not headers:
+                segments.append(("1.0", normalized))
+            else:
+                for idx, (seg_start, code, _) in enumerate(headers):
+                    seg_end = headers[idx + 1][0] if (idx + 1) < len(headers) else len(normalized)
+                    seg_text = normalized[seg_start:seg_end].strip()
+                    if seg_text:
+                        segments.append((code, seg_text))
 
         clauses: list[CanonicalContractClause] = []
         seen_codes: dict[str, int] = {}
@@ -538,14 +719,17 @@ class BilingualMsaParser:
             valid_to = default_valid_to
             win_match = _DATE_WINDOW_RE.search(seg_text)
             if win_match:
-                s_date = date.fromisoformat(win_match.group(1))
-                e_date = date.fromisoformat(win_match.group(2))
-                if e_date >= s_date:
-                    valid_from, valid_to = anchor_local_date_window(
-                        s_date,
-                        e_date,
-                        timezone_iana,
-                    )
+                try:
+                    s_date = date.fromisoformat(win_match.group(1))
+                    e_date = date.fromisoformat(win_match.group(2))
+                    if e_date >= s_date:
+                        valid_from, valid_to = anchor_local_date_window(
+                            s_date,
+                            e_date,
+                            timezone_iana,
+                        )
+                except (ValueError, OverflowError):
+                    pass
 
             category = _classify_clause_category(seg_text, rate_overrides)
             language = _classify_clause_language(seg_text)

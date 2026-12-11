@@ -6,6 +6,8 @@ import base64
 import json
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import uuid
 import warnings
@@ -1468,7 +1470,16 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
         assert any((exported_dir / "contracts").glob("*.pdf"))
         assert any((exported_dir / "contracts").glob("*.txt"))
 
-        # Round-trip exported directory into a .zip and load via ArchiveBundleAdapter
+        # Raw unscrubbed export (manifest.scrubbed=False + scrub_entities.jsonl) MUST be rejected
+        raw_unscrubbed_zip = tmp_path / "raw_unscrubbed.zip"
+        with zipfile.ZipFile(raw_unscrubbed_zip, "w") as zf:
+            for fpath in sorted(exported_dir.rglob("*")):
+                if fpath.is_file():
+                    zf.write(fpath, fpath.relative_to(exported_dir).as_posix())
+        with pytest.raises(ArchiveSecurityError):
+            ArchiveBundleAdapter(slug_prefix="arc_").load_bundle(raw_unscrubbed_zip)
+
+        # Round-trip exported directory through graphlode_scrub.py and load via ArchiveBundleAdapter
         (exported_dir / "studio_mappings.jsonl").write_text(
             json.dumps(
                 {
@@ -1482,11 +1493,24 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
             + "\n",
             encoding="utf-8",
         )
+        scrub_script = Path(__file__).resolve().parents[2] / "scripts" / "graphlode_scrub.py"
         rt_zip = tmp_path / "roundtrip.zip"
-        with zipfile.ZipFile(rt_zip, "w") as zf:
-            for fpath in sorted(exported_dir.rglob("*")):
-                if fpath.is_file():
-                    zf.write(fpath, fpath.relative_to(exported_dir).as_posix())
+        scrub_proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(scrub_script),
+                "--input-dir",
+                str(exported_dir),
+                "--output-zip",
+                str(rt_zip),
+                "--allow-pdf-text-convert",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert scrub_proc.returncode == 0, scrub_proc.stderr
         rt_bundle = ArchiveBundleAdapter(slug_prefix="arc_").load_bundle(rt_zip)
         assert rt_bundle.external_system == "archive_bundle"
         assert len(rt_bundle.clauses) == 2

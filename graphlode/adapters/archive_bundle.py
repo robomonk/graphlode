@@ -167,6 +167,7 @@ class ArchiveBundleAdapter:
         max_single_entry_bytes: int = 32 * 1024 * 1024,
         max_total_unpacked_bytes: int = 256 * 1024 * 1024,
         max_compression_ratio: float = 20.0,
+        require_scrubbed: bool = False,
         msa_parser: BilingualMsaParser | None = None,
         chatter_sanitizer: ChatterSanitizer | None = None,
     ) -> None:
@@ -179,6 +180,7 @@ class ArchiveBundleAdapter:
         self._max_single = max_single_entry_bytes
         self._max_total = max_total_unpacked_bytes
         self._max_ratio = max_compression_ratio
+        self._require_scrubbed = require_scrubbed
         self._parser = msa_parser or BilingualMsaParser()
         self._sanitizer = chatter_sanitizer or ChatterSanitizer()
 
@@ -283,9 +285,13 @@ class ArchiveBundleAdapter:
         existing_studio_mappings: Mapping[tuple[str, str], StudioMappingSpec] | None = None,
         control_employee_mapping: ControlEmployeeMappingSpec | None = None,
         verified_staff_approvers: Sequence[ControlStaffRosterItem] | None = None,
+        require_scrubbed: bool | None = None,
     ) -> CanonicalIngestionBundle:
         expected_tid = (
             validate_tenant_slug(expected_tenant_id) if expected_tenant_id is not None else None
+        )
+        eff_require_scrubbed = (
+            self._require_scrubbed if require_scrubbed is None else require_scrubbed
         )
         fd, _ = _open_verified_archive_fd(
             archive_path,
@@ -298,9 +304,24 @@ class ArchiveBundleAdapter:
 
         if "manifest.json" not in entries:
             raise ArchiveSecurityError("Archive is missing required manifest.json")
+        if "scrub_entities.jsonl" in entries or any(
+            Path(entry_name).name.casefold() == "scrub_entities.jsonl" for entry_name in entries
+        ):
+            raise ArchiveSecurityError(
+                "Archive contains prohibited pre-scrub file scrub_entities.jsonl"
+            )
 
         try:
             manifest_obj = self._parse_json_object(entries["manifest.json"], "manifest.json")
+            if "scrubbed" in manifest_obj:
+                if manifest_obj["scrubbed"] is not True:
+                    raise ArchiveSecurityError(
+                        "Archive manifest.json marks bundle as unscrubbed or invalid"
+                    )
+            elif eff_require_scrubbed:
+                raise ArchiveSecurityError(
+                    "Archive manifest.json must declare scrubbed=true when require_scrubbed=True"
+                )
             studio_rows = self._parse_jsonl(
                 entries.get("studio_mappings.jsonl"),
                 "studio_mappings.jsonl",
@@ -784,6 +805,8 @@ class ArchiveBundleAdapter:
                         crow.get("date") or crow.get("service_timestamp") or "2026-06-15T00:00:00Z"
                     )
                 )
+                raw_msg_dt = crow.get("date") or crow.get("write_date")
+                msg_dt = _parse_utc(raw_msg_dt) if raw_msg_dt not in (None, False, "") else None
                 note = self._sanitizer.parse_message(
                     tenant_id=tid,
                     external_system="archive_bundle",
@@ -797,6 +820,7 @@ class ArchiveBundleAdapter:
                     external_event_ref=ev_ref_opt,
                     external_agreement_ref=agr_ref_opt,
                     write_date=(_parse_utc(crow["write_date"]) if crow.get("write_date") else None),
+                    message_timestamp=msg_dt,
                 )
                 chatter_notes.append(note)
 
@@ -840,6 +864,7 @@ class ArchiveBundleAdapter:
             json.JSONDecodeError,
             KeyError,
             ValueError,
+            OverflowError,
             TypeError,
             InvalidOperation,
             ValidationError,

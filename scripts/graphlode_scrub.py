@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import unicodedata
 import urllib.parse
@@ -26,6 +27,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+SCRUBBER_VERSION = "0.1.4"
 
 _ALLOWED_ROOT_FILES = frozenset(
     {
@@ -39,6 +42,8 @@ _ALLOWED_ROOT_FILES = frozenset(
         "studio_mappings.jsonl",
     }
 )
+_SCRUB_ONLY_ROOT_FILES = frozenset({"scrub_entities.jsonl"})
+_PARTNER_PREFIX_RE = re.compile(r"^(?:res\.partner|partner):", flags=re.IGNORECASE)
 
 _MODEL_TO_JSONL: dict[str, tuple[str, ...]] = {
     "res.partner": ("partners.jsonl",),
@@ -1276,6 +1281,7 @@ class _JumpBoxScrubber:
         self._sentinel_split_re = re.compile(rf"(__GL_(?:KEEP|TOK)_{self._nonce}_\d+__)")
         self.escrow_reverse_map: dict[str, str] = {}
         self._alias_map: dict[str, str] = {}
+        self._alias_map_casefolded: set[str] = set()
         self._compiled_aliases: list[tuple[re.Pattern[str], str]] = []
         self._partner_tokens: dict[str, dict[str, str]] = {}
         self._employee_tokens: dict[str, dict[str, str]] = {}
@@ -1313,8 +1319,10 @@ class _JumpBoxScrubber:
         }
         for var in variants:
             v_clean = var.strip()
-            if len(v_clean) >= 3 and v_clean not in self._alias_map:
+            v_cf = v_clean.casefold()
+            if len(v_clean) >= 3 and v_cf not in self._alias_map_casefolded:
                 self._alias_map[v_clean] = replacement
+                self._alias_map_casefolded.add(v_cf)
 
     def _index_auth_structured_id(self, raw_id: str) -> None:
         cleaned = raw_id.strip()
@@ -1566,23 +1574,42 @@ class _JumpBoxScrubber:
             return True
         return not bool(_OPAQUE_STRUCTURAL_REF_RE.fullmatch(cleaned))
 
-    def index_entities(
+    def _index_partner_group(
         self,
         partners: Sequence[Mapping[str, Any]],
-        employees: Sequence[Mapping[str, Any]],
+        *,
+        record_partner_tokens: bool,
     ) -> None:
         parent_map: dict[str, str] = {}
         comm_map: dict[str, str] = {}
-        for prow in partners:
-            pid = str(prow["id"])
-            if prow.get("commercial_partner_id") not in (None, False, ""):
-                comm_map[pid] = str(prow["commercial_partner_id"])
-            if prow.get("parent_id") not in (None, False, ""):
-                parent_map[pid] = str(prow["parent_id"])
+        canonical_raw_by_norm: dict[str, str] = {}
+        for idx, prow in enumerate(partners):
+            raw_id = prow.get("id")
+            pid_key = (
+                _normalize_partner_ref(raw_id)
+                or (str(raw_id).strip() if raw_id not in (None, False, "") else "")
+                or f"_anon_{idx}"
+            )
+            if raw_id not in (None, False, "") and not isinstance(raw_id, (list, tuple)):
+                canonical_raw_by_norm.setdefault(pid_key, str(raw_id))
+            raw_comm = prow.get("commercial_partner_id")
+            comm_norm = _normalize_partner_ref(raw_comm)
+            if comm_norm is not None:
+                comm_map[pid_key] = comm_norm
+                if raw_comm not in (None, False, "") and not isinstance(raw_comm, (list, tuple)):
+                    canonical_raw_by_norm.setdefault(comm_norm, str(raw_comm))
+            raw_parent = prow.get("parent_id")
+            parent_norm = _normalize_partner_ref(raw_parent)
+            if parent_norm is not None:
+                parent_map[pid_key] = parent_norm
+                if raw_parent not in (None, False, "") and not isinstance(
+                    raw_parent, (list, tuple)
+                ):
+                    canonical_raw_by_norm.setdefault(parent_norm, str(raw_parent))
 
-        def _resolve_root_comm(pid: str) -> str:
+        def _resolve_root_comm(pid_key: str) -> str:
             visited: set[str] = set()
-            cur = comm_map.get(pid, pid)
+            cur = comm_map.get(pid_key, pid_key)
             while cur in parent_map and cur not in visited:
                 visited.add(cur)
                 nxt = comm_map.get(parent_map[cur], parent_map[cur])
@@ -1591,10 +1618,18 @@ class _JumpBoxScrubber:
                 cur = nxt
             return comm_map.get(cur, cur)
 
-        for prow in partners:
-            pid = str(prow["id"])
-            root_comm = _resolve_root_comm(pid)
-            org_hex = _hmac_token(self._salt, f"org:{root_comm}")
+        for idx, prow in enumerate(partners):
+            raw_id = prow.get("id")
+            pid = str(raw_id) if raw_id not in (None, False, "") else f"_anon_{idx}"
+            pid_key = _normalize_partner_ref(raw_id) or pid
+            root_comm = _resolve_root_comm(pid_key)
+            # Preserve exact v0.1.3 raw-ID HMAC consistency across parent/subsidiary hierarchies
+            hmac_comm_basis = (
+                canonical_raw_by_norm.get(root_comm, root_comm)
+                if record_partner_tokens
+                else root_comm
+            )
+            org_hex = _hmac_token(self._salt, f"org:{hmac_comm_basis}")
             org_tok = f"ORG_{org_hex}"
             org_domain = f"org-{org_hex.lower()}.scrubbed.invalid"
             is_comp = bool(prow.get("is_company", False))
@@ -1605,7 +1640,7 @@ class _JumpBoxScrubber:
                 email_tok = f"billing@{org_domain}" if prow.get("email") else ""
                 self._register_company_name(raw_name, org_tok, authoritative=True)
             else:
-                c_hex = _hmac_token(self._salt, f"contact:{root_comm}:{pid}")
+                c_hex = _hmac_token(self._salt, f"contact:{hmac_comm_basis}:{pid}")
                 name_tok = self._record_token(f"CONTACT_{c_hex}", raw_name)
                 email_tok = f"contact-{c_hex.lower()}@{org_domain}" if prow.get("email") else ""
                 self._register_person_name(raw_name, name_tok, authoritative=True)
@@ -1614,6 +1649,15 @@ class _JumpBoxScrubber:
                 cval = str(prow.get(comp_field) or "").strip()
                 if cval:
                     self._register_company_name(cval, org_tok, authoritative=True)
+            for m2o_field in ("commercial_partner_id", "parent_id"):
+                m2o_val = prow.get(m2o_field)
+                if (
+                    isinstance(m2o_val, (list, tuple))
+                    and len(m2o_val) >= 2
+                    and isinstance(m2o_val[1], str)
+                    and m2o_val[1].strip()
+                ):
+                    self._register_company_name(m2o_val[1].strip(), org_tok, authoritative=True)
 
             raw_email = str(prow.get("email") or "").strip()
             if raw_email:
@@ -1669,24 +1713,33 @@ class _JumpBoxScrubber:
                 self._add_alias(norm_ib, iban_tok, track_substring=False)
                 self._index_auth_structured_id(raw_iban)
 
-            tok_dict: dict[str, str] = {
-                "name": name_tok,
-                "email": email_tok,
-                "phone": phone_tok,
-                "vat": vat_tok,
-                "iban": iban_tok,
-            }
-            if "display_name" in prow:
-                tok_dict["display_name"] = name_tok
-            if "commercial_company_name" in prow:
-                tok_dict["commercial_company_name"] = (
-                    org_tok if prow.get("commercial_company_name") else ""
-                )
-            if "parent_name" in prow:
-                tok_dict["parent_name"] = org_tok if prow.get("parent_name") else ""
-            if "mobile" in prow:
-                tok_dict["mobile"] = mobile_tok
-            self._partner_tokens[pid] = tok_dict
+            if record_partner_tokens:
+                tok_dict: dict[str, str] = {
+                    "name": name_tok,
+                    "email": email_tok,
+                    "phone": phone_tok,
+                    "vat": vat_tok,
+                    "iban": iban_tok,
+                }
+                if "display_name" in prow:
+                    tok_dict["display_name"] = name_tok
+                if "commercial_company_name" in prow:
+                    tok_dict["commercial_company_name"] = (
+                        org_tok if prow.get("commercial_company_name") else ""
+                    )
+                if "parent_name" in prow:
+                    tok_dict["parent_name"] = org_tok if prow.get("parent_name") else ""
+                if "mobile" in prow:
+                    tok_dict["mobile"] = mobile_tok
+                self._partner_tokens[pid] = tok_dict
+
+    def index_entities(
+        self,
+        partners: Sequence[Mapping[str, Any]],
+        employees: Sequence[Mapping[str, Any]],
+        non_customer_partners: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        self._index_partner_group(partners, record_partner_tokens=True)
 
         for erow in employees:
             eid = str(erow["id"])
@@ -1747,6 +1800,11 @@ class _JumpBoxScrubber:
             if "mobile_phone" in erow:
                 emp_dict["mobile_phone"] = mob_tok
             self._employee_tokens[eid] = emp_dict
+
+        # Index scrub-only non-customer partners AFTER employees so dual-listed
+        # engineers consistently map to ENG_* (first-writer-wins in _add_alias).
+        if non_customer_partners:
+            self._index_partner_group(non_customer_partners, record_partner_tokens=False)
 
         self._rebuild_compiled_aliases()
 
@@ -2435,6 +2493,155 @@ def _convert_pdf_to_normalized_text(pdf_bytes: bytes, rel_path: str) -> str:
     return normalize_bilingual_text("\n".join(pages))
 
 
+def _normalize_partner_ref(raw: Any, tenant_id: str | None = None) -> str | None:
+    """Mirror graphlode/adapters/models.py normalize_partner_ref deterministically in stdlib."""
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        raw = raw[0]
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if tenant_id:
+        prefix = f"{tenant_id}:"
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+    cleaned = _PARTNER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned or None
+
+
+def _paths_alias(path_a: Path, path_b: Path) -> bool:
+    if path_a.resolve(strict=False) == path_b.resolve(strict=False):
+        return True
+    try:
+        if path_a.exists() and path_b.exists():
+            return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+    return False
+
+
+def _load_strict_jsonl_file(path: Path, *, label: str) -> list[dict[str, Any]]:
+    if path.is_symlink():
+        raise ValueError(f"{label} ({path}) must not be a symbolic link")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{label} ({path}) cannot be opened: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} ({path}) must be a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+
+    rows: list[dict[str, Any]] = []
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSON at {label}:{line_no}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object at {label}:{line_no}")
+            rows.append(parsed)
+    return rows
+
+
+def _extract_row_partner_norms(
+    row: Mapping[str, Any],
+    known_tenant_ids: Sequence[str] | set[str] = (),
+) -> set[str]:
+    row_tid = str(row.get("tenant_id") or row.get("tenant_slug") or "").strip() or None
+    tids_to_strip: set[str] = set(known_tenant_ids)
+    if row_tid is not None:
+        tids_to_strip.add(row_tid)
+    refs: set[str] = set()
+    for field in ("id", "commercial_partner_id", "parent_id", "external_tenant_ref"):
+        val = row.get(field)
+        n_plain = _normalize_partner_ref(val, None)
+        if n_plain is not None:
+            refs.add(n_plain)
+        for tid in tids_to_strip:
+            n_scoped = _normalize_partner_ref(val, tid)
+            if n_scoped is not None:
+                refs.add(n_scoped)
+    return refs
+
+
+def _assert_no_customer_partner_collision(
+    customer_partners: Sequence[Mapping[str, Any]],
+    non_customer_partners: Sequence[Mapping[str, Any]],
+) -> None:
+    if not non_customer_partners or not customer_partners:
+        return
+    customer_tids: set[str] = set()
+    for crow in customer_partners:
+        for tkey in ("tenant_id", "tenant_slug"):
+            tval = str(crow.get(tkey) or "").strip()
+            if tval:
+                customer_tids.add(tval)
+
+    customer_refs: set[str] = set()
+    parent_edges: dict[str, set[str]] = {}
+
+    def _add_edges(rows: Sequence[Mapping[str, Any]]) -> None:
+        for row in rows:
+            row_tid = str(row.get("tenant_id") or row.get("tenant_slug") or "").strip() or None
+            tids_scope = set(customer_tids)
+            if row_tid is not None:
+                tids_scope.add(row_tid)
+            id_norms: set[str] = set()
+            n_id = _normalize_partner_ref(row.get("id"), None)
+            if n_id is not None:
+                id_norms.add(n_id)
+            for tid in tids_scope:
+                n_sc = _normalize_partner_ref(row.get("id"), tid)
+                if n_sc is not None:
+                    id_norms.add(n_sc)
+            targets: set[str] = set()
+            for field in ("parent_id", "commercial_partner_id"):
+                n_t = _normalize_partner_ref(row.get(field), None)
+                if n_t is not None:
+                    targets.add(n_t)
+                for tid in tids_scope:
+                    n_ts = _normalize_partner_ref(row.get(field), tid)
+                    if n_ts is not None:
+                        targets.add(n_ts)
+            for src in id_norms:
+                parent_edges.setdefault(src, set()).update(targets)
+
+    for crow in customer_partners:
+        customer_refs.update(_extract_row_partner_norms(crow, customer_tids))
+    _add_edges(customer_partners)
+    _add_edges(non_customer_partners)
+
+    for idx, nrow in enumerate(non_customer_partners, start=1):
+        seeds = _extract_row_partner_norms(nrow, customer_tids)
+        visited: set[str] = set()
+        stack = list(seeds)
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur in customer_refs:
+                raise ValueError(
+                    f"Non-customer scrub entity row #{idx} collides with customer partner "
+                    f"reference {cur!r}"
+                )
+            for nxt in parent_edges.get(cur, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+
+
 def _load_jsonl_file(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -2467,7 +2674,7 @@ def _validate_input_allowlist(
             continue
         all_files.append(candidate)
         if "/" not in rel:
-            if rel not in _ALLOWED_ROOT_FILES:
+            if rel not in _ALLOWED_ROOT_FILES and rel not in _SCRUB_ONLY_ROOT_FILES:
                 violations.append(f"{rel} (unallowlisted root file)")
         elif rel.startswith("contracts/") and rel.count("/") == 1:
             lower = rel.lower()
@@ -2574,6 +2781,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional local jump-box path (mode 0600, outside .zip) for reverse token map",
     )
+    parser.add_argument(
+        "--non-customer-partners-jsonl",
+        type=Path,
+        default=None,
+        help=(
+            "Optional scrub-only JSONL of non-customer MSP/vendor res.partner records "
+            "(indexed for PII scrubbing and omitted from the emitted .zip)"
+        ),
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     input_dir: Path = args.input_dir
@@ -2582,9 +2798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: --input-dir {input_dir} is missing or a symlink", file=sys.stderr)
         return 2
 
-    if args.escrow_map_out is not None and args.escrow_map_out.resolve(
-        strict=False
-    ) == output_zip.resolve(strict=False):
+    if args.escrow_map_out is not None and _paths_alias(args.escrow_map_out, output_zip):
         print("ERROR: --escrow-map-out must not point to --output-zip", file=sys.stderr)
         return 2
 
@@ -2606,12 +2820,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         scrubber = _JumpBoxScrubber(salt)
 
         jsonl_rows_by_file: dict[str, list[dict[str, Any]]] = {}
+        non_customer_partners: list[dict[str, Any]] = []
         raw_contracts: dict[str, str] = {}
         pdf_rewrite_map: dict[str, str] = {}
+        partners_path = input_dir / "partners.jsonl"
+        in_dir_scrub_entities_path: Path | None = None
 
         for fpath in files:
             rel = fpath.relative_to(input_dir).as_posix()
-            if rel.endswith(".jsonl"):
+            if rel in _SCRUB_ONLY_ROOT_FILES:
+                if _paths_alias(fpath, output_zip):
+                    raise ValueError(f"{rel} must not alias --output-zip")
+                if args.escrow_map_out is not None and _paths_alias(fpath, args.escrow_map_out):
+                    raise ValueError(f"{rel} must not alias --escrow-map-out")
+                if partners_path.exists() and _paths_alias(fpath, partners_path):
+                    raise ValueError(f"{rel} must not alias partners.jsonl")
+                in_dir_scrub_entities_path = fpath
+                non_customer_partners.extend(_load_strict_jsonl_file(fpath, label=rel))
+            elif rel.endswith(".jsonl"):
                 jsonl_rows_by_file[rel] = _load_jsonl_file(fpath)
             elif rel.startswith("contracts/") and rel.lower().endswith(".pdf"):
                 txt_rel = f"contracts/{fpath.stem}.txt"
@@ -2620,9 +2846,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif rel.startswith("contracts/") and rel.lower().endswith((".txt", ".md")):
                 raw_contracts[rel] = normalize_bilingual_text(fpath.read_text(encoding="utf-8"))
 
+        if args.non_customer_partners_jsonl is not None:
+            cli_nc_path: Path = args.non_customer_partners_jsonl
+            if _paths_alias(cli_nc_path, output_zip):
+                raise ValueError("--non-customer-partners-jsonl must not alias --output-zip")
+            if args.escrow_map_out is not None and _paths_alias(cli_nc_path, args.escrow_map_out):
+                raise ValueError("--non-customer-partners-jsonl must not alias --escrow-map-out")
+            if partners_path.exists() and _paths_alias(cli_nc_path, partners_path):
+                raise ValueError("--non-customer-partners-jsonl must not alias partners.jsonl")
+            if in_dir_scrub_entities_path is not None and _paths_alias(
+                cli_nc_path, in_dir_scrub_entities_path
+            ):
+                raise ValueError(
+                    "--non-customer-partners-jsonl must not alias input_dir/scrub_entities.jsonl"
+                )
+            non_customer_partners.extend(
+                _load_strict_jsonl_file(cli_nc_path, label="--non-customer-partners-jsonl")
+            )
+
+        customer_partners = jsonl_rows_by_file.get("partners.jsonl", ())
+        _assert_no_customer_partner_collision(customer_partners, non_customer_partners)
+
         scrubber.index_entities(
-            jsonl_rows_by_file.get("partners.jsonl", ()),
+            customer_partners,
             jsonl_rows_by_file.get("employees.jsonl", ()),
+            non_customer_partners=non_customer_partners,
         )
         scrubber.harvest_bundle_context(
             jsonl_rows_by_file=jsonl_rows_by_file,
@@ -2636,15 +2884,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         zip_entries: dict[str, bytes] = {}
         for fpath in files:
             rel = fpath.relative_to(input_dir).as_posix()
-            if rel.startswith("contracts/"):
+            if rel.startswith("contracts/") or rel in _SCRUB_ONLY_ROOT_FILES:
                 continue
             if rel == "manifest.json":
                 manifest_obj = json.loads(fpath.read_text(encoding="utf-8"))
+                if not isinstance(manifest_obj, dict):
+                    raise ValueError("manifest.json must contain a JSON object")
                 scrubbed_manifest = scrubber.scrub_record(
                     rel,
                     manifest_obj,
                     pdf_rewrite_map=pdf_rewrite_map,
                 )
+                scrubbed_manifest["scrubbed"] = True
+                scrubbed_manifest["scrubber_version"] = SCRUBBER_VERSION
                 zip_entries[rel] = (
                     json.dumps(scrubbed_manifest, indent=2, sort_keys=True) + "\n"
                 ).encode("utf-8")
