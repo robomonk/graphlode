@@ -5,7 +5,8 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
 ## 1. Active Engineering & Scope Governance (v4.3)
 - `AGENTS.md` — Immutable repository engineering, SBOM (`<25` permissive deps), PostgreSQL `SAVEPOINT`, RLS, network profile, and `mail.mt_note` non-leakage laws.
 - `docs/PRODUCT_INVARIANTS.md` — Frozen Sprint-1 Elephant scope, YAGNI cut-list, and v4.3 commercial/UX invariants.
-- `docs/milestone_report_master_memory_v0_1_0.md` — `v0.1.0` Milestone Report & Master Handoff Memory consolidating commercial positioning, locked `AGENTS.md` invariants, commit lineage (`Modules 01–05`), verification metrics, and YC Spring 2027 Foundry roadmap.
+- `docs/milestone_report_master_memory_v0_1_3.md` — Active `v0.1.3` Elephant Master Handoff Memory (`219d500`, `12` SQL migrations, `107/107` tests @ `90.08%` branch coverage, `DEFECT-2026-001`..`011` closed, plus locked `v0.1.4` UI / `v0.2.0` leak-proof QLoRA + opt-in MCP sidecar / `v0.3.0` SOC 2 Type I roadmap commitments).
+- `docs/milestone_report_master_memory_v0_1_0.md` — Historical `v0.1.0` Milestone Report & Master Handoff Memory (`69d4b81`, Modules `01–05`).
 - `docs/multi_enclave_foundry_proving_ground.md` — Active Four-Enclave Clean-Room Operational Architecture (`Enclaves A/B/C/D`), Double-Blind Buyer PoV Protocol, Open-Weight Distillation & 5-Arm Ablation Proving Ground.
 - `docs/designs/` — EGM technical design specifications:
   - `docs/designs/01_substrate_and_ledger_concepts_brief.md` — Phase-1 EGM Brainstorm Concepts Brief (RFC Draft v0.1) for PostgreSQL 17 + Apache AGE + pgvector + 6-table `graphlode.ledger`.
@@ -20,9 +21,10 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - `docs/designs/05_workbench_and_dual_scorecard.md` — Approved & Implemented (`8c21b9b..69d4b81`) EGM Specification for Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`5 / 24` SBOM preserved).
   - `docs/designs/06_v0_1_1_redteam_hardening.md` — Approved & Implemented (`v0.1.1`) EGM Specification for Enclave C Red-Team Hardening & Board-Gate Remediation (`DEFECT-2026-001`..`004` + `13 / 14` CISO/CFO advisories; `sql/migrations/` `0001`–`0010`; `5 / 24` SBOM, `6 + 3` tables, `FORCE RLS`, and `GL001`–`GL009` preserved).
   - `docs/designs/07_v0_1_2_immediate_trigger_and_scrubber_hotfix.md` — Approved & Implemented (`v0.1.2`) Surgical Certification Hotfix Specification closing `DEFECT-2026-005` (`0011_immediate_trigger_volatility.sql` `VOLATILE` conservation trigger + `<2`-leg `GL001` guard under `SET CONSTRAINTS ALL IMMEDIATE`) and `DEFECT-2026-006` (punctuation-safe ABN/domestic landline lookarounds + HTML `<br>`/`</p>`/`--` signature-block harvesting in stdlib `scripts/graphlode_scrub.py`; `sql/migrations/` `0001`–`0011`).
-  - `docs/designs/08_v0_1_3_enclave_c_intake_hardening.md` — Approved (`v0.1.3`) Enclave C Intake & Black-Box Settlement Hardening Specification closing `DEFECT-2026-007` through `DEFECT-2026-011` (`0012_staff_authority_and_approvers.sql`, `0` new tables, `5 / 24` runtime SBOM preserved).
+  - `docs/designs/08_v0_1_3_enclave_c_intake_hardening.md` — Approved & Implemented (`v0.1.3`, `219d500`) Enclave C Intake & Black-Box Settlement Hardening Specification closing `DEFECT-2026-007` through `DEFECT-2026-011` (`0012_staff_authority_and_approvers.sql`, `0` new tables, `5 / 24` runtime SBOM preserved).
 
-## 2. Canonical Empirical Validation Artifacts (`founder/` — v4.2)
+## 2. Canonical Empirical Validation Artifacts & Strategic Roadmap (`founder/` — v4.2 / v4.3)
+- `founder/roadmap.md` — Active `v0.1.3` -> `v0.3.0+` Product, Sovereignty & Commercial Roadmap (Option A `v0.1.4` Workbench UI polish, Sprint 2 real-data PoVs, `v0.2.0` leak-proof customer-hosted `DFSDT` QLoRA + opt-in MCP sidecar plugin bus, `v0.3.0` SOC 2 Type I / ISO 27001 technical closures & Phase-1B HaloPSA expansion).
 - `founder/CONTEXT.md` & `founder/idea.md` — Scrubbed v4.2 business context and product definition.
 - `founder/board.md` & `founder/board/{brief.md, monopoly.md, offers.md, product.md}` — Post-empirical Board evaluation (`7.7/10`, `8/8/7`, 7-gate checklist).
 - `founder/competitors.md` & `founder/competitors.csv` — Bottom-up GCC/ANZ/UK External-Odoo vs. HaloPSA market verification & competitor teardown.
