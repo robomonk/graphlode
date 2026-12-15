@@ -1279,47 +1279,34 @@ def generate_synthetic_world(seed: int = 20261208) -> SyntheticWorld:
             tier_rate = Decimal(rc_matrix[rate_tier])
 
             if arch == "PREPAID_BLOCK":
-                # Careful cumulative prepaid tracking:
-                # idx 0: 2.00 (cum 2.00), idx 1: 1.50 (cum 3.50), idx 2: 2.00 variation,
-                # idx 3: 1.50 (cum 5.00), idx 8: 2.50 (cum 7.50), idx 9: 2.00 (cum 9.50),
-                # idx 10: hits GL006 and splits remaining (2.50 anz_02 / 0.50 gcc_02) + variation
+                # Chronological monthly prepaid pool exhaustion (DEFECT-2026-017):
+                # June pool cap = 12.00h (tenant_anz_02) / 10.00h (tenant_gcc_02).
+                # idx 0..2 + 4 burn 2.50+2.50+2.50+2.00 = 9.50h (all <= Jun 16 05:00 UTC),
+                # idx 3 triggers GL009 on covered delivery (Jun 16 19:30),
+                # idx 5 applies internal AM waiver (QBR goodwill),
+                # idx 6 hits GL006 and splits remaining (2.50 / 0.50) + variation (1.50 / 2.50),
+                # idx 7 (August) hits GL004 expired waiver and resets into fresh August pool,
+                # idx 8 triggers GL005 missing provenance on variation (June pool exhausted),
+                # idx 9..29 book June variations after pool exhaustion.
                 if local_idx == 0:
                     attempt_err = "GL001"
-                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.00")}
+                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.50")}
                 elif local_idx == 1:
                     attempt_err = "GL003"
-                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("1.50")}
+                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.50")}
                 elif local_idx == 2:
-                    attempt_err = "GL005"
-                    val = (Decimal("2.00") * tier_rate).quantize(Decimal("0.01"))
-                    bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": Decimal("2.00")}
-                    realization_vals = {"HARD_EXTERNAL_CASH": val}
+                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.50")}
                 elif local_idx == 3:
                     attempt_err = "GL009"
-                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("1.50")}
+                    bucket_hours = {"COVERED_AYCE_DELIVERY": Decimal("1.50")}
                 elif local_idx == 4:
-                    val = (Decimal("2.00") * tier_rate).quantize(Decimal("0.01"))
-                    bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": Decimal("2.00")}
-                    realization_vals = {"HARD_EXTERNAL_CASH": val}
+                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.00")}
                 elif local_idx == 5:
                     waiver_applied = True
                     val = (Decimal("1.50") * tier_rate).quantize(Decimal("0.01"))
                     bucket_hours = {"QBR_GOODWILL_LEDGER": Decimal("1.50")}
                     realization_vals = {"QBR_GOODWILL_MEMO": val}
                 elif local_idx == 6:
-                    val = (Decimal("2.00") * tier_rate).quantize(Decimal("0.01"))
-                    bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": Decimal("2.00")}
-                    realization_vals = {"HARD_EXTERNAL_CASH": val}
-                elif local_idx == 7:
-                    attempt_err = "GL004"
-                    val = (Decimal("2.00") * tier_rate).quantize(Decimal("0.01"))
-                    bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": Decimal("2.00")}
-                    realization_vals = {"HARD_EXTERNAL_CASH": val}
-                elif local_idx == 8:
-                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.50")}
-                elif local_idx == 9:
-                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.00")}
-                elif local_idx == 10:
                     attempt_err = "GL006"
                     rem = Decimal("2.50") if base_slug == "tenant_anz_02" else Decimal("0.50")
                     over = Decimal("1.50") if base_slug == "tenant_anz_02" else Decimal("2.50")
@@ -1328,6 +1315,14 @@ def generate_synthetic_world(seed: int = 20261208) -> SyntheticWorld:
                         "PREPAID_BLOCK_BURNDOWN": rem,
                         "VARIATION_DRAFT_OR_APPROVED": over,
                     }
+                    realization_vals = {"HARD_EXTERNAL_CASH": val}
+                elif local_idx == 7:
+                    attempt_err = "GL004"
+                    bucket_hours = {"PREPAID_BLOCK_BURNDOWN": Decimal("2.00")}
+                elif local_idx == 8:
+                    attempt_err = "GL005"
+                    val = (Decimal("2.00") * tier_rate).quantize(Decimal("0.01"))
+                    bucket_hours = {"VARIATION_DRAFT_OR_APPROVED": Decimal("2.00")}
                     realization_vals = {"HARD_EXTERNAL_CASH": val}
                 else:
                     hrs = Decimal("1.50") if local_idx % 2 == 0 else Decimal("1.00")

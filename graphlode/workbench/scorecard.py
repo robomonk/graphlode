@@ -256,7 +256,11 @@ class ScorecardService:
                                    COALESCE(
                                        SUM(cl.debit_hours - cl.credit_hours)
                                        FILTER (
-                                           WHERE cl.bucket = 'VARIATION_DRAFT_OR_APPROVED'
+                                           WHERE cl.bucket IN (
+                                               'VARIATION_DRAFT_OR_APPROVED',
+                                               'COVERED_AYCE_DELIVERY',
+                                               'PREPAID_BLOCK_BURNDOWN'
+                                           )
                                              AND cl.realization_class = 'INTERCEPTED_SALARIED_HOURS'
                                        ),
                                        0
@@ -270,7 +274,11 @@ class ScorecardService:
                                            END
                                        )
                                        FILTER (
-                                           WHERE cl.bucket = 'VARIATION_DRAFT_OR_APPROVED'
+                                           WHERE cl.bucket IN (
+                                               'VARIATION_DRAFT_OR_APPROVED',
+                                               'COVERED_AYCE_DELIVERY',
+                                               'PREPAID_BLOCK_BURNDOWN'
+                                           )
                                              AND cl.realization_class = 'INTERCEPTED_SALARIED_HOURS'
                                        ),
                                        0
@@ -379,9 +387,18 @@ class ScorecardService:
                              WHERE we.tenant_id = %s
                                AND we.service_timestamp >= %s
                                AND we.service_timestamp < %s
-                               AND cl.bucket IN (
-                                   'VARIATION_DRAFT_OR_APPROVED',
-                                   'QBR_GOODWILL_LEDGER'
+                               AND (
+                                   cl.bucket IN (
+                                       'VARIATION_DRAFT_OR_APPROVED',
+                                       'QBR_GOODWILL_LEDGER'
+                                   )
+                                   OR (
+                                       cl.bucket IN (
+                                           'COVERED_AYCE_DELIVERY',
+                                           'PREPAID_BLOCK_BURNDOWN'
+                                       )
+                                       AND cl.realization_class = 'INTERCEPTED_SALARIED_HOURS'
+                                   )
                                )
                              GROUP BY we.event_id,
                                       we.agreement_id,
@@ -496,8 +513,14 @@ class ScorecardService:
                 col_b2_val += n_val
             elif b_name == "COVERED_AYCE_DELIVERY":
                 covered_hrs += n_hrs
+                if r_cls == "INTERCEPTED_SALARIED_HOURS":
+                    col_b1_hrs += n_hrs
+                    col_b1_val += n_val
             elif b_name == "PREPAID_BLOCK_BURNDOWN":
                 prepaid_period_hrs += n_hrs
+                if r_cls == "INTERCEPTED_SALARIED_HOURS":
+                    col_b1_hrs += n_hrs
+                    col_b1_val += n_val
 
         win_seconds = Decimal(str((p_end - p_start).total_seconds()))
         win_days_exact = win_seconds / _SECONDS_PER_DAY
@@ -585,7 +608,12 @@ class ScorecardService:
             ev_id = l_row[0] if isinstance(l_row[0], UUID) else UUID(str(l_row[0]))
             ag_id = l_row[1] if isinstance(l_row[1], UUID) else UUID(str(l_row[1]))
             b_lit = cast(
-                Literal["VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER"],
+                Literal[
+                    "VARIATION_DRAFT_OR_APPROVED",
+                    "QBR_GOODWILL_LEDGER",
+                    "COVERED_AYCE_DELIVERY",
+                    "PREPAID_BLOCK_BURNDOWN",
+                ],
                 str(l_row[7]),
             )
             rc_lit = cast(

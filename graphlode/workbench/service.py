@@ -27,7 +27,9 @@ from graphlode.adapters.models import (
     AgreementArchetype,
     CanonicalContractClause,
     CanonicalIngestionBundle,
+    ClauseRole,
     IngestionDiagnostic,
+    PrepaidResetCadence,
     StudioMappingSpec,
     StudioMappingUpsertRequest,
     StudioMappingUpsertResponse,
@@ -83,6 +85,15 @@ from graphlode.workbench.models import (
     OnboardingRunbookSummary,
     OnboardingStateResponse,
     OnboardingWaiverSummary,
+    SopBucket,
+    SopPredicateApproveRequest,
+    SopPredicateEffect,
+    SopPredicateListResponse,
+    SopPredicateMutationResponse,
+    SopPredicateRevokeRequest,
+    SopPredicateStatus,
+    SopPredicateSummary,
+    SopPredicateUpsertRequest,
     TenantDirectoryItem,
     TenantDirectoryResponse,
     TriageWorkbenchStateResponse,
@@ -100,6 +111,41 @@ def _decode_json_dict(raw: Any) -> dict[str, Any]:
         if isinstance(loaded, dict):
             return loaded
     return {}
+
+
+def _decode_json_list(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return [dict(x) for x in raw if isinstance(x, dict)]
+    if isinstance(raw, str):
+        loaded = json.loads(raw)
+        if isinstance(loaded, list):
+            return [dict(x) for x in loaded if isinstance(x, dict)]
+    return []
+
+
+def _sop_row_to_summary(row: tuple[Any, ...]) -> SopPredicateSummary:
+    pred_id = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
+    agr_id: UUID | None = None
+    if row[2] is not None:
+        agr_id = row[2] if isinstance(row[2], UUID) else UUID(str(row[2]))
+    return SopPredicateSummary(
+        predicate_id=pred_id,
+        tenant_id=str(row[1]),
+        agreement_id=agr_id,
+        sop_rule_code=str(row[3]),
+        status=cast(SopPredicateStatus, str(row[4])),
+        source_doc_sha256=str(row[5]).strip(),
+        signed_doc_sha256=str(row[6]).strip() if row[6] is not None else None,
+        signed_off_by=str(row[7]) if row[7] is not None else None,
+        signed_off_at=row[8],
+        applies_to_buckets=[cast(SopBucket, str(b)) for b in (row[9] or [])],
+        condition_ast=_decode_json_dict(row[10]),
+        effect=cast(SopPredicateEffect, str(row[11])),
+        effect_params=_decode_json_dict(row[12]),
+        remediation_hint=str(row[13]),
+        created_at=row[14],
+        updated_at=row[15],
+    )
 
 
 class WorkbenchService:
@@ -344,7 +390,12 @@ class WorkbenchService:
                                       = a.external_agreement_ref
                            ) AS clause_count,
                            NULLIF(pg_catalog.btrim(a.signed_terms_sha256), '')
-                               AS signed_terms_sha256
+                               AS signed_terms_sha256,
+                           COALESCE(a.rate_schedule, '[]'::jsonb),
+                           COALESCE(a.realization_routing, '{}'::jsonb),
+                           a.prepaid_reset_cadence,
+                           a.b1_value_covered_delivery,
+                           a.b1_covered_salaried_rate
                       FROM graphlode.agreements a
                      WHERE a.tenant_id = %s
                      ORDER BY a.external_agreement_ref ASC, a.agreement_id ASC;
@@ -359,7 +410,8 @@ class WorkbenchService:
                            COALESCE(external_entity_ref, ''),
                            entity_type,
                            canonical_payload,
-                           valid_window::text
+                           valid_window::text,
+                           clause_role
                       FROM graphlode.domain_entities
                      WHERE tenant_id = %s
                        AND tx_superseded_at IS NULL
@@ -375,6 +427,32 @@ class WorkbenchService:
                     (tid,),
                 )
                 ent_rows = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT predicate_id,
+                           tenant_id,
+                           agreement_id,
+                           sop_rule_code,
+                           status,
+                           source_doc_sha256,
+                           signed_doc_sha256,
+                           signed_off_by,
+                           signed_off_at,
+                           applies_to_buckets,
+                           condition_ast,
+                           effect,
+                           effect_params,
+                           remediation_hint,
+                           created_at,
+                           updated_at
+                      FROM graphlode.tenant_sop_predicates
+                     WHERE tenant_id = %s
+                     ORDER BY agreement_id NULLS FIRST, sop_rule_code ASC;
+                    """,
+                    (tid,),
+                )
+                sop_rows = cur.fetchall()
                 conn.rollback()
         except psycopg.Error as exc:
             mapped = map_psycopg_error(exc)
@@ -388,6 +466,17 @@ class WorkbenchService:
         for a_row in agr_rows:
             rc_raw = _decode_json_dict(a_row[9])
             rc_matrix = {str(k): Decimal(str(v)) for k, v in rc_raw.items()}
+            sched_list = _decode_json_list(a_row[15])
+            routing_raw = _decode_json_dict(a_row[16])
+            routing_map = {str(k): str(v) for k, v in routing_raw.items()}
+            cadence_val = cast(
+                PrepaidResetCadence,
+                str(a_row[17]) if str(a_row[17]) in {"MONTHLY", "AGREEMENT_TERM"} else "MONTHLY",
+            )
+            b1_opt = bool(a_row[18])
+            b1_rate = (
+                Decimal(str(a_row[19])).quantize(Decimal("0.01")) if a_row[19] is not None else None
+            )
             agreements.append(
                 OnboardingAgreementSummary(
                     agreement_id=a_row[0] if isinstance(a_row[0], UUID) else UUID(str(a_row[0])),
@@ -400,6 +489,11 @@ class WorkbenchService:
                     target_ehr_floor=Decimal(str(a_row[7])),
                     prepaid_hours_cap=Decimal(str(a_row[8])),
                     rate_card_matrix=rc_matrix,
+                    rate_schedule=sched_list,
+                    realization_routing=routing_map,
+                    prepaid_reset_cadence=cadence_val,
+                    b1_value_covered_delivery=b1_opt,
+                    b1_covered_salaried_rate=b1_rate,
                     ruleset_status=cast(
                         Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"],
                         str(a_row[10]),
@@ -415,6 +509,7 @@ class WorkbenchService:
         waivers: list[OnboardingWaiverSummary] = []
         studio_mappings: list[StudioMappingSpec] = []
         runbooks: list[OnboardingRunbookSummary] = []
+        sop_predicates: list[SopPredicateSummary] = [_sop_row_to_summary(r) for r in sop_rows]
 
         for e_row in ent_rows:
             e_uid = e_row[0] if isinstance(e_row[0], UUID) else UUID(str(e_row[0]))
@@ -422,6 +517,19 @@ class WorkbenchService:
             etype = str(e_row[2])
             payload = _decode_json_dict(e_row[3])
             v_win = str(e_row[4])
+            raw_crole = e_row[5] if e_row[5] is not None else payload.get("clause_role")
+            eff_crole: ClauseRole | None = (
+                cast(ClauseRole, str(raw_crole))
+                if str(raw_crole)
+                in {
+                    "COVERED_SCOPE",
+                    "BILLABLE_VARIATION",
+                    "PREPAID_POOL",
+                    "GOODWILL_WAIVER",
+                    "ANY",
+                }
+                else None
+            )
 
             if etype == "contract_clause":
                 ro_raw = payload.get("rate_overrides")
@@ -441,6 +549,7 @@ class WorkbenchService:
                         ),
                         clause_code=str(payload.get("clause_code", ext_ref)),
                         clause_category=str(payload.get("clause_category", "general")),
+                        clause_role=eff_crole,
                         language=str(payload.get("language", "en")),
                         sanitized_text=str(payload.get("sanitized_text", "")),
                         rate_overrides=ro_map,
@@ -508,6 +617,7 @@ class WorkbenchService:
             waivers=waivers,
             studio_mappings=studio_mappings,
             runbooks=runbooks,
+            sop_predicates=sop_predicates,
             diagnostics=diagnostics,
             latency_us=elapsed_us,
         )
@@ -974,6 +1084,11 @@ class WorkbenchService:
         final_ehr = Decimal("1.00")
         final_cap = Decimal("0.00")
         final_rc: dict[str, Decimal] = {}
+        final_sched: list[dict[str, Any]] = []
+        final_routing: dict[str, str] = {}
+        final_cadence: PrepaidResetCadence = "MONTHLY"
+        final_b1_opt = False
+        final_b1_rate: Decimal | None = None
         final_status: Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"] = "DRAFT_UNVERIFIED"
         terms_changed = False
         post_sha = ""
@@ -1002,7 +1117,12 @@ class WorkbenchService:
                            COALESCE(
                                NULLIF(pg_catalog.btrim(signed_terms_sha256), ''),
                                graphlode.compute_agreement_terms_sha256(%s, agreement_id)
-                           ) AS prior_sha
+                           ) AS prior_sha,
+                           COALESCE(rate_schedule, '[]'::jsonb),
+                           COALESCE(realization_routing, '{}'::jsonb),
+                           prepaid_reset_cadence,
+                           b1_value_covered_delivery,
+                           b1_covered_salaried_rate
                       FROM graphlode.agreements
                      WHERE tenant_id = %s AND agreement_id = %s
                      FOR UPDATE;
@@ -1025,6 +1145,16 @@ class WorkbenchService:
                 }
                 was_signed_off = str(row[6]) == "SDM_SIGNED_OFF"
                 prior_sha = str(row[7]).strip() if row[7] is not None else ""
+                cur_sched = _decode_json_list(row[8])
+                cur_routing = {str(k): str(v) for k, v in _decode_json_dict(row[9]).items()}
+                cur_cadence = cast(
+                    PrepaidResetCadence,
+                    str(row[10]) if str(row[10]) in {"MONTHLY", "AGREEMENT_TERM"} else "MONTHLY",
+                )
+                cur_b1_opt = bool(row[11])
+                cur_b1_rate = (
+                    Decimal(str(row[12])).quantize(Decimal("0.01")) if row[12] is not None else None
+                )
 
                 final_arch = request.archetype if request.archetype is not None else cur_arch
                 final_mrr = request.monthly_mrr if request.monthly_mrr is not None else cur_mrr
@@ -1039,10 +1169,37 @@ class WorkbenchService:
                     if request.rate_card_matrix is not None
                     else cur_rc
                 )
+                final_sched = (
+                    list(request.rate_schedule) if request.rate_schedule is not None else cur_sched
+                )
+                final_routing = (
+                    dict(request.realization_routing)
+                    if request.realization_routing is not None
+                    else cur_routing
+                )
+                final_cadence = (
+                    request.prepaid_reset_cadence
+                    if request.prepaid_reset_cadence is not None
+                    else cur_cadence
+                )
+                final_b1_opt = (
+                    request.b1_value_covered_delivery
+                    if request.b1_value_covered_delivery is not None
+                    else cur_b1_opt
+                )
+                if request.clear_b1_covered_salaried_rate:
+                    final_b1_rate = None
+                elif request.b1_covered_salaried_rate is not None:
+                    final_b1_rate = request.b1_covered_salaried_rate
+                else:
+                    final_b1_rate = cur_b1_rate
+
                 rc_json = json.dumps(
                     {k: f"{v:.2f}" for k, v in sorted(final_rc.items())},
                     sort_keys=True,
                 )
+                sched_json = json.dumps(final_sched, sort_keys=True)
+                routing_json = json.dumps(final_routing, sort_keys=True)
 
                 cur.execute(
                     """
@@ -1051,10 +1208,28 @@ class WorkbenchService:
                            monthly_mrr = %s::numeric,
                            target_ehr_floor = %s::numeric,
                            prepaid_hours_cap = %s::numeric,
-                           rate_card_matrix = %s::jsonb
+                           rate_card_matrix = %s::jsonb,
+                           rate_schedule = %s::jsonb,
+                           realization_routing = %s::jsonb,
+                           prepaid_reset_cadence = %s,
+                           b1_value_covered_delivery = %s,
+                           b1_covered_salaried_rate = %s::numeric
                      WHERE tenant_id = %s AND agreement_id = %s;
                     """,
-                    (final_arch, final_mrr, final_ehr, final_cap, rc_json, tid, agreement_id),
+                    (
+                        final_arch,
+                        final_mrr,
+                        final_ehr,
+                        final_cap,
+                        rc_json,
+                        sched_json,
+                        routing_json,
+                        final_cadence,
+                        final_b1_opt,
+                        final_b1_rate,
+                        tid,
+                        agreement_id,
+                    ),
                 )
                 cur.execute(
                     "SELECT graphlode.compute_agreement_terms_sha256(%s, %s);",
@@ -1113,10 +1288,470 @@ class WorkbenchService:
             target_ehr_floor=final_ehr,
             prepaid_hours_cap=final_cap,
             rate_card_matrix=final_rc,
+            rate_schedule=final_sched,
+            realization_routing=final_routing,
+            prepaid_reset_cadence=final_cadence,
+            b1_value_covered_delivery=final_b1_opt,
+            b1_covered_salaried_rate=final_b1_rate,
             ruleset_status=final_status,
             terms_changed=terms_changed,
             sign_off_demoted=sign_off_demoted,
             current_terms_sha256=post_sha,
+            latency_us=elapsed_us,
+        )
+
+    def list_sop_predicates(
+        self,
+        tenant_id: str,
+        *,
+        status: SopPredicateStatus | None = None,
+        agreement_id: UUID | None = None,
+    ) -> SopPredicateListResponse:
+        t0 = time.perf_counter_ns()
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    SELECT predicate_id,
+                           tenant_id,
+                           agreement_id,
+                           sop_rule_code,
+                           status,
+                           source_doc_sha256,
+                           signed_doc_sha256,
+                           signed_off_by,
+                           signed_off_at,
+                           applies_to_buckets,
+                           condition_ast,
+                           effect,
+                           effect_params,
+                           remediation_hint,
+                           created_at,
+                           updated_at
+                      FROM graphlode.tenant_sop_predicates
+                     WHERE tenant_id = %s
+                       AND (%s::text IS NULL OR status = %s::text)
+                       AND (
+                           %s::uuid IS NULL
+                           OR agreement_id IS NULL
+                           OR agreement_id = %s::uuid
+                       )
+                     ORDER BY agreement_id NULLS FIRST, sop_rule_code ASC;
+                    """,
+                    (tid, status, status, agreement_id, agreement_id),
+                )
+                rows = cur.fetchall()
+                conn.rollback()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        elapsed_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+        return SopPredicateListResponse(
+            tenant_id=tid,
+            predicates=[_sop_row_to_summary(r) for r in rows],
+            latency_us=elapsed_us,
+        )
+
+    def upsert_sop_predicate(
+        self,
+        tenant_id: str,
+        request: SopPredicateUpsertRequest,
+    ) -> SopPredicateMutationResponse:
+        t0 = time.perf_counter_ns()
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        ast_json = json.dumps(request.condition_ast, sort_keys=True)
+        ep_json = json.dumps(request.effect_params, sort_keys=True)
+
+        created = False
+        demoted = False
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
+                    (tid,),
+                )
+                if request.agreement_id is not None:
+                    cur.execute(
+                        """
+                        SELECT 1
+                          FROM graphlode.agreements
+                         WHERE tenant_id = %s AND agreement_id = %s;
+                        """,
+                        (tid, request.agreement_id),
+                    )
+                    if cur.fetchone() is None:
+                        conn.rollback()
+                        raise LookupError(f"Agreement {str(request.agreement_id)!r} not found")
+
+                cur.execute(
+                    """
+                    SELECT predicate_id,
+                           status,
+                           agreement_id,
+                           source_doc_sha256,
+                           applies_to_buckets,
+                           condition_ast,
+                           effect,
+                           effect_params,
+                           remediation_hint
+                      FROM graphlode.tenant_sop_predicates
+                     WHERE tenant_id = %s AND sop_rule_code = %s
+                     FOR UPDATE;
+                    """,
+                    (tid, request.sop_rule_code),
+                )
+                existing = cur.fetchone()
+
+                if existing is None:
+                    created = True
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.tenant_sop_predicates (
+                            tenant_id, agreement_id, sop_rule_code, status,
+                            source_doc_sha256, applies_to_buckets,
+                            condition_ast, effect, effect_params, remediation_hint
+                        ) VALUES (
+                            %s, %s, %s, 'DRAFT',
+                            %s, %s::text[],
+                            %s::jsonb, %s, %s::jsonb, %s
+                        )
+                        RETURNING predicate_id, tenant_id, agreement_id, sop_rule_code,
+                                  status, source_doc_sha256, signed_doc_sha256,
+                                  signed_off_by, signed_off_at, applies_to_buckets,
+                                  condition_ast, effect, effect_params, remediation_hint,
+                                  created_at, updated_at;
+                        """,
+                        (
+                            tid,
+                            request.agreement_id,
+                            request.sop_rule_code,
+                            request.source_doc_sha256,
+                            list(request.applies_to_buckets),
+                            ast_json,
+                            request.effect,
+                            ep_json,
+                            request.remediation_hint,
+                        ),
+                    )
+                    out_row = cur.fetchone()
+                else:
+                    ex_id = existing[0]
+                    ex_status = str(existing[1])
+                    ex_agr = existing[2]
+                    ex_sha = str(existing[3]).strip()
+                    ex_buckets = [str(b) for b in (existing[4] or [])]
+                    ex_ast = _decode_json_dict(existing[5])
+                    ex_eff = str(existing[6])
+                    ex_ep = _decode_json_dict(existing[7])
+                    ex_hint = str(existing[8])
+                    changed = (
+                        ex_agr != request.agreement_id
+                        or ex_sha != request.source_doc_sha256
+                        or ex_buckets != list(request.applies_to_buckets)
+                        or ex_ast != request.condition_ast
+                        or ex_eff != request.effect
+                        or ex_ep != request.effect_params
+                        or ex_hint != request.remediation_hint
+                    )
+                    target_status = (
+                        "SDM_SIGNED_OFF"
+                        if (ex_status == "SDM_SIGNED_OFF" and not changed)
+                        else "DRAFT"
+                    )
+                    demoted = ex_status == "SDM_SIGNED_OFF" and changed
+                    cur.execute(
+                        """
+                        UPDATE graphlode.tenant_sop_predicates
+                           SET agreement_id = %s,
+                               status = %s,
+                               source_doc_sha256 = %s,
+                               applies_to_buckets = %s::text[],
+                               condition_ast = %s::jsonb,
+                               effect = %s,
+                               effect_params = %s::jsonb,
+                               remediation_hint = %s
+                         WHERE tenant_id = %s AND predicate_id = %s
+                        RETURNING predicate_id, tenant_id, agreement_id, sop_rule_code,
+                                  status, source_doc_sha256, signed_doc_sha256,
+                                  signed_off_by, signed_off_at, applies_to_buckets,
+                                  condition_ast, effect, effect_params, remediation_hint,
+                                  created_at, updated_at;
+                        """,
+                        (
+                            request.agreement_id,
+                            target_status,
+                            request.source_doc_sha256,
+                            list(request.applies_to_buckets),
+                            ast_json,
+                            request.effect,
+                            ep_json,
+                            request.remediation_hint,
+                            tid,
+                            ex_id,
+                        ),
+                    )
+                    out_row = cur.fetchone()
+                assert out_row is not None
+                conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        summary = _sop_row_to_summary(out_row)
+        elapsed_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+        return SopPredicateMutationResponse(
+            predicate=summary,
+            created=created,
+            demoted_to_draft=demoted,
+            already_in_target_status=(
+                not created and not demoted and summary.status == "SDM_SIGNED_OFF"
+            ),
+            latency_us=elapsed_us,
+        )
+
+    def approve_sop_predicate(
+        self,
+        tenant_id: str,
+        predicate_id: UUID,
+        request: SopPredicateApproveRequest,
+    ) -> SopPredicateMutationResponse:
+        t0 = time.perf_counter_ns()
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        actor = request.actor.strip()
+        already = False
+        audit_uid: UUID | None = None
+
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    SELECT predicate_id, tenant_id, agreement_id, sop_rule_code,
+                           status, source_doc_sha256, signed_doc_sha256,
+                           signed_off_by, signed_off_at, applies_to_buckets,
+                           condition_ast, effect, effect_params, remediation_hint,
+                           created_at, updated_at
+                      FROM graphlode.tenant_sop_predicates
+                     WHERE tenant_id = %s AND predicate_id = %s
+                     FOR UPDATE;
+                    """,
+                    (tid, predicate_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise LookupError(f"SOP predicate {str(predicate_id)!r} not found")
+
+                cur_status = str(row[4])
+                cur_src_sha = str(row[5]).strip()
+                cur_signed_sha = str(row[6]).strip() if row[6] is not None else None
+                if cur_status == "REVOKED":
+                    conn.rollback()
+                    raise ValueError(
+                        "Cannot approve a REVOKED SOP predicate; upsert a new DRAFT first"
+                    )
+
+                if cur_status == "SDM_SIGNED_OFF" and cur_signed_sha == cur_src_sha:
+                    already = True
+                    out_row = row
+                    conn.rollback()
+                else:
+                    cur.execute(
+                        """
+                        UPDATE graphlode.tenant_sop_predicates
+                           SET status = 'SDM_SIGNED_OFF',
+                               signed_doc_sha256 = source_doc_sha256,
+                               signed_off_by = %s,
+                               signed_off_at = now()
+                         WHERE tenant_id = %s AND predicate_id = %s
+                        RETURNING predicate_id, tenant_id, agreement_id, sop_rule_code,
+                                  status, source_doc_sha256, signed_doc_sha256,
+                                  signed_off_by, signed_off_at, applies_to_buckets,
+                                  condition_ast, effect, effect_params, remediation_hint,
+                                  created_at, updated_at;
+                        """,
+                        (actor, tid, predicate_id),
+                    )
+                    out_row = cur.fetchone()
+                    assert out_row is not None
+                    audit_payload = {
+                        "action": "APPROVE",
+                        "predicate_id": str(predicate_id),
+                        "sop_rule_code": str(out_row[3]),
+                        "actor": actor,
+                        "notes": request.notes,
+                        "source_doc_sha256": str(out_row[5]).strip(),
+                        "signed_doc_sha256": str(out_row[6]).strip() if out_row[6] else None,
+                    }
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.domain_entities (
+                            tenant_id, external_system, external_entity_ref, entity_type,
+                            schema_version, canonical_payload, valid_window
+                        ) VALUES (
+                            %s, 'graphlode_local', %s, 'sop_predicate_audit',
+                            '1.0.0', %s::jsonb, '[-infinity,infinity)'::tstzrange
+                        )
+                        RETURNING entity_uid;
+                        """,
+                        (
+                            tid,
+                            f"sop_approve:{predicate_id}:{time.time_ns()}",
+                            json.dumps(audit_payload, sort_keys=True),
+                        ),
+                    )
+                    a_row = cur.fetchone()
+                    if a_row is not None:
+                        audit_uid = a_row[0] if isinstance(a_row[0], UUID) else UUID(str(a_row[0]))
+                    conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        summary = _sop_row_to_summary(out_row)
+        elapsed_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+        return SopPredicateMutationResponse(
+            predicate=summary,
+            created=False,
+            demoted_to_draft=False,
+            already_in_target_status=already,
+            audit_entity_uid=audit_uid,
+            latency_us=elapsed_us,
+        )
+
+    def revoke_sop_predicate(
+        self,
+        tenant_id: str,
+        predicate_id: UUID,
+        request: SopPredicateRevokeRequest,
+    ) -> SopPredicateMutationResponse:
+        t0 = time.perf_counter_ns()
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        actor = request.actor.strip()
+        already = False
+        audit_uid: UUID | None = None
+
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    SELECT predicate_id, tenant_id, agreement_id, sop_rule_code,
+                           status, source_doc_sha256, signed_doc_sha256,
+                           signed_off_by, signed_off_at, applies_to_buckets,
+                           condition_ast, effect, effect_params, remediation_hint,
+                           created_at, updated_at
+                      FROM graphlode.tenant_sop_predicates
+                     WHERE tenant_id = %s AND predicate_id = %s
+                     FOR UPDATE;
+                    """,
+                    (tid, predicate_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise LookupError(f"SOP predicate {str(predicate_id)!r} not found")
+
+                if str(row[4]) == "REVOKED":
+                    already = True
+                    out_row = row
+                    conn.rollback()
+                else:
+                    cur.execute(
+                        """
+                        UPDATE graphlode.tenant_sop_predicates
+                           SET status = 'REVOKED'
+                         WHERE tenant_id = %s AND predicate_id = %s
+                        RETURNING predicate_id, tenant_id, agreement_id, sop_rule_code,
+                                  status, source_doc_sha256, signed_doc_sha256,
+                                  signed_off_by, signed_off_at, applies_to_buckets,
+                                  condition_ast, effect, effect_params, remediation_hint,
+                                  created_at, updated_at;
+                        """,
+                        (tid, predicate_id),
+                    )
+                    out_row = cur.fetchone()
+                    assert out_row is not None
+                    audit_payload = {
+                        "action": "REVOKE",
+                        "predicate_id": str(predicate_id),
+                        "sop_rule_code": str(out_row[3]),
+                        "actor": actor,
+                        "reason": request.reason,
+                    }
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode.domain_entities (
+                            tenant_id, external_system, external_entity_ref, entity_type,
+                            schema_version, canonical_payload, valid_window
+                        ) VALUES (
+                            %s, 'graphlode_local', %s, 'sop_predicate_audit',
+                            '1.0.0', %s::jsonb, '[-infinity,infinity)'::tstzrange
+                        )
+                        RETURNING entity_uid;
+                        """,
+                        (
+                            tid,
+                            f"sop_revoke:{predicate_id}:{time.time_ns()}",
+                            json.dumps(audit_payload, sort_keys=True),
+                        ),
+                    )
+                    a_row = cur.fetchone()
+                    if a_row is not None:
+                        audit_uid = a_row[0] if isinstance(a_row[0], UUID) else UUID(str(a_row[0]))
+                    conn.commit()
+        except psycopg.Error as exc:
+            mapped = map_psycopg_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+        summary = _sop_row_to_summary(out_row)
+        elapsed_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+        return SopPredicateMutationResponse(
+            predicate=summary,
+            created=False,
+            demoted_to_draft=False,
+            already_in_target_status=already,
+            audit_entity_uid=audit_uid,
             latency_us=elapsed_us,
         )
 

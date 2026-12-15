@@ -578,25 +578,16 @@ class BehavioralProbeRunner:
                     (snap.baseline_engineer_id, snap.net_hours, snap.loaded_hourly_cost),
                 )
                 cand_legs: list[LedgerEntrySpec] = []
-                for eng_id, eng_hrs, eng_cost in slices:
-                    leg_econ: Decimal | None = None
-                    if rule.target_bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN"):
-                        leg_econ = Decimal("0.00")
-                    elif rule.target_realization_class == "INTERCEPTED_SALARIED_HOURS":
-                        leg_econ = (eng_hrs * eng_cost * rule.rate_multiplier).quantize(
-                            _TWO_DEC, rounding=ROUND_HALF_UP
+                for eng_id, eng_hrs, _eng_cost in slices:
+                    leg_econ: Decimal | None = (
+                        Decimal("0.00")
+                        if (
+                            rule.target_bucket
+                            in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
+                            and rule.target_realization_class is None
                         )
-                    elif (
-                        rule.target_realization_class in ("HARD_EXTERNAL_CASH", "QBR_GOODWILL_MEMO")
-                        and rule.provenance_entity_uid is None
-                    ):
-                        raw_r = snap.rate_card_matrix.get(
-                            snap.rate_tier,
-                            snap.rate_card_matrix.get("STANDARD", 0),
-                        )
-                        leg_econ = (eng_hrs * Decimal(str(raw_r)) * rule.rate_multiplier).quantize(
-                            _TWO_DEC, rounding=ROUND_HALF_UP
-                        )
+                        else None
+                    )
 
                     cand_legs.append(
                         LedgerEntrySpec(

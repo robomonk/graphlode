@@ -64,7 +64,7 @@ def test_sandbox_engine_preserves_caller_intrans_conn_and_handles_gl001_to_gl009
             agr_id = seed_agreement(
                 cur,
                 tenant_id=tid,
-                archetype="PREPAID_BLOCK",
+                archetype="AYCE",
                 prepaid_hours_cap="3.00",
                 ruleset_status="SDM_SIGNED_OFF",
             )

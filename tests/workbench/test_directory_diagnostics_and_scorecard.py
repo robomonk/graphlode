@@ -132,6 +132,7 @@ def test_0009_table_counts_directory_acls_guc_restore_and_rls_non_bypass(
             "conservation_ledger",
             "domain_entities",
             "schema_migrations",
+            "tenant_sop_predicates",
             "tenants",
             "work_events",
         ]

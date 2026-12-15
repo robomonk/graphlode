@@ -187,7 +187,7 @@ else:
     raise SystemExit("Source PostgreSQL failed to start")
 
 expected_count = len(discover_migrations())
-assert expected_count >= 12, f"Expected >= 12 migrations, discovered={expected_count}"
+assert expected_count >= 13, f"Expected >= 13 migrations, discovered={expected_count}"
 applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
 assert len(applied) == expected_count, f"Expected {expected_count} migrations, applied={applied}"
 
@@ -358,6 +358,24 @@ with psycopg.connect(app_dsn, autocommit=False) as ac, ac.cursor() as cur:
             (tid, evt_id, agr_id, tid, evt_id, agr_id, tid),
         )
 
+        # Seed 0013 tenant_sop_predicates row (SDM_SIGNED_OFF)
+        cur.execute(
+            """
+            INSERT INTO graphlode.tenant_sop_predicates (
+                tenant_id, agreement_id, sop_rule_code, status,
+                source_doc_sha256, signed_off_by, applies_to_buckets,
+                condition_ast, effect, effect_params, remediation_hint
+            ) VALUES (
+                %s, %s, 'SOP-BAK-ROUTINE', 'SDM_SIGNED_OFF',
+                repeat('a', 64), 'sdm@bak', ARRAY['VARIATION_DRAFT_OR_APPROVED']::text[],
+                '{"op":"field_eq","source":"custom_fields","key":"work_scope","value":"in_scope_routine"}'::jsonb,
+                'FORBID_BUCKET', '{}'::jsonb,
+                'Routine scope must not bill variation.'
+            );
+            """,
+            (tid, agr_id),
+        )
+
         cur.execute(
             """
             SELECT * FROM graphlode.exec_cypher(
@@ -426,6 +444,7 @@ from graphlode.db.errors import (
     ClearanceMismatchError,
     EntitlementMismatchError,
     PublicChatterLeakError,
+    SopPolicyViolationError,
     TenantContextError,
     WaiverExpiredError,
     map_psycopg_error,
@@ -441,7 +460,7 @@ vec_lit = "[" + ",".join(["0.500000"] + ["0.001000"] * 1023) + "]"
 with psycopg.connect(mig_dsn, autocommit=True) as mc, mc.cursor() as mcur:
     mcur.execute("SELECT count(*) FROM graphlode.schema_migrations;")
     mig_cnt = int(mcur.fetchone()[0])
-    assert mig_cnt >= 12, f"Expected >= 12 restored schema_migrations rows, got {mig_cnt}"
+    assert mig_cnt >= 13, f"Expected >= 13 restored schema_migrations rows, got {mig_cnt}"
 
 skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
 
@@ -651,6 +670,62 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
                 pass
             cur.execute("ROLLBACK TO SAVEPOINT sp_del_tq_bak; RELEASE SAVEPOINT sp_del_tq_bak;")
 
+            # Verify 0013 tenant_sop_predicates survived pg_restore with FORCE RLS, no DELETE, & live GL010
+            cur.execute(
+                "SELECT sop_rule_code, status FROM graphlode.tenant_sop_predicates;"
+            )
+            assert cur.fetchall() == [("SOP-BAK-ROUTINE", "SDM_SIGNED_OFF")]
+
+            cur.execute("SAVEPOINT sp_del_sop_bak;")
+            try:
+                cur.execute("DELETE FROM graphlode.tenant_sop_predicates;")
+                raise SystemExit("Expected InsufficientPrivilege on graphlode_app tenant_sop_predicates DELETE")
+            except psycopg.errors.InsufficientPrivilege:
+                pass
+            cur.execute("ROLLBACK TO SAVEPOINT sp_del_sop_bak; RELEASE SAVEPOINT sp_del_sop_bak;")
+
+            cur.execute("SAVEPOINT sp_gl010_bak;")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.work_events (
+                        tenant_id, agreement_id, external_system, external_source_model,
+                        external_event_ref, priority_level, service_timestamp, custom_fields
+                    ) VALUES (
+                        %s, %s, 'odoo_ext', 'helpdesk.ticket',
+                        'tkt-sop-bak', 'P3', '2026-05-11T04:00:00Z',
+                        '{"work_scope":"in_scope_routine"}'::jsonb
+                    ) RETURNING event_id;
+                    """,
+                    (tid, ag_id),
+                )
+                sop_ev = cur.fetchone()[0]
+                sop_batch = uuid.uuid4()
+                cur.execute(
+                    """
+                    INSERT INTO graphlode.conservation_ledger (
+                        tx_batch_id, tenant_id, tenant_seq, event_id, agreement_id,
+                        engineer_id, bucket, realization_class, debit_hours, credit_hours,
+                        economic_value, provenance_entity_uid, prev_hash, row_hash
+                    ) VALUES
+                        (%s, %s, 0, %s, %s, 'eng_bak_1', 'ENGINEER_CAPACITY_SOURCE', NULL,
+                         0.00, 1.00, 0.00, NULL, repeat('0', 64), repeat('0', 64)),
+                        (%s, %s, 0, %s, %s, 'eng_bak_1', 'VARIATION_DRAFT_OR_APPROVED', 'HARD_EXTERNAL_CASH',
+                         1.00, 0.00, 220.00, %s, repeat('0', 64), repeat('0', 64));
+                    """,
+                    (sop_batch, tid, sop_ev, ag_id, sop_batch, tid, sop_ev, ag_id, cl_uid_bak),
+                )
+                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                raise SystemExit("Expected GL010 rejection on restored tenant_sop_predicates")
+            except psycopg.Error as exc:
+                mapped_g10 = map_psycopg_error(exc)
+                assert isinstance(mapped_g10, SopPolicyViolationError), f"Expected GL010, got {exc}"
+            cur.execute(
+                "ROLLBACK TO SAVEPOINT sp_gl010_bak; "
+                "RELEASE SAVEPOINT sp_gl010_bak; "
+                "SET CONSTRAINTS ALL DEFERRED;"
+            )
+
             cur.execute(
                 """
                 SELECT external_entity_ref
@@ -718,6 +793,20 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
         post_agr = cur.fetchone()[0]
         cur.execute(
             """
+            INSERT INTO graphlode.agreements (
+                tenant_id, external_system, external_agreement_ref, archetype,
+                valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
+                rate_card_matrix, ruleset_status, supersedes_agreement_id
+            ) VALUES (
+                'tenant_post_restore', 'odoo_ext', 'agr-post-v2', 'AYCE',
+                '[2026-07-01T00:00:00Z,2027-07-01T00:00:00Z)'::tstzrange,
+                5500.00, 160.00, 10.00, '{"STANDARD":220}'::jsonb, 'SDM_SIGNED_OFF', %s
+            );
+            """,
+            (post_agr,),
+        )
+        cur.execute(
+            """
             INSERT INTO graphlode.work_events (
                 tenant_id, agreement_id, external_system, external_source_model,
                 external_event_ref, priority_level, service_timestamp
@@ -763,6 +852,22 @@ with psycopg.connect(app_dsn, autocommit=False) as ac:
             );
             """,
             (post_ev, post_agr),
+        )
+        cur.execute(
+            """
+            INSERT INTO graphlode.tenant_sop_predicates (
+                tenant_id, agreement_id, sop_rule_code, status,
+                source_doc_sha256, applies_to_buckets,
+                condition_ast, effect, effect_params, remediation_hint
+            ) VALUES (
+                'tenant_post_restore', %s, 'SOP-POST-RESTORE', 'DRAFT',
+                repeat('b', 64), ARRAY['VARIATION_DRAFT_OR_APPROVED']::text[],
+                '{"op":"field_truthy","source":"custom_fields","key":"evidence_hold"}'::jsonb,
+                'FORBID_BUCKET', '{}'::jsonb,
+                'Evidence hold active.'
+            );
+            """,
+            (post_agr,),
         )
         cur.execute(
             "SELECT * FROM graphlode.exec_cypher('CREATE (w:Waiver {id: 1}) RETURN w.id');"

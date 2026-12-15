@@ -129,6 +129,7 @@ def test_0008_triage_queue_six_table_invariant_rls_gl007_acls_fk_preservation_an
             "conservation_ledger",
             "domain_entities",
             "schema_migrations",
+            "tenant_sop_predicates",
             "tenants",
             "work_events",
         ]

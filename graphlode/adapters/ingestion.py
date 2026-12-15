@@ -653,6 +653,7 @@ class IngestionCoordinator:
         valid_window_str: str,
         embedding_vec: list[float] | None,
         embedding_model_id: str | None = None,
+        clause_role: str | None = None,
     ) -> tuple[UUID, UUID | None, bool, int]:
         content_sha = _compute_entity_content_sha256(
             payload,
@@ -733,10 +734,10 @@ class IngestionCoordinator:
             """
             INSERT INTO graphlode.domain_entities (
                 tenant_id, external_system, external_entity_ref, entity_type,
-                schema_version, canonical_payload, valid_window, embedding
+                schema_version, canonical_payload, valid_window, embedding, clause_role
             ) VALUES (
                 %s, %s, %s, %s,
-                '1.0.0', %s::jsonb, %s::tstzrange, %s::extensions.vector(1024)
+                '1.0.0', %s::jsonb, %s::tstzrange, %s::extensions.vector(1024), %s
             )
             RETURNING entity_uid;
             """,
@@ -748,6 +749,7 @@ class IngestionCoordinator:
                 json.dumps(stored_payload, sort_keys=True),
                 valid_window_str,
                 emb_lit,
+                clause_role,
             ),
         )
         ins_row = cur.fetchone()
@@ -1674,6 +1676,8 @@ class IngestionCoordinator:
             {k: str(v) for k, v in sorted(agr.rate_card_matrix.items())},
             sort_keys=True,
         )
+        sched_json = json.dumps(agr.rate_schedule, sort_keys=True)
+        routing_json = json.dumps(agr.realization_routing, sort_keys=True)
         cur.execute(
             """
             SELECT agreement_id
@@ -1701,7 +1705,12 @@ class IngestionCoordinator:
                        monthly_mrr = %s::numeric,
                        target_ehr_floor = %s::numeric,
                        prepaid_hours_cap = %s::numeric,
-                       rate_card_matrix = %s::jsonb
+                       rate_card_matrix = %s::jsonb,
+                       rate_schedule = %s::jsonb,
+                       realization_routing = %s::jsonb,
+                       prepaid_reset_cadence = %s,
+                       b1_value_covered_delivery = %s,
+                       b1_covered_salaried_rate = %s::numeric
                  WHERE tenant_id = %s AND agreement_id = %s;
                 """,
                 (
@@ -1711,6 +1720,11 @@ class IngestionCoordinator:
                     agr.target_ehr_floor,
                     agr.prepaid_hours_cap,
                     rc_json,
+                    sched_json,
+                    routing_json,
+                    agr.prepaid_reset_cadence,
+                    agr.b1_value_covered_delivery,
+                    agr.b1_covered_salaried_rate,
                     tenant_id,
                     agr_id,
                 ),
@@ -1721,11 +1735,15 @@ class IngestionCoordinator:
                 INSERT INTO graphlode.agreements (
                     tenant_id, external_system, external_agreement_ref, archetype,
                     valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
-                    rate_card_matrix, ruleset_status
+                    rate_card_matrix, rate_schedule, realization_routing,
+                    prepaid_reset_cadence, b1_value_covered_delivery,
+                    b1_covered_salaried_rate, ruleset_status
                 ) VALUES (
                     %s, %s, %s, %s,
                     %s::tstzrange, %s::numeric, %s::numeric, %s::numeric,
-                    %s::jsonb, 'DRAFT_UNVERIFIED'
+                    %s::jsonb, %s::jsonb, %s::jsonb,
+                    %s, %s,
+                    %s::numeric, 'DRAFT_UNVERIFIED'
                 )
                 RETURNING agreement_id;
                 """,
@@ -1739,6 +1757,11 @@ class IngestionCoordinator:
                     agr.target_ehr_floor,
                     agr.prepaid_hours_cap,
                     rc_json,
+                    sched_json,
+                    routing_json,
+                    agr.prepaid_reset_cadence,
+                    agr.b1_value_covered_delivery,
+                    agr.b1_covered_salaried_rate,
                 ),
             )
             ins = cur.fetchone()
@@ -1874,6 +1897,8 @@ class IngestionCoordinator:
             payload["rider_slug"] = cl_obj.rider_slug
         if cl_obj.overridden_upstream_sha256 is not None:
             payload["overridden_upstream_sha256"] = cl_obj.overridden_upstream_sha256
+        if cl_obj.clause_role is not None:
+            payload["clause_role"] = cl_obj.clause_role
 
         c_uid, sup_uid, _, _ = self._upsert_domain_entity(
             cur,
@@ -1887,6 +1912,7 @@ class IngestionCoordinator:
             valid_window_str=win_str,
             embedding_vec=vec,
             embedding_model_id=embedding_model_id,
+            clause_role=cl_obj.clause_role,
         )
         agr_id = self._resolve_agreement_id(
             cur,
@@ -1935,16 +1961,19 @@ class IngestionCoordinator:
             )
             return False
 
+        custom_fields_json = json.dumps(ev.custom_fields, sort_keys=True)
         cur.execute(
             """
             INSERT INTO graphlode.work_events (
                 tenant_id, agreement_id, external_system, external_source_model,
                 external_event_ref, priority_level, service_timestamp,
-                authoritative_sla_due_at, escalation_tier, ci_asset_refs
+                authoritative_sla_due_at, escalation_tier, ci_asset_refs,
+                custom_fields, shift_start_ts, shift_end_ts
             ) VALUES (
                 %s, %s, %s, %s,
                 %s, %s, %s,
-                %s, %s, %s::text[]
+                %s, %s, %s::text[],
+                %s::jsonb, %s, %s
             )
             ON CONFLICT (tenant_id, external_system, external_source_model, external_event_ref)
             DO UPDATE SET
@@ -1968,7 +1997,10 @@ class IngestionCoordinator:
                 service_timestamp = EXCLUDED.service_timestamp,
                 authoritative_sla_due_at = EXCLUDED.authoritative_sla_due_at,
                 escalation_tier = EXCLUDED.escalation_tier,
-                ci_asset_refs = EXCLUDED.ci_asset_refs
+                ci_asset_refs = EXCLUDED.ci_asset_refs,
+                custom_fields = EXCLUDED.custom_fields,
+                shift_start_ts = EXCLUDED.shift_start_ts,
+                shift_end_ts = EXCLUDED.shift_end_ts
             RETURNING event_id, agreement_id;
             """,
             (
@@ -1982,6 +2014,9 @@ class IngestionCoordinator:
                 ev.authoritative_sla_due_at,
                 ev.escalation_tier,
                 ev.ci_asset_refs,
+                custom_fields_json,
+                ev.shift_start_ts,
+                ev.shift_end_ts,
             ),
         )
         res = cur.fetchone()

@@ -23,6 +23,7 @@ from graphlode.db import (
     MigrationChecksumDriftError,
     PublicChatterLeakError,
     RulesetUnsignedError,
+    SopPolicyViolationError,
     TenantContextError,
     WaiverExpiredError,
     map_psycopg_error,
@@ -150,6 +151,21 @@ BATCH_UUID = "11111111-2222-3333-4444-555555555555"
                 "is_internal": False,
                 "recipient_count": 2,
                 "has_email_to": True,
+            },
+        ),
+        (
+            "GL010",
+            "SopPolicyViolationError",
+            SopPolicyViolationError,
+            BATCH_UUID,
+            {
+                "error_code": "GL010",
+                "sop_rule_code": "SOP-SCOPE-ROUTINE",
+                "effect": "FORBID_BUCKET",
+                "remediation_hint": (
+                    "Ticket scope is routine in-scope maintenance; "
+                    "book COVERED_AYCE_DELIVERY or abstain."
+                ),
             },
         ),
     ],

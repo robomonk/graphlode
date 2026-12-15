@@ -362,7 +362,7 @@ def create_sandbox_app(
         OdooRpcClient,
         OdooRpcConfig,
     )
-    from graphlode.runtime.api import create_runtime_router
+    from graphlode.runtime.api import create_context_router, create_runtime_router
     from graphlode.runtime.vllm_client import (
         VllmConfig,
         VllmEmbeddingProvider,
@@ -495,7 +495,7 @@ def create_sandbox_app(
 
     app = FastAPI(
         title="Graphlode Savepoint Sandbox & 60s Undo RPC",
-        version="0.1.4",
+        version="0.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -539,6 +539,13 @@ def create_sandbox_app(
             default_grace_seconds=resolved_grace,
             embedding_provider=resolved_embedder,
             vllm_client=resolved_vllm_client,
+            internal_rpc_token=resolved_token,
+            allow_unauthenticated=resolved_allow_unauth,
+        )
+    )
+    app.include_router(
+        create_context_router(
+            pool=_ensure_pool,
             internal_rpc_token=resolved_token,
             allow_unauthenticated=resolved_allow_unauth,
         )

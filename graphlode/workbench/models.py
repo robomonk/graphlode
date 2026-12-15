@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
-from typing import Literal
+import re
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from graphlode.adapters.models import (
     AgreementArchetype,
+    ClauseRole,
     IngestionDiagnostic,
+    PrepaidResetCadence,
     PriorityLevel,
     StudioMappingSpec,
 )
@@ -18,6 +22,271 @@ from graphlode.runtime.models import (
     TriageQueueItem,
     UtcDatetime,
 )
+
+SopPredicateStatus = Literal["DRAFT", "SDM_SIGNED_OFF", "REVOKED"]
+SopPredicateEffect = Literal[
+    "FORBID_BUCKET",
+    "REQUIRE_BUCKET",
+    "REQUIRE_WAIVER_ENTITY",
+    "REQUIRE_REALIZATION_CLASS",
+    "CAP_DEBIT_HOURS",
+]
+SopBucket = Literal[
+    "COVERED_AYCE_DELIVERY",
+    "PREPAID_BLOCK_BURNDOWN",
+    "VARIATION_DRAFT_OR_APPROVED",
+    "QBR_GOODWILL_LEDGER",
+]
+
+_ALLOWED_SOP_OPS: frozenset[str] = frozenset(
+    {
+        "and",
+        "or",
+        "not",
+        "field_eq",
+        "field_ne",
+        "field_in",
+        "num_gt",
+        "num_gte",
+        "num_lt",
+        "num_lte",
+        "field_missing_or_empty",
+        "field_truthy",
+        "engineer_has_tag",
+        "within_maintenance_window_hours",
+    }
+)
+_ALLOWED_SOP_SOURCES: frozenset[str] = frozenset(
+    {
+        "custom_fields",
+        "work_event",
+        "work_events",
+        "agreement",
+        "agreements",
+        "engineer",
+        "engineers",
+        "ledger",
+        "entry",
+    }
+)
+_SOP_SOURCE_KEY_ALLOWLISTS: dict[str, frozenset[str]] = {
+    "work_event": frozenset(
+        {
+            "priority_level",
+            "urgency_tier",
+            "escalation_tier",
+            "urgency_protocol",
+            "external_source_model",
+            "net_hours",
+            "debit_hours",
+            "service_timestamp",
+            "rate_tier",
+            "ci_asset_refs",
+        }
+    ),
+    "work_events": frozenset(
+        {
+            "priority_level",
+            "urgency_tier",
+            "escalation_tier",
+            "urgency_protocol",
+            "external_source_model",
+            "net_hours",
+            "debit_hours",
+            "service_timestamp",
+            "rate_tier",
+            "ci_asset_refs",
+        }
+    ),
+    "agreement": frozenset(
+        {
+            "commercial_archetype",
+            "archetype",
+            "external_agreement_ref",
+            "prepaid_hours_cap",
+            "prepaid_reset_cadence",
+            "ruleset_status",
+        }
+    ),
+    "agreements": frozenset(
+        {
+            "commercial_archetype",
+            "archetype",
+            "external_agreement_ref",
+            "prepaid_hours_cap",
+            "prepaid_reset_cadence",
+            "ruleset_status",
+        }
+    ),
+    "engineer": frozenset(
+        {
+            "engineer_id",
+            "skill_tags",
+            "held_clearances",
+            "loaded_hourly_cost",
+        }
+    ),
+    "engineers": frozenset(
+        {
+            "engineer_id",
+            "skill_tags",
+            "held_clearances",
+            "loaded_hourly_cost",
+        }
+    ),
+    "ledger": frozenset({"bucket", "realization_class", "debit_hours"}),
+    "entry": frozenset({"bucket", "realization_class", "debit_hours"}),
+}
+_SOP_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SOP_TAG_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SOP_NUM_RE = re.compile(r"^-?[0-9]{1,18}(?:\.[0-9]{1,6})?$")
+_SOP_POS_HOURS_RE = re.compile(r"^[0-9]{1,6}(?:\.[0-9]{1,4})?$")
+_SOP_CAP_HOURS_RE = re.compile(r"^[0-9]{1,8}(?:\.[0-9]{1,2})?$")
+_ALLOWED_SOP_BUCKETS: frozenset[str] = frozenset(
+    {
+        "COVERED_AYCE_DELIVERY",
+        "PREPAID_BLOCK_BURNDOWN",
+        "VARIATION_DRAFT_OR_APPROVED",
+        "QBR_GOODWILL_LEDGER",
+    }
+)
+_ALLOWED_REALIZATION_CLASSES: frozenset[str] = frozenset(
+    {
+        "HARD_EXTERNAL_CASH",
+        "INTERCEPTED_SALARIED_HOURS",
+        "QBR_GOODWILL_MEMO",
+    }
+)
+_ALLOWED_ROUTING_VALUES: frozenset[str] = frozenset(
+    {
+        "HARD_EXTERNAL_CASH",
+        "INTERCEPTED_SALARIED_HOURS",
+        "ANY",
+    }
+)
+
+
+def validate_sop_condition_ast_py(node: Any, *, depth: int = 0) -> int:
+    """Fail-closed recursive Python validator mirroring SQL graphlode.validate_sop_condition_ast."""
+    if depth > 16:
+        raise ValueError("condition_ast exceeds maximum nesting depth of 16")
+    if not isinstance(node, dict):
+        raise ValueError("condition_ast node must be a JSON object")
+
+    op = str(node.get("op") or "").strip()
+    if op not in _ALLOWED_SOP_OPS:
+        raise ValueError(f"Unsupported condition_ast operator: {op!r}")
+
+    if op in {"and", "or"}:
+        args = node.get("args")
+        if not isinstance(args, list) or len(args) < 1 or len(args) > 64:
+            raise ValueError(f"Operator {op!r} requires non-empty args array (1..64)")
+        total = 1
+        for child in args:
+            total += validate_sop_condition_ast_py(child, depth=depth + 1)
+            if total > 128:
+                raise ValueError("condition_ast exceeds maximum node budget of 128")
+        return total
+
+    if op == "not":
+        if "arg" in node:
+            child = node["arg"]
+        elif isinstance(node.get("args"), list) and len(node["args"]) == 1:
+            child = node["args"][0]
+        else:
+            raise ValueError("Operator 'not' requires 'arg' object or single-element 'args'")
+        total = 1 + validate_sop_condition_ast_py(child, depth=depth + 1)
+        if total > 128:
+            raise ValueError("condition_ast exceeds maximum node budget of 128")
+        return total
+
+    if op in {
+        "field_eq",
+        "field_ne",
+        "field_in",
+        "num_gt",
+        "num_gte",
+        "num_lt",
+        "num_lte",
+        "field_missing_or_empty",
+        "field_truthy",
+    }:
+        raw_src = node.get("source")
+        if raw_src is None or (isinstance(raw_src, str) and not raw_src.strip()):
+            src = "custom_fields"
+        elif isinstance(raw_src, str):
+            src = raw_src.strip()
+        else:
+            raise ValueError(f"Unsupported condition_ast source: {raw_src!r}")
+        raw_key = node.get("key")
+        key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if src not in _ALLOWED_SOP_SOURCES:
+            raise ValueError(f"Unsupported condition_ast source: {src!r}")
+        if not _SOP_KEY_RE.fullmatch(key):
+            raise ValueError(f"Invalid condition_ast field key: {key!r}")
+        allowed_keys = _SOP_SOURCE_KEY_ALLOWLISTS.get(src)
+        if allowed_keys is not None and key not in allowed_keys:
+            raise ValueError(f"Unsupported key {key!r} for condition_ast source {src!r}")
+        if op in {"field_eq", "field_ne"}:
+            if "value" not in node:
+                raise ValueError(f"Operator {op!r} requires a 'value' scalar")
+            val = node["value"]
+            if isinstance(val, (dict, list)):
+                raise ValueError(f"Operator {op!r} 'value' must be a scalar or null")
+        elif op == "field_in":
+            arr = node.get("values") if "values" in node else node.get("value")
+            if not isinstance(arr, list) or len(arr) < 1 or len(arr) > 64:
+                raise ValueError("Operator 'field_in' requires non-empty array (1..64)")
+            for item in arr:
+                if isinstance(item, (dict, list)):
+                    raise ValueError("Operator 'field_in' elements must be scalars")
+        elif op in {"num_gt", "num_gte", "num_lt", "num_lte"}:
+            if (
+                "value" not in node
+                or node["value"] is None
+                or isinstance(node["value"], (bool, dict, list))
+            ):
+                raise ValueError(f"Operator {op!r} requires finite numeric 'value'")
+            raw_num = str(node["value"]).strip()
+            if not _SOP_NUM_RE.fullmatch(raw_num):
+                raise ValueError(
+                    f"Operator {op!r} requires finite numeric 'value', got {raw_num!r}"
+                )
+        return 1
+
+    if op == "engineer_has_tag":
+        raw_tag = node.get("tag") if node.get("tag") is not None else node.get("value")
+        if isinstance(raw_tag, (bool, dict, list)):
+            raise ValueError("Operator 'engineer_has_tag' requires scalar tag string")
+        tag = str(raw_tag or "").strip()
+        if not _SOP_TAG_RE.fullmatch(tag):
+            raise ValueError(f"Operator 'engineer_has_tag' requires valid tag, got {tag!r}")
+        return 1
+
+    if op == "within_maintenance_window_hours":
+        raw_h = node.get("hours")
+        if raw_h is None:
+            raw_h = node.get("window_hours")
+        if raw_h is None:
+            raw_h = node.get("value")
+        if isinstance(raw_h, (bool, dict, list)) or raw_h is None:
+            raise ValueError("within_maintenance_window_hours requires positive numeric hours")
+        h_str = str(raw_h).strip()
+        if not _SOP_POS_HOURS_RE.fullmatch(h_str) or Decimal(h_str) <= Decimal("0"):
+            raise ValueError(
+                f"within_maintenance_window_hours requires positive numeric hours, got {h_str!r}"
+            )
+        if "key" in node and node["key"] is not None:
+            k_str = str(node["key"]).strip()
+            if k_str and not _SOP_KEY_RE.fullmatch(k_str):
+                raise ValueError(f"Invalid maintenance window key: {k_str!r}")
+        if "direction" in node and node["direction"] is not None:
+            d_str = str(node["direction"]).strip()
+            if d_str not in {"after", "around"}:
+                raise ValueError(f"Invalid maintenance window direction: {d_str!r}")
+        return 1
+
+    raise ValueError(f"Unsupported condition_ast operator: {op!r}")
 
 
 class _StrictModel(BaseModel):
@@ -101,7 +370,12 @@ class ScorecardLineItem(_StrictModel):
     external_event_ref: str
     priority_level: PriorityLevel
     service_timestamp: UtcDatetime
-    bucket: Literal["VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER"]
+    bucket: Literal[
+        "VARIATION_DRAFT_OR_APPROVED",
+        "QBR_GOODWILL_LEDGER",
+        "COVERED_AYCE_DELIVERY",
+        "PREPAID_BLOCK_BURNDOWN",
+    ]
     realization_class: Literal[
         "HARD_EXTERNAL_CASH",
         "INTERCEPTED_SALARIED_HOURS",
@@ -180,6 +454,11 @@ class OnboardingAgreementSummary(_StrictModel):
     target_ehr_floor: Decimal
     prepaid_hours_cap: Decimal
     rate_card_matrix: dict[str, Decimal]
+    rate_schedule: list[dict[str, Any]] = Field(default_factory=list)
+    realization_routing: dict[str, str] = Field(default_factory=dict)
+    prepaid_reset_cadence: PrepaidResetCadence = "MONTHLY"
+    b1_value_covered_delivery: bool = False
+    b1_covered_salaried_rate: Decimal | None = None
     ruleset_status: Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"]
     signed_off_by: str | None = None
     signed_off_at: UtcDatetime | None = None
@@ -193,10 +472,141 @@ class OnboardingClauseSummary(_StrictModel):
     external_agreement_ref: str | None = None
     clause_code: str
     clause_category: str
+    clause_role: ClauseRole | None = None
     language: str
     sanitized_text: str
     rate_overrides: dict[str, Decimal] = Field(default_factory=dict)
     valid_window: str
+
+
+class SopPredicateSummary(_StrictModel):
+    predicate_id: UUID
+    tenant_id: str
+    agreement_id: UUID | None = None
+    sop_rule_code: str
+    status: SopPredicateStatus
+    source_doc_sha256: str
+    signed_doc_sha256: str | None = None
+    signed_off_by: str | None = None
+    signed_off_at: UtcDatetime | None = None
+    applies_to_buckets: list[SopBucket]
+    condition_ast: dict[str, Any]
+    effect: SopPredicateEffect
+    effect_params: dict[str, Any] = Field(default_factory=dict)
+    remediation_hint: str
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+
+class SopPredicateUpsertRequest(_StrictModel):
+    tenant_id: str | None = None
+    agreement_id: UUID | None = None
+    sop_rule_code: str = Field(pattern=r"^[A-Za-z0-9_.:-]{3,96}$")
+    source_doc_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    applies_to_buckets: list[SopBucket] = Field(min_length=1, max_length=4)
+    condition_ast: dict[str, Any]
+    effect: SopPredicateEffect
+    effect_params: dict[str, Any] = Field(default_factory=dict)
+    remediation_hint: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("remediation_hint")
+    @classmethod
+    def _clean_hint(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("remediation_hint must be non-empty")
+        return clean
+
+    @field_validator("applies_to_buckets")
+    @classmethod
+    def _dedup_buckets(cls, value: list[SopBucket]) -> list[SopBucket]:
+        seen: list[SopBucket] = []
+        for b in value:
+            if b not in seen:
+                seen.append(b)
+        return seen
+
+    @field_validator("condition_ast")
+    @classmethod
+    def _check_ast(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_sop_condition_ast_py(value, depth=0)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_effect_params(self) -> SopPredicateUpsertRequest:
+        ep = self.effect_params
+        if self.effect == "REQUIRE_BUCKET":
+            raw_req_b = (
+                ep.get("required_bucket")
+                if ep.get("required_bucket") is not None
+                else ep.get("bucket")
+            )
+            req_b = str(raw_req_b or "").strip()
+            if req_b not in _ALLOWED_SOP_BUCKETS:
+                raise ValueError("REQUIRE_BUCKET requires valid effect_params.required_bucket")
+        elif self.effect == "REQUIRE_REALIZATION_CLASS":
+            raw_req_rc = (
+                ep.get("required_realization_class")
+                if ep.get("required_realization_class") is not None
+                else ep.get("realization_class")
+            )
+            req_rc = str(raw_req_rc or "").strip()
+            if req_rc not in _ALLOWED_REALIZATION_CLASSES:
+                raise ValueError(
+                    "REQUIRE_REALIZATION_CLASS requires valid "
+                    "effect_params.required_realization_class"
+                )
+        elif self.effect == "CAP_DEBIT_HOURS":
+            raw_cap = ep.get("max_debit_hours")
+            if raw_cap is None:
+                raw_cap = ep.get("max_hours")
+            if isinstance(raw_cap, bool) or raw_cap is None:
+                raise ValueError(
+                    "CAP_DEBIT_HOURS requires non-negative numeric effect_params.max_debit_hours"
+                )
+            cap_str = str(raw_cap).strip()
+            if not _SOP_CAP_HOURS_RE.fullmatch(cap_str):
+                raise ValueError(
+                    "CAP_DEBIT_HOURS requires non-negative numeric effect_params.max_debit_hours"
+                )
+        return self
+
+
+class SopPredicateApproveRequest(_StrictModel):
+    tenant_id: str | None = None
+    actor: str = Field(default="sdm", min_length=1)
+    notes: str = ""
+
+    @field_validator("actor")
+    @classmethod
+    def _check_actor(cls, value: str) -> str:
+        return _validate_non_empty_actor(value)
+
+
+class SopPredicateRevokeRequest(_StrictModel):
+    tenant_id: str | None = None
+    actor: str = Field(default="sdm", min_length=1)
+    reason: str = ""
+
+    @field_validator("actor")
+    @classmethod
+    def _check_actor(cls, value: str) -> str:
+        return _validate_non_empty_actor(value)
+
+
+class SopPredicateListResponse(_StrictModel):
+    tenant_id: str
+    predicates: list[SopPredicateSummary] = Field(default_factory=list)
+    latency_us: int
+
+
+class SopPredicateMutationResponse(_StrictModel):
+    predicate: SopPredicateSummary
+    created: bool = False
+    demoted_to_draft: bool = False
+    already_in_target_status: bool = False
+    audit_entity_uid: UUID | None = None
+    latency_us: int
 
 
 class OnboardingWaiverSummary(_StrictModel):
@@ -230,6 +640,7 @@ class OnboardingStateResponse(_StrictModel):
     waivers: list[OnboardingWaiverSummary] = Field(default_factory=list)
     studio_mappings: list[StudioMappingSpec] = Field(default_factory=list)
     runbooks: list[OnboardingRunbookSummary] = Field(default_factory=list)
+    sop_predicates: list[SopPredicateSummary] = Field(default_factory=list)
     diagnostics: list[IngestionDiagnostic] = Field(default_factory=list)
     latency_us: int
 
@@ -326,6 +737,17 @@ class AgreementTermsUpdateRequest(_StrictModel):
         le=Decimal("99999999.99"),
         allow_inf_nan=False,
     )
+    rate_schedule: list[dict[str, Any]] | None = None
+    realization_routing: dict[str, str] | None = None
+    prepaid_reset_cadence: PrepaidResetCadence | None = None
+    b1_value_covered_delivery: bool | None = None
+    b1_covered_salaried_rate: Decimal | None = Field(
+        default=None,
+        gt=Decimal("0.00"),
+        le=Decimal("99999999.99"),
+        allow_inf_nan=False,
+    )
+    clear_b1_covered_salaried_rate: bool = False
 
     @field_validator("prepaid_hours_cap", "monthly_mrr")
     @classmethod
@@ -336,17 +758,109 @@ class AgreementTermsUpdateRequest(_StrictModel):
             raise ValueError("Decimal value must be finite")
         return value.quantize(Decimal("0.01"))
 
-    @field_validator("target_ehr_floor")
+    @field_validator("target_ehr_floor", "b1_covered_salaried_rate")
     @classmethod
     def _quantize_pos_ehr_floor(cls, value: Decimal | None) -> Decimal | None:
         if value is None:
             return None
         if not value.is_finite():
-            raise ValueError("target_ehr_floor must be finite")
+            raise ValueError("Rate/floor value must be finite")
         q_val = value.quantize(Decimal("0.01"))
         if q_val <= Decimal("0.00"):
-            raise ValueError("target_ehr_floor must be > 0.00 after 2-decimal quantization")
+            raise ValueError("Rate/floor value must be > 0.00 after 2-decimal quantization")
         return q_val
+
+    @field_validator("rate_schedule")
+    @classmethod
+    def _validate_rate_schedule(
+        cls, value: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if value is None:
+            return None
+        if len(value) > 64:
+            raise ValueError("rate_schedule exceeds maximum of 64 entries")
+        cleaned: list[dict[str, Any]] = []
+        for idx, entry in enumerate(value):
+            if not isinstance(entry, dict):
+                raise ValueError(f"rate_schedule[{idx}] must be a JSON object")
+            eff_from = entry.get("effective_from")
+            eff_to = entry.get("effective_to")
+            dt_from: datetime | None = None
+            dt_to: datetime | None = None
+            if eff_from is not None and str(eff_from).strip():
+                try:
+                    dt_from = datetime.fromisoformat(str(eff_from).strip().replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"rate_schedule[{idx}].effective_from must be ISO-8601 datetime"
+                    ) from exc
+                if dt_from.tzinfo is None:
+                    raise ValueError(f"rate_schedule[{idx}].effective_from must be timezone-aware")
+            if eff_to is not None and str(eff_to).strip():
+                try:
+                    dt_to = datetime.fromisoformat(str(eff_to).strip().replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"rate_schedule[{idx}].effective_to must be ISO-8601 datetime"
+                    ) from exc
+                if dt_to.tzinfo is None:
+                    raise ValueError(f"rate_schedule[{idx}].effective_to must be timezone-aware")
+            if dt_from is not None and dt_to is not None and dt_to <= dt_from:
+                raise ValueError(f"rate_schedule[{idx}].effective_to must be > effective_from")
+            rc_mat = entry.get("rate_card_matrix")
+            if rc_mat is not None:
+                if not isinstance(rc_mat, dict) or not rc_mat:
+                    raise ValueError(
+                        f"rate_schedule[{idx}].rate_card_matrix must be a non-empty object"
+                    )
+                for tk, tv in rc_mat.items():
+                    if tk not in _ALLOWED_RATE_CARD_TIERS:
+                        raise ValueError(f"Unsupported rate_schedule tier key: {tk!r}")
+                    if isinstance(tv, (bool, dict, list)) or tv is None:
+                        raise ValueError(f"rate_schedule[{idx}] tier {tk!r} must be numeric > 0")
+                    try:
+                        dv = Decimal(str(tv))
+                    except InvalidOperation as exc:
+                        raise ValueError(
+                            f"rate_schedule[{idx}] tier {tk!r} must be a valid decimal"
+                        ) from exc
+                    if not dv.is_finite() or dv <= Decimal("0.00"):
+                        raise ValueError(f"rate_schedule[{idx}] tier {tk!r} must be > 0")
+            for num_k in ("rate", "salaried_hourly_rate", "salaried_rate"):
+                raw_num = entry.get(num_k)
+                if raw_num is not None:
+                    if isinstance(raw_num, (bool, dict, list)):
+                        raise ValueError(f"rate_schedule[{idx}].{num_k} must be numeric > 0")
+                    try:
+                        dv = Decimal(str(raw_num))
+                    except InvalidOperation as exc:
+                        raise ValueError(
+                            f"rate_schedule[{idx}].{num_k} must be a valid decimal"
+                        ) from exc
+                    if not dv.is_finite() or dv <= Decimal("0.00"):
+                        raise ValueError(f"rate_schedule[{idx}].{num_k} must be > 0")
+            cleaned.append(dict(entry))
+        return cleaned
+
+    @field_validator("realization_routing")
+    @classmethod
+    def _validate_realization_routing(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if len(value) > 32:
+            raise ValueError("realization_routing exceeds maximum of 32 tag entries")
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            tag = str(k).strip()
+            target_rc = str(v).strip()
+            if not _SOP_TAG_RE.fullmatch(tag):
+                raise ValueError(f"Invalid realization_routing tag key: {tag!r}")
+            if target_rc not in _ALLOWED_ROUTING_VALUES:
+                raise ValueError(
+                    f"Unsupported realization_routing value for {tag!r}: {target_rc!r}"
+                )
+            cleaned[tag] = target_rc
+        return cleaned
 
     @field_validator("rate_card_matrix")
     @classmethod
@@ -379,6 +893,12 @@ class AgreementTermsUpdateRequest(_StrictModel):
             and self.prepaid_hours_cap is None
             and self.monthly_mrr is None
             and self.target_ehr_floor is None
+            and self.rate_schedule is None
+            and self.realization_routing is None
+            and self.prepaid_reset_cadence is None
+            and self.b1_value_covered_delivery is None
+            and self.b1_covered_salaried_rate is None
+            and not self.clear_b1_covered_salaried_rate
         ):
             raise ValueError("At least one agreement term field must be provided")
         return self
@@ -393,6 +913,11 @@ class AgreementTermsUpdateResponse(_StrictModel):
     target_ehr_floor: Decimal
     prepaid_hours_cap: Decimal
     rate_card_matrix: dict[str, Decimal]
+    rate_schedule: list[dict[str, Any]] = Field(default_factory=list)
+    realization_routing: dict[str, str] = Field(default_factory=dict)
+    prepaid_reset_cadence: PrepaidResetCadence = "MONTHLY"
+    b1_value_covered_delivery: bool = False
+    b1_covered_salaried_rate: Decimal | None = None
     ruleset_status: Literal["DRAFT_UNVERIFIED", "SDM_SIGNED_OFF"]
     terms_changed: bool
     sign_off_demoted: bool

@@ -339,3 +339,108 @@ class TriageQueueStageResponse(_StrictModel):
     tenant_id: str
     items: list[TriageQueueStageItem] = Field(default_factory=list)
     latency_us: int
+
+
+class ContextRetrieveRequest(_StrictModel):
+    """Request for /rpc/v1/context/retrieve grounded event, contract, waiver & SOP context."""
+
+    tenant_id: str
+    event_id: UUID | None = None
+    agreement_id: UUID | None = None
+    include_clauses: bool = True
+    include_waivers: bool = True
+
+
+class ContextSopPredicateSummary(_StrictModel):
+    """Active SDM_SIGNED_OFF declarative SOP predicate summary returned to planners."""
+
+    predicate_id: UUID
+    agreement_id: UUID | None = None
+    sop_rule_code: str
+    status: Literal["SDM_SIGNED_OFF"] = "SDM_SIGNED_OFF"
+    source_doc_sha256: str
+    signed_doc_sha256: str | None = None
+    applies_to_buckets: list[SinkBucket] = Field(default_factory=list)
+    condition_ast: dict[str, Any]
+    effect: str
+    effect_params: dict[str, Any] = Field(default_factory=dict)
+    remediation_hint: str
+
+
+class ContextWorkEventSummary(_StrictModel):
+    """Grounded work_event details including custom_fields and shift bounds."""
+
+    event_id: UUID
+    agreement_id: UUID
+    external_source_model: str
+    external_event_ref: str
+    priority_level: str
+    escalation_tier: str
+    service_timestamp: UtcDatetime
+    shift_start_ts: UtcDatetime | None = None
+    shift_end_ts: UtcDatetime | None = None
+    ci_asset_refs: list[str] = Field(default_factory=list)
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
+    rate_tier: str
+
+
+class ContextAgreementSummary(_StrictModel):
+    """Grounded agreement commercial terms including rate_schedule & realization_routing."""
+
+    agreement_id: UUID
+    external_agreement_ref: str
+    archetype: str
+    ruleset_status: str
+    valid_from: UtcDatetime | None = None
+    valid_to: UtcDatetime | None = None
+    rate_card_matrix: dict[str, Decimal] = Field(default_factory=dict)
+    rate_schedule: list[dict[str, Any]] = Field(default_factory=list)
+    realization_routing: dict[str, str] = Field(default_factory=dict)
+    prepaid_hours_cap: Decimal
+    prepaid_reset_cadence: str = "MONTHLY"
+    b1_value_covered_delivery: bool = False
+    b1_covered_salaried_rate: Decimal | None = None
+    remaining_pool_hours: Decimal | None = None
+
+
+class ContextClauseSummary(_StrictModel):
+    """Grounded active contract_clause summary including optional clause_role."""
+
+    entity_uid: UUID
+    external_entity_ref: str | None = None
+    external_agreement_ref: str | None = None
+    clause_code: str
+    clause_category: str
+    clause_role: str | None = None
+    sanitized_text: str
+    rate_overrides: dict[str, Decimal] = Field(default_factory=dict)
+
+
+class ContextWaiverSummary(_StrictModel):
+    """Grounded active waiver or chatter_promise summary."""
+
+    entity_uid: UUID
+    entity_type: str
+    external_entity_ref: str | None = None
+    external_agreement_ref: str | None = None
+    external_event_ref: str | None = None
+    author_is_internal_staff: bool | None = None
+    in_service_window: bool = True
+    sanitized_text: str
+    valid_window: str
+
+
+class ContextRetrieveResponse(_StrictModel):
+    """Response from /rpc/v1/context/retrieve aligning planner prompts with SQL SAVEPOINT rules."""
+
+    tenant_id: str
+    currency_code: str
+    work_calendar_code: str
+    timezone_iana: str
+    required_clearances: list[str] = Field(default_factory=list)
+    work_event: ContextWorkEventSummary | None = None
+    agreements: list[ContextAgreementSummary] = Field(default_factory=list)
+    clauses: list[ContextClauseSummary] = Field(default_factory=list)
+    waivers: list[ContextWaiverSummary] = Field(default_factory=list)
+    sop_predicates: list[ContextSopPredicateSummary] = Field(default_factory=list)
+    latency_us: int

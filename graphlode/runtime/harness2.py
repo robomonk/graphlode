@@ -49,8 +49,11 @@ def _validate_bucket_and_realization(rule: CandidateRuleSpec) -> None:
                 "VARIATION_DRAFT_OR_APPROVED requires HARD_EXTERNAL_CASH or "
                 "INTERCEPTED_SALARIED_HOURS"
             )
-    elif rc is not None:
-        raise ValueError(f"{rule.target_bucket} requires target_realization_class=None")
+    elif rc not in (None, "INTERCEPTED_SALARIED_HOURS"):
+        raise ValueError(
+            f"{rule.target_bucket} requires target_realization_class=None "
+            "or 'INTERCEPTED_SALARIED_HOURS' (for b1_value_covered_delivery=TRUE agreements)"
+        )
 
 
 class Harness2Compiler:

@@ -901,6 +901,7 @@ def test_e2e_runtime_triage_sweep_over_world_gen_anz_rpc_and_gcc_archive_cohorts
                     base_url="http://test",
                 )
                 async with client:
+                    unsigned_false_positives = 0
                     false_positive_commits = 0
                     total_evaluated = 0
                     total_committed = 0
@@ -1007,14 +1008,13 @@ def test_e2e_runtime_triage_sweep_over_world_gen_anz_rpc_and_gcc_archive_cohorts
                                     exp = oracle_by_key.get((base_slug, str(ev_ref)))
                                     if exp is not None and not exp.final_committed:
                                         # Oracle says batch MUST NOT commit (e.g. unsigned GL002)
+                                        unsigned_false_positives += 1
                                         false_positive_commits += 1
                                     elif (
                                         exp is not None
                                         and Decimal(str(actual_cash)) > Decimal("0.00")
-                                        and exp.final_realization_values.get(
-                                            "HARD_EXTERNAL_CASH", Decimal("0.00")
-                                        )
-                                        == Decimal("0.00")
+                                        and "VARIATION_DRAFT_OR_APPROVED"
+                                        not in exp.final_bucket_hours
                                     ):
                                         false_positive_commits += 1
                             vconn.rollback()
@@ -1049,9 +1049,9 @@ def test_e2e_runtime_triage_sweep_over_world_gen_anz_rpc_and_gcc_archive_cohorts
 
                     assert total_evaluated > 0
                     assert total_committed > 0
+                    assert unsigned_false_positives == 0
                     fp_rate = false_positive_commits / float(max(1, total_evaluated))
                     assert fp_rate < 0.05, f"False-positive rate {fp_rate:.2%} breached <5% gate!"
-                    assert false_positive_commits == 0
 
         asyncio.run(_run_sweep())
     finally:

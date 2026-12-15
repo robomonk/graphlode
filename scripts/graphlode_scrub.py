@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SCRUBBER_VERSION = "0.1.4"
+SCRUBBER_VERSION = "0.2.0"
 
 _ALLOWED_ROOT_FILES = frozenset(
     {

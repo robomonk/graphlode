@@ -180,9 +180,14 @@
         var tAgrSel = form.querySelector("[name='agreement_id']");
         var tArchSel = form.querySelector("[name='archetype']");
         var tCapInp = form.querySelector("[name='prepaid_hours_cap']");
+        var tCadSel = form.querySelector("[name='prepaid_reset_cadence']");
         var tMrrInp = form.querySelector("[name='monthly_mrr']");
         var tEhrInp = form.querySelector("[name='target_ehr_floor']");
+        var tB1Chk = form.querySelector("[name='b1_value_covered_delivery']");
+        var tB1RateInp = form.querySelector("[name='b1_covered_salaried_rate']");
         var tRcEl = form.querySelector("[name='rate_card_json']");
+        var tSchedEl = form.querySelector("[name='rate_schedule_json']");
+        var tRouteEl = form.querySelector("[name='realization_routing_json']");
         var tAgrId = tAgrSel ? tAgrSel.value : "";
         var tPayload = {};
         if (tArchSel && tArchSel.value.trim()) {
@@ -191,20 +196,51 @@
         if (tCapInp && tCapInp.value.trim()) {
           tPayload.prepaid_hours_cap = tCapInp.value.trim();
         }
+        if (tCadSel && tCadSel.value.trim()) {
+          tPayload.prepaid_reset_cadence = tCadSel.value.trim();
+        }
         if (tMrrInp && tMrrInp.value.trim()) {
           tPayload.monthly_mrr = tMrrInp.value.trim();
         }
         if (tEhrInp && tEhrInp.value.trim()) {
           tPayload.target_ehr_floor = tEhrInp.value.trim();
         }
+        if (tB1Chk) {
+          tPayload.b1_value_covered_delivery = Boolean(tB1Chk.checked);
+        }
+        if (tB1RateInp) {
+          if (tB1RateInp.value.trim()) {
+            tPayload.b1_covered_salaried_rate = tB1RateInp.value.trim();
+          } else {
+            tPayload.clear_b1_covered_salaried_rate = true;
+          }
+        }
         if (tRcEl && tRcEl.value.trim()) {
           tPayload.rate_card_matrix = JSON.parse(tRcEl.value);
+        }
+        if (tSchedEl && tSchedEl.value.trim()) {
+          tPayload.rate_schedule = JSON.parse(tSchedEl.value);
+        }
+        if (tRouteEl && tRouteEl.value.trim()) {
+          tPayload.realization_routing = JSON.parse(tRouteEl.value);
         }
         await apiRequest(
           "PUT",
           "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) +
             "/agreements/" + encodeURIComponent(tAgrId) + "/terms",
           tPayload
+        );
+        window.location.reload();
+        return;
+      }
+
+      if (action === "sop-predicate-form") {
+        var sopJsonEl = form.querySelector("[name='sop_predicate_json']");
+        var parsedSop = JSON.parse(sopJsonEl ? sopJsonEl.value : "{}");
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) + "/sop_predicates",
+          parsedSop
         );
         window.location.reload();
         return;
@@ -229,14 +265,22 @@
     }
     var archEl = form.querySelector("[name='archetype']");
     var capEl = form.querySelector("[name='prepaid_hours_cap']");
+    var cadEl = form.querySelector("[name='prepaid_reset_cadence']");
     var mrrEl = form.querySelector("[name='monthly_mrr']");
     var ehrEl = form.querySelector("[name='target_ehr_floor']");
+    var b1El = form.querySelector("[name='b1_value_covered_delivery']");
+    var b1RateEl = form.querySelector("[name='b1_covered_salaried_rate']");
     var rcEl = form.querySelector("[name='rate_card_json']");
+    var schedEl = form.querySelector("[name='rate_schedule_json']");
+    var routeEl = form.querySelector("[name='realization_routing_json']");
     if (archEl && opt.getAttribute("data-archetype")) {
       archEl.value = opt.getAttribute("data-archetype");
     }
     if (capEl && opt.getAttribute("data-prepaid-cap") !== null) {
       capEl.value = opt.getAttribute("data-prepaid-cap");
+    }
+    if (cadEl && opt.getAttribute("data-prepaid-cadence")) {
+      cadEl.value = opt.getAttribute("data-prepaid-cadence");
     }
     if (mrrEl && opt.getAttribute("data-mrr") !== null) {
       mrrEl.value = opt.getAttribute("data-mrr");
@@ -244,11 +288,39 @@
     if (ehrEl && opt.getAttribute("data-ehr-floor") !== null) {
       ehrEl.value = opt.getAttribute("data-ehr-floor");
     }
+    if (b1El && opt.getAttribute("data-b1-covered") !== null) {
+      b1El.checked = opt.getAttribute("data-b1-covered") === "true";
+    }
+    if (b1RateEl && opt.getAttribute("data-b1-salaried-rate") !== null) {
+      b1RateEl.value = opt.getAttribute("data-b1-salaried-rate");
+    }
     if (rcEl && opt.getAttribute("data-rate-card")) {
       try {
         rcEl.value = JSON.stringify(JSON.parse(opt.getAttribute("data-rate-card")), null, 2);
       } catch (_e) {
         rcEl.value = opt.getAttribute("data-rate-card");
+      }
+    }
+    if (schedEl && opt.getAttribute("data-rate-schedule")) {
+      try {
+        schedEl.value = JSON.stringify(
+          JSON.parse(opt.getAttribute("data-rate-schedule")),
+          null,
+          2
+        );
+      } catch (_e) {
+        schedEl.value = opt.getAttribute("data-rate-schedule");
+      }
+    }
+    if (routeEl && opt.getAttribute("data-realization-routing")) {
+      try {
+        routeEl.value = JSON.stringify(
+          JSON.parse(opt.getAttribute("data-realization-routing")),
+          null,
+          2
+        );
+      } catch (_e) {
+        routeEl.value = opt.getAttribute("data-realization-routing");
       }
     }
   });
@@ -302,6 +374,25 @@
           "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) +
             "/agreements/" + encodeURIComponent(agrId) + "/sign_off",
           { actor: actor, notes: "Signed off in SDM Workbench" }
+        );
+        window.location.reload();
+        return;
+      }
+
+      if (action === "approve-sop-predicate-btn" || action === "revoke-sop-predicate-btn") {
+        ev.preventDefault();
+        var predId = btn.getAttribute("data-predicate-id") || "";
+        var sopActorEl = document.getElementById("wb-actor-input");
+        var sopActor = (sopActorEl && sopActorEl.value) ? sopActorEl.value : "sdm";
+        var suffix = action === "approve-sop-predicate-btn" ? "/approve" : "/revoke";
+        var sopBody = action === "approve-sop-predicate-btn"
+          ? { actor: sopActor, notes: "Approved in SDM Workbench" }
+          : { actor: sopActor, reason: "Revoked in SDM Workbench" };
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) +
+            "/sop_predicates/" + encodeURIComponent(predId) + suffix,
+          sopBody
         );
         window.location.reload();
         return;

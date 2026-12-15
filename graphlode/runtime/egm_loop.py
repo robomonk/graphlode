@@ -7,9 +7,9 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
@@ -29,7 +29,6 @@ from graphlode.runtime.models import (
     FastCardRequest,
     GoldfishVerdict,
     ProposedSinkLegSpec,
-    SinkBucket,
     TriageBatchRequest,
     TriageBatchResponse,
     TriageEventRequest,
@@ -313,6 +312,12 @@ class SyntaxGroundingSnapshot:
     waivers_and_notes: tuple[GroundedEntityRecord, ...]
     entities_by_uid: dict[UUID, GroundedEntityRecord]
     graph_edges: tuple[dict[str, Any], ...]
+    custom_fields: Mapping[str, Any] = field(default_factory=dict)
+    prepaid_reset_cadence: str = "MONTHLY"
+    rate_schedule: tuple[dict[str, Any], ...] = ()
+    realization_routing: Mapping[str, str] = field(default_factory=dict)
+    b1_value_covered_delivery: bool = False
+    sop_predicates: tuple[dict[str, Any], ...] = ()
 
     @property
     def total_unsettled_hours(self) -> Decimal:
@@ -753,6 +758,9 @@ class VllmElephantPlanner:
                     {"entity_uid": str(r.entity_uid), "rule_slug": r.rule_spec.rule_slug}
                     for r in snapshot.active_rules
                 ],
+                "custom_fields": dict(snapshot.custom_fields),
+                "realization_routing": dict(snapshot.realization_routing),
+                "sop_predicates": list(snapshot.sop_predicates),
                 "prior_failures": failures_summary,
                 "evidence_xml": "\n".join(evidence_blocks),
             },
@@ -1015,6 +1023,7 @@ class VllmGoldfishCritic:
                     if proposal.matched_rule_entity_uid is not None
                     else None
                 ),
+                "sop_predicates": list(snapshot.sop_predicates),
                 "proposal_note_xml": proposal_note_xml,
                 "evidence_xml": "\n".join(evidence_xml),
             },
@@ -1436,73 +1445,6 @@ class EgmRuntimeEngine:
             latency_us=max(1, int((time.perf_counter() - t0) * 1_000_000)),
         )
 
-    def _compute_leg_economic_value(
-        self,
-        *,
-        snapshot: SyntaxGroundingSnapshot,
-        engineer_id: str,
-        hours: Decimal,
-        bucket: SinkBucket,
-        realization_class: RealizationClass | None,
-        provenance_entity_uid: UUID | None,
-        matched_rule: GroundedRuleRecord | None,
-    ) -> Decimal:
-        if (
-            bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
-            or realization_class is None
-        ):
-            return Decimal("0.00")
-
-        multiplier = (
-            matched_rule.rule_spec.rate_multiplier if matched_rule is not None else Decimal("1.00")
-        )
-        clause_uid: UUID | None = provenance_entity_uid
-        if matched_rule is not None and (
-            provenance_entity_uid is None or provenance_entity_uid == matched_rule.entity_uid
-        ):
-            clause_uid = matched_rule.rule_spec.provenance_entity_uid
-        elif provenance_entity_uid is not None:
-            direct_ent = snapshot.entities_by_uid.get(provenance_entity_uid)
-            if direct_ent is not None and direct_ent.entity_type == "rule_revision":
-                rspec_raw = direct_ent.payload.get("rule_spec")
-                rdict = rspec_raw if isinstance(rspec_raw, Mapping) else direct_ent.payload
-                raw_mult = rdict.get("rate_multiplier")
-                if raw_mult is not None:
-                    multiplier = Decimal(str(raw_mult))
-                raw_parent = rdict.get("provenance_entity_uid") or direct_ent.payload.get(
-                    "provenance_entity_uid"
-                )
-                if raw_parent:
-                    try:
-                        clause_uid = UUID(str(raw_parent))
-                    except ValueError:
-                        clause_uid = None
-
-        if realization_class in ("HARD_EXTERNAL_CASH", "QBR_GOODWILL_MEMO"):
-            unit_rate = snapshot.rate_card_matrix.get(
-                snapshot.rate_tier,
-                snapshot.rate_card_matrix.get("STANDARD", Decimal("0.00")),
-            )
-            if clause_uid is not None:
-                ent = snapshot.entities_by_uid.get(clause_uid)
-                if (
-                    ent is not None
-                    and ent.entity_type == "contract_clause"
-                    and ent.in_service_window
-                    and ent.payload.get("external_agreement_ref")
-                    in (None, snapshot.external_agreement_ref)
-                ):
-                    overrides = ent.payload.get("rate_overrides")
-                    if isinstance(overrides, Mapping):
-                        ov = overrides.get(snapshot.rate_tier) or overrides.get("STANDARD")
-                        if ov is not None:
-                            unit_rate = Decimal(str(ov))
-            return (hours * unit_rate * multiplier).quantize(_TWO_DEC, rounding=ROUND_HALF_UP)
-
-        eng_rec = snapshot.engineers_by_id.get(engineer_id)
-        loaded_cost = eng_rec.loaded_hourly_cost if eng_rec is not None else Decimal("0.00")
-        return (hours * loaded_cost * multiplier).quantize(_TWO_DEC, rounding=ROUND_HALF_UP)
-
     def _synthesize_dry_run_request(
         self,
         *,
@@ -1545,7 +1487,9 @@ class EgmRuntimeEngine:
                 eff_rc = "QBR_GOODWILL_MEMO"
             elif leg.bucket == "VARIATION_DRAFT_OR_APPROVED" and eff_rc is None:
                 eff_rc = "HARD_EXTERNAL_CASH"
-            elif leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN"):
+            elif leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN") and not (
+                snapshot.b1_value_covered_delivery and eff_rc == "INTERCEPTED_SALARIED_HOURS"
+            ):
                 eff_rc = None
 
             eff_prov: UUID | None = leg.provenance_entity_uid
@@ -1555,14 +1499,15 @@ class EgmRuntimeEngine:
             ):
                 eff_prov = matched_rule.entity_uid
 
-            val = self._compute_leg_economic_value(
-                snapshot=snapshot,
-                engineer_id=eng_id,
-                hours=hrs,
-                bucket=leg.bucket,
-                realization_class=eff_rc,
-                provenance_entity_uid=eff_prov,
-                matched_rule=matched_rule,
+            # Delegate all monetized forward legs to SQL compute_expected_ledger_economic_value()
+            # so rate_schedule, superseding agreements, and opt-in B1 stay authoritative.
+            val: Decimal | None = (
+                Decimal("0.00")
+                if (
+                    leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
+                    and eff_rc is None
+                )
+                else None
             )
             sink_entries.append(
                 LedgerEntrySpec(
@@ -1684,7 +1629,13 @@ class EgmRuntimeEngine:
                            a.ruleset_status,
                            t.required_clearances,
                            t.currency_code,
-                           graphlode.classify_rate_tier(we.tenant_id, we.service_timestamp)
+                           graphlode.classify_rate_tier(we.tenant_id, we.service_timestamp),
+                           COALESCE(we.custom_fields, '{}'::jsonb),
+                           COALESCE(a.rate_schedule, '[]'::jsonb),
+                           COALESCE(a.realization_routing, '{}'::jsonb),
+                           a.prepaid_reset_cadence,
+                           a.b1_value_covered_delivery,
+                           t.timezone_iana
                       FROM graphlode.work_events we
                       JOIN graphlode.agreements a
                         ON a.tenant_id = we.tenant_id AND a.agreement_id = we.agreement_id
@@ -1717,6 +1668,17 @@ class EgmRuntimeEngine:
                 required_clearances = tuple(str(x) for x in (ev_row[13] or []))
                 currency_code = str(ev_row[14])
                 rate_tier = str(ev_row[15])
+                raw_cf = ev_row[16]
+                custom_fields_map = raw_cf if isinstance(raw_cf, dict) else json.loads(str(raw_cf))
+                raw_rs = ev_row[17]
+                rs_list = raw_rs if isinstance(raw_rs, list) else json.loads(str(raw_rs))
+                rate_schedule_tup = tuple(dict(x) for x in rs_list if isinstance(x, dict))
+                raw_rr = ev_row[18]
+                rr_obj = raw_rr if isinstance(raw_rr, dict) else json.loads(str(raw_rr))
+                realization_routing_map = {str(k): str(v) for k, v in rr_obj.items()}
+                prepaid_reset_cadence = str(ev_row[19] or "MONTHLY")
+                b1_value_covered_delivery = bool(ev_row[20])
+                timezone_iana = str(ev_row[21] or "UTC")
 
                 should_defer = (
                     defer_settlement
@@ -1752,21 +1714,98 @@ class EgmRuntimeEngine:
                         ex_row = cur.fetchone()
                         has_open_triage = bool(ex_row[0]) if ex_row is not None else False
                 else:
-                    cur.execute(
-                        """
-                        SELECT COALESCE(SUM(debit_hours - credit_hours), 0.00)
-                          FROM graphlode.conservation_ledger
-                         WHERE tenant_id = %s
-                           AND agreement_id = %s
-                           AND bucket = 'PREPAID_BLOCK_BURNDOWN';
-                        """,
-                        (tenant_id, agr_id),
-                    )
+                    if prepaid_reset_cadence == "MONTHLY":
+                        cur.execute(
+                            """
+                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
+                              FROM graphlode.conservation_ledger cl
+                              JOIN graphlode.work_events we2
+                                ON we2.tenant_id = cl.tenant_id
+                               AND we2.event_id = cl.event_id
+                             WHERE cl.tenant_id = %s
+                               AND cl.agreement_id = %s
+                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
+                               AND we2.service_timestamp >= (
+                                   pg_catalog.date_trunc(
+                                       'month',
+                                       %s::timestamptz AT TIME ZONE %s
+                                   ) AT TIME ZONE %s
+                               )
+                               AND we2.service_timestamp < (
+                                   (
+                                       pg_catalog.date_trunc(
+                                           'month',
+                                           %s::timestamptz AT TIME ZONE %s
+                                       ) + INTERVAL '1 month'
+                                   ) AT TIME ZONE %s
+                               );
+                            """,
+                            (
+                                tenant_id,
+                                agr_id,
+                                service_ts,
+                                timezone_iana,
+                                timezone_iana,
+                                service_ts,
+                                timezone_iana,
+                                timezone_iana,
+                            ),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
+                              FROM graphlode.conservation_ledger cl
+                             WHERE cl.tenant_id = %s
+                               AND cl.agreement_id = %s
+                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN';
+                            """,
+                            (tenant_id, agr_id),
+                        )
                     pb_row = cur.fetchone()
                     net_pb = (
                         Decimal(str(pb_row[0])).quantize(_TWO_DEC)
                         if pb_row is not None
                         else Decimal("0.00")
+                    )
+
+                    cur.execute(
+                        """
+                        SELECT predicate_id,
+                               agreement_id,
+                               sop_rule_code,
+                               applies_to_buckets,
+                               condition_ast,
+                               effect,
+                               effect_params,
+                               remediation_hint
+                          FROM graphlode.tenant_sop_predicates
+                         WHERE tenant_id = %s
+                           AND status = 'SDM_SIGNED_OFF'
+                           AND signed_doc_sha256 IS NOT NULL
+                           AND signed_doc_sha256 = source_doc_sha256
+                           AND (agreement_id IS NULL OR agreement_id = %s)
+                         ORDER BY agreement_id NULLS LAST, sop_rule_code ASC;
+                        """,
+                        (tenant_id, agr_id),
+                    )
+                    sop_pred_rows = cur.fetchall()
+                    sop_predicates_tup = tuple(
+                        {
+                            "predicate_id": str(sr[0]),
+                            "agreement_id": str(sr[1]) if sr[1] is not None else None,
+                            "sop_rule_code": str(sr[2]),
+                            "applies_to_buckets": [str(b) for b in (sr[3] or [])],
+                            "condition_ast": (
+                                sr[4] if isinstance(sr[4], dict) else json.loads(str(sr[4]))
+                            ),
+                            "effect": str(sr[5]),
+                            "effect_params": (
+                                sr[6] if isinstance(sr[6], dict) else json.loads(str(sr[6]))
+                            ),
+                            "remediation_hint": str(sr[7]),
+                        }
+                        for sr in sop_pred_rows
                     )
 
                     cur.execute(
@@ -1847,10 +1886,25 @@ class EgmRuntimeEngine:
                          WHERE tenant_id = %s
                            AND entity_type IN ('waiver', 'chatter_promise', 'chatter_message')
                            AND tx_superseded_at IS NULL
+                           AND COALESCE(canonical_payload->'superseded', 'false'::jsonb)
+                               IS DISTINCT FROM 'true'::jsonb
                            AND (
                                canonical_payload->>'external_event_ref' = %s
+                               OR canonical_payload->>'event_id' = %s
                                OR (
                                    entity_type IN ('waiver', 'chatter_promise')
+                                   AND (
+                                       COALESCE(
+                                           canonical_payload->'applies_to_agreement',
+                                           'false'::jsonb
+                                       ) = 'true'::jsonb
+                                       OR (
+                                           NULLIF(canonical_payload->>'event_id', '') IS NULL
+                                           AND NULLIF(
+                                               canonical_payload->>'external_event_ref', ''
+                                           ) IS NULL
+                                       )
+                                   )
                                    AND (
                                        canonical_payload->>'external_agreement_ref' IS NULL
                                        OR canonical_payload->>'external_agreement_ref' = %s
@@ -1864,7 +1918,13 @@ class EgmRuntimeEngine:
                                   tx_recorded_at DESC
                          LIMIT 16;
                         """,
-                        (service_ts, tenant_id, external_event_ref, external_agreement_ref),
+                        (
+                            service_ts,
+                            tenant_id,
+                            external_event_ref,
+                            str(event_id),
+                            external_agreement_ref,
+                        ),
                     )
                     waivers_and_notes: list[GroundedEntityRecord] = []
                     for wrow in cur.fetchall():
@@ -2156,6 +2216,12 @@ class EgmRuntimeEngine:
             waivers_and_notes=tuple(waivers_and_notes[:10]),
             entities_by_uid=entities_by_uid,
             graph_edges=graph_edges,
+            custom_fields=custom_fields_map,
+            prepaid_reset_cadence=prepaid_reset_cadence,
+            rate_schedule=rate_schedule_tup,
+            realization_routing=realization_routing_map,
+            b1_value_covered_delivery=b1_value_covered_delivery,
+            sop_predicates=sop_predicates_tup,
         )
         return "READY", None, snapshot, t0
 
@@ -2576,7 +2642,9 @@ class EgmRuntimeEngine:
                                   AND tq.queue_kind = 'EGM_CHECK_REQUIRED'
                                   AND tq.status = 'OPEN'
                            )
-                         ORDER BY we.service_timestamp ASC, we.event_id ASC
+                         ORDER BY we.service_timestamp ASC,
+                                  we.external_event_ref ASC,
+                                  we.event_id ASC
                          LIMIT %s;
                         """,
                         (tid, tid, tid, allowed_prios, request.limit),

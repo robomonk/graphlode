@@ -111,7 +111,7 @@ def test_step_a_settled_filter_multi_leg_splits_and_lock_free_snapshot(
                 agr_id = seed_agreement(
                     cur,
                     tenant_id=tid,
-                    archetype="PREPAID_BLOCK",
+                    archetype="AYCE",
                     prepaid_hours_cap="10.00",
                     ruleset_status="SDM_SIGNED_OFF",
                 )
@@ -359,6 +359,7 @@ def test_50_ticket_cumulative_gl006_prepaid_neutralization_active_slug_and_p95_l
                     tenant_id=tid,
                     archetype="PREPAID_BLOCK",
                     prepaid_hours_cap="10.00",
+                    prepaid_reset_cadence="AGREEMENT_TERM",
                     ruleset_status="SDM_SIGNED_OFF",
                 )
                 # Seed an ALREADY-ACTIVE rule_revision with rule_slug='ad_mig_rule' to prove
@@ -498,7 +499,30 @@ def test_50_ticket_cumulative_gl006_prepaid_neutralization_active_slug_and_p95_l
         assert rep_restore.candidate_constraint_failures_count == 1
         assert rep_restore.previously_approved_broken == 1
 
-        # Case 4: Valid variation rule on the 10 'ad_mig' tickets + <50 ms p95 latency benchmark
+        # Case 4: Exhaust remaining 1.00h prepaid headroom (cap=9.00h, 9.00h burned) so
+        # v0.2.0 DEFECT-2026-017 pool exhaustion permits direct VARIATION_DRAFT_OR_APPROVED
+        # on the 10 'ad_mig' tickets + <50 ms p95 latency benchmark
+        with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as uconn:
+            with uconn.cursor() as ucur:
+                set_tenant(ucur, tid)
+                ucur.execute(
+                    """
+                    UPDATE graphlode.agreements
+                       SET prepaid_hours_cap = 9.00
+                     WHERE tenant_id = %s AND agreement_id = %s;
+                    """,
+                    (tid, agr_id),
+                )
+                ucur.execute(
+                    """
+                    UPDATE graphlode.agreements
+                       SET signed_terms_sha256 = graphlode.compute_agreement_terms_sha256(%s, %s)
+                     WHERE tenant_id = %s AND agreement_id = %s;
+                    """,
+                    (tid, agr_id, tid, agr_id),
+                )
+            uconn.commit()
+
         var_req = ProbeRequest(
             tenant_id=tid,
             rule=CandidateRuleSpec(

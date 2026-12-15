@@ -33,11 +33,13 @@ from graphlode.adapters.models import (
     ControlStaffRosterItem,
     EscalationTier,
     IngestionDiagnostic,
+    PrepaidResetCadence,
     PriorityLevel,
     StudioMappingSpec,
     SyncCursorRecord,
     WorkCalendarCode,
     WorkEventSourceModel,
+    extract_work_event_custom_fields,
     normalize_partner_ref,
     resolve_positive_hourly_cost,
 )
@@ -838,6 +840,29 @@ class ExternalOdooAdapter:
                 if isinstance(rc_raw, Mapping) and rc_raw
                 else {"STANDARD": Decimal("220.00"), "AFTER_HOURS": Decimal("330.00")}
             )
+            raw_sched = srec.get("rate_schedule")
+            rate_sched = (
+                [dict(e) for e in raw_sched if isinstance(e, Mapping)]
+                if isinstance(raw_sched, list)
+                else []
+            )
+            raw_routing = srec.get("realization_routing")
+            realization_routing = (
+                {str(k): str(v) for k, v in raw_routing.items()}
+                if isinstance(raw_routing, Mapping)
+                else {}
+            )
+            raw_cadence = str(srec.get("prepaid_reset_cadence") or "MONTHLY").upper()
+            cadence: PrepaidResetCadence = (
+                "AGREEMENT_TERM" if raw_cadence == "AGREEMENT_TERM" else "MONTHLY"
+            )
+            b1_opt_in = bool(srec.get("b1_value_covered_delivery", False))
+            raw_b1_rate = srec.get("b1_covered_salaried_rate")
+            b1_rate = (
+                Decimal(str(raw_b1_rate)).quantize(Decimal("0.01"))
+                if raw_b1_rate not in (None, False, "")
+                else None
+            )
             agr = CanonicalAgreement(
                 tenant_id=tenant_id,
                 external_system="odoo_ext",
@@ -855,6 +880,11 @@ class ExternalOdooAdapter:
                     Decimal("0.01")
                 ),
                 rate_card_matrix=rc_matrix,
+                rate_schedule=rate_sched,
+                realization_routing=realization_routing,
+                prepaid_reset_cadence=cadence,
+                b1_value_covered_delivery=b1_opt_in,
+                b1_covered_salaried_rate=b1_rate,
                 write_date=_parse_odoo_utc(srec["write_date"]),
             )
             agreements.append(agr)
@@ -1044,6 +1074,18 @@ class ExternalOdooAdapter:
                 )
                 raw_sla = erec.get("sla_deadline") or erec.get("date_deadline")
                 sla_dt = _parse_odoo_utc(raw_sla) if raw_sla not in (None, False, "") else None
+                raw_s_start = erec.get("shift_start_ts")
+                raw_s_end = erec.get("shift_end_ts")
+                s_start_dt = (
+                    _parse_odoo_utc(raw_s_start) if raw_s_start not in (None, False, "") else None
+                )
+                s_end_dt = (
+                    _parse_odoo_utc(raw_s_end) if raw_s_end not in (None, False, "") else None
+                )
+                custom_fields = extract_work_event_custom_fields(
+                    erec,
+                    mappings_map.get(src_model),
+                )
                 we = CanonicalWorkEvent(
                     tenant_id=tenant_id,
                     external_system="odoo_ext",
@@ -1055,6 +1097,9 @@ class ExternalOdooAdapter:
                     authoritative_sla_due_at=sla_dt,
                     escalation_tier=tier,
                     ci_asset_refs=_as_str_list(erec.get("ci_asset_refs")),
+                    custom_fields=custom_fields,
+                    shift_start_ts=s_start_dt,
+                    shift_end_ts=s_end_dt,
                     write_date=_parse_odoo_utc(erec["write_date"]),
                 )
                 work_events.append(we)

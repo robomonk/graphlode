@@ -73,6 +73,7 @@ def test_schema_graphlode_keeps_strictly_six_core_tables_and_outbox_enforces_for
             "capacity_allocations",
             "conservation_ledger",
             "domain_entities",
+            "tenant_sop_predicates",
             "tenants",
             "work_events",
         ]

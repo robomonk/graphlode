@@ -52,10 +52,12 @@ class LedgerEntrySpec(_StrictModel):
     @model_validator(mode="after")
     def _normalize_and_validate_economic_value(self) -> LedgerEntrySpec:
         val = self.economic_value
-        if val is None and self.bucket in (
-            "ENGINEER_CAPACITY_SOURCE",
-            "COVERED_AYCE_DELIVERY",
-            "PREPAID_BLOCK_BURNDOWN",
+        if val is None and (
+            self.bucket == "ENGINEER_CAPACITY_SOURCE"
+            or (
+                self.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
+                and self.realization_class is None
+            )
         ):
             object.__setattr__(self, "economic_value", Decimal("0.00"))
             return self

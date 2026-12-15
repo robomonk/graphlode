@@ -218,6 +218,13 @@ def seed_agreement(
     prepaid_hours_cap: str = "40.00",
     ruleset_status: str = "SDM_SIGNED_OFF",
     external_system: str = "odoo_ext",
+    rate_card_matrix: dict[str, Any] | None = None,
+    rate_schedule: list[dict[str, Any]] | None = None,
+    realization_routing: dict[str, Any] | None = None,
+    prepaid_reset_cadence: str = "MONTHLY",
+    b1_value_covered_delivery: bool = False,
+    b1_covered_salaried_rate: str | None = None,
+    supersedes_agreement_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     """Insert an agreement row for the active tenant."""
     cur.execute(
@@ -225,12 +232,18 @@ def seed_agreement(
         INSERT INTO graphlode.agreements (
             tenant_id, external_system, external_agreement_ref, archetype,
             valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
-            rate_card_matrix, ruleset_status, signed_off_by, signed_off_at
+            rate_card_matrix, rate_schedule, realization_routing,
+            prepaid_reset_cadence, b1_value_covered_delivery, b1_covered_salaried_rate,
+            supersedes_agreement_id,
+            ruleset_status, signed_off_by, signed_off_at
         )
         VALUES (
             %s, %s, %s, %s,
             %s::tstzrange, %s::numeric, %s::numeric, %s::numeric,
-            %s::jsonb, %s,
+            %s::jsonb, %s::jsonb, %s::jsonb,
+            %s, %s, %s::numeric,
+            %s,
+            %s,
             CASE WHEN %s = 'SDM_SIGNED_OFF' THEN 'sdm@msp.example' ELSE NULL END,
             CASE WHEN %s = 'SDM_SIGNED_OFF' THEN now() ELSE NULL END
         )
@@ -245,7 +258,17 @@ def seed_agreement(
             monthly_mrr,
             target_ehr_floor,
             prepaid_hours_cap,
-            json.dumps({"STANDARD": 220.0, "AFTER_HOURS": 330.0}),
+            json.dumps(
+                rate_card_matrix
+                if rate_card_matrix is not None
+                else {"STANDARD": 220.0, "AFTER_HOURS": 330.0}
+            ),
+            json.dumps(rate_schedule if rate_schedule is not None else []),
+            json.dumps(realization_routing if realization_routing is not None else {}),
+            prepaid_reset_cadence,
+            b1_value_covered_delivery,
+            b1_covered_salaried_rate,
+            supersedes_agreement_id,
             ruleset_status,
             ruleset_status,
             ruleset_status,
@@ -267,15 +290,23 @@ def seed_work_event(
     service_timestamp: str = "2026-06-15T02:00:00Z",
     external_source_model: str = "helpdesk.ticket",
     external_system: str = "odoo_ext",
+    custom_fields: dict[str, Any] | None = None,
+    shift_start_ts: str | None = None,
+    shift_end_ts: str | None = None,
 ) -> uuid.UUID:
     """Insert a work_events row linked to (tenant_id, agreement_id)."""
     cur.execute(
         """
         INSERT INTO graphlode.work_events (
             tenant_id, agreement_id, external_system, external_source_model,
-            external_event_ref, priority_level, service_timestamp
+            external_event_ref, priority_level, service_timestamp,
+            custom_fields, shift_start_ts, shift_end_ts
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s::timestamptz)
+        VALUES (
+            %s, %s, %s, %s,
+            %s, %s, %s::timestamptz,
+            %s::jsonb, %s::timestamptz, %s::timestamptz
+        )
         RETURNING event_id;
         """,
         (
@@ -286,6 +317,9 @@ def seed_work_event(
             external_event_ref,
             priority_level,
             service_timestamp,
+            json.dumps(custom_fields if custom_fields is not None else {}),
+            shift_start_ts,
+            shift_end_ts,
         ),
     )
     row = cur.fetchone()
@@ -303,6 +337,7 @@ def seed_engineer(
     shift_minutes_free: int = 480,
     loaded_hourly_cost: str = "95.00",
     external_system: str = "odoo_ext",
+    skill_tags: list[str] | None = None,
 ) -> str:
     """Insert or update a practice-wide engineer via graphlode_control cursor."""
     cur.execute(
@@ -312,9 +347,11 @@ def seed_engineer(
             held_clearances, skill_tags, shift_minutes_free,
             loaded_hourly_cost, allowed_tenant_ids
         )
-        VALUES (%s, %s, %s, %s::text[], ARRAY['network','iam'], %s, %s::numeric, %s::text[])
+        VALUES (%s, %s, %s, %s::text[], %s::text[], %s, %s::numeric, %s::text[])
         ON CONFLICT (engineer_id) DO UPDATE
         SET held_clearances = EXCLUDED.held_clearances,
+            skill_tags = EXCLUDED.skill_tags,
+            loaded_hourly_cost = EXCLUDED.loaded_hourly_cost,
             allowed_tenant_ids = EXCLUDED.allowed_tenant_ids
         RETURNING engineer_id;
         """,
@@ -323,6 +360,7 @@ def seed_engineer(
             external_system,
             f"emp:{engineer_id}",
             held_clearances or [],
+            skill_tags if skill_tags is not None else ["network", "iam"],
             shift_minutes_free,
             loaded_hourly_cost,
             allowed_tenant_ids,
@@ -344,10 +382,16 @@ def seed_domain_entity(
     age_element_id: int | None = 844724930131969,
     embedding: list[float] | None = None,
     external_system: str | None = "odoo_ext",
+    canonical_payload: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     """Insert a domain_entities row with optional vector(1024) embedding."""
     emb_literal = (
         "[" + ",".join(f"{v:.6f}" for v in embedding) + "]" if embedding is not None else None
+    )
+    payload = (
+        canonical_payload
+        if canonical_payload is not None
+        else {"ref": external_entity_ref, "type": entity_type}
     )
     cur.execute(
         """
@@ -368,7 +412,7 @@ def seed_domain_entity(
             external_system,
             external_entity_ref,
             entity_type,
-            json.dumps({"ref": external_entity_ref, "type": entity_type}),
+            json.dumps(payload),
             valid_window,
             tx_superseded_at,
             emb_literal,

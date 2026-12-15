@@ -222,6 +222,7 @@ def test_0007_sync_cursors_six_table_invariant_rls_gl007_acls_and_deprovision(
             "conservation_ledger",
             "domain_entities",
             "schema_migrations",
+            "tenant_sop_predicates",
             "tenants",
             "work_events",
         ]

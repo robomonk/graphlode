@@ -222,7 +222,13 @@ class SandboxEngine:
         # Sub-millisecond pipelined fast path for pure 2-leg speculative ledger dry-runs
         has_auto_monetized_reversal = any(
             leg.economic_value is None
-            and leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+            and (
+                leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                or (
+                    leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
+                    and leg.realization_class is not None
+                )
+            )
             and leg.credit_hours > Decimal("0.00")
             for leg in request.ledger_entries
         )
@@ -233,6 +239,7 @@ class SandboxEngine:
             and not request.cypher_calls
             and not request.outbox_notes
             and not has_auto_monetized_reversal
+            and conn.info.transaction_status != pq.TransactionStatus.INERROR
         ):
             l0, l1 = request.ledger_entries[0], request.ledger_entries[1]
             try:
@@ -404,7 +411,13 @@ class SandboxEngine:
                     leg_econ = leg.economic_value
                     if (
                         leg_econ is None
-                        and leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                        and (
+                            leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                            or (
+                                leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
+                                and leg.realization_class is not None
+                            )
+                        )
                         and leg.credit_hours > Decimal("0.00")
                         and leg.debit_hours == Decimal("0.00")
                     ):
@@ -618,7 +631,7 @@ class SandboxEngine:
     ) -> None:
         if sp_open and not conn.closed and not conn.broken:
             try:
-                with conn.cursor() as rcur:
+                with conn.cursor() as rcur, conn.pipeline():
                     rcur.execute("ROLLBACK TO SAVEPOINT sp_branch;")
                     rcur.execute("RELEASE SAVEPOINT sp_branch;")
             except psycopg.Error:

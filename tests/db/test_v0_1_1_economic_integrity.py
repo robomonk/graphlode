@@ -112,8 +112,8 @@ def _seed_timesheet(
 
 
 def test_schema_invariants_and_gl_error_explanations(db_endpoints: DbEndpoints) -> None:
-    """Verify 6+1 core tables, 3 ops tables, FORCE RLS, GL001..GL009 closed set, and 0010 col."""
-    assert set(_ERROR_BY_CODE) == {f"GL00{i}" for i in range(1, 10)}
+    """Verify core+SOP tables, 3 ops tables, FORCE RLS, GL001..GL010 closed set, and 0010 col."""
+    assert set(_ERROR_BY_CODE) == {f"GL{i:03d}" for i in range(1, 11)}
 
     with (
         psycopg.connect(db_endpoints.migrator_dsn, autocommit=True) as mconn,
@@ -134,6 +134,7 @@ def test_schema_invariants_and_gl_error_explanations(db_endpoints: DbEndpoints) 
             "conservation_ledger",
             "domain_entities",
             "schema_migrations",
+            "tenant_sop_predicates",
             "tenants",
             "work_events",
         ]
@@ -167,7 +168,8 @@ def test_schema_invariants_and_gl_error_explanations(db_endpoints: DbEndpoints) 
               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE (n.nspname = 'graphlode' AND c.relname IN (
                        'tenants', 'agreements', 'work_events',
-                       'capacity_allocations', 'domain_entities', 'conservation_ledger'
+                       'capacity_allocations', 'domain_entities', 'conservation_ledger',
+                       'tenant_sop_predicates'
                    ))
                 OR (n.nspname = 'graphlode_ops' AND c.relname IN (
                        'outbox_queue', 'sync_cursors', 'triage_queue'
@@ -175,7 +177,7 @@ def test_schema_invariants_and_gl_error_explanations(db_endpoints: DbEndpoints) 
             """
         )
         rls_rows = cur.fetchall()
-        assert len(rls_rows) == 9
+        assert len(rls_rows) == 10
         for relname, relrls, relforce in rls_rows:
             assert relrls is True, f"RLS disabled on {relname}"
             assert relforce is True, f"FORCE RLS disabled on {relname}"
@@ -1277,7 +1279,7 @@ def test_50_ticket_probe_multi_engineer_already_reversed_and_prepaid_restoration
                     cur,
                     tenant_id=tid,
                     external_agreement_ref="AGR-PROBE-01",
-                    archetype="PREPAID_BLOCK",
+                    archetype="AYCE",
                     prepaid_hours_cap="50.00",
                     ruleset_status="SDM_SIGNED_OFF",
                 )
@@ -1806,7 +1808,7 @@ def test_v0_1_2_defect_2026_005_set_constraints_immediate_cannot_bypass_trigger(
                         valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
                         rate_card_matrix, ruleset_status, signed_off_by, signed_off_at
                     ) VALUES (
-                        %s, 'odoo_ext', 'AGR-IMM-SIGNED', 'PREPAID_BLOCK',
+                        %s, 'odoo_ext', 'AGR-IMM-SIGNED', 'AYCE',
                         '[2026-01-01T00:00:00Z,2027-01-01T00:00:00Z)'::tstzrange,
                         0.00, 150.00, 1.50,
                         '{"STANDARD": "450.00"}'::jsonb,
@@ -2442,7 +2444,7 @@ def test_v0_1_2_defect_2026_005_set_constraints_immediate_cannot_bypass_trigger(
                 pcur.execute("ROLLBACK TO SAVEPOINT sp_probe_imm; RELEASE SAVEPOINT sp_probe_imm;")
 
         _ = probe
-        assert graphlode.__version__ == "0.1.4"
+        assert graphlode.__version__ == "0.2.0"
     finally:
         pool.close()
         _cleanup_tenant(db_endpoints.control_dsn, tid)

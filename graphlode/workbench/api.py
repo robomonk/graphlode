@@ -41,6 +41,10 @@ from graphlode.workbench.models import (
     DiagnosticDismissRequest,
     ProcessDiscoveryRequest,
     ScorecardQuery,
+    SopPredicateApproveRequest,
+    SopPredicateRevokeRequest,
+    SopPredicateStatus,
+    SopPredicateUpsertRequest,
     WorkbenchSessionLoginRequest,
     WorkbenchSessionResponse,
     WorkbenchUndoRequest,
@@ -78,6 +82,7 @@ _STATIC_ALLOWLIST: dict[str, str] = {
     "workbench.js": "application/javascript; charset=utf-8",
 }
 _VALID_TRIAGE_STATUSES: frozenset[str] = frozenset({"OPEN", "APPROVED", "REJECTED"})
+_VALID_SOP_STATUSES: frozenset[str] = frozenset({"DRAFT", "SDM_SIGNED_OFF", "REVOKED"})
 _RUNBOOK_LIST_ADAPTER: TypeAdapter[list[RunbookUpsertSpec]] = TypeAdapter(list[RunbookUpsertSpec])
 
 
@@ -763,6 +768,194 @@ def create_workbench_router(
             return await run_in_threadpool(
                 wb_service.update_agreement_terms,
                 tenant_id,
+                agr_uuid,
+                req,
+            )
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    def _resolve_onboarding_tenant_id(request: Request, body: Any = None) -> str:
+        q_tid = (request.query_params.get("tenant_id") or "").strip()
+        b_tid = ""
+        if isinstance(body, dict) and body.get("tenant_id") is not None:
+            b_tid = str(body.get("tenant_id") or "").strip()
+        if q_tid and b_tid and q_tid != b_tid:
+            raise ValueError(f"Mismatched tenant_id between query ({q_tid!r}) and body ({b_tid!r})")
+        tid = q_tid or b_tid
+        if not tid:
+            raise ValueError("tenant_id is required")
+        return tid
+
+    def _parse_sop_filters(
+        request: Request,
+    ) -> tuple[SopPredicateStatus | None, UUID | None]:
+        raw_st = (request.query_params.get("status") or "").strip()
+        status_val: SopPredicateStatus | None = None
+        if raw_st and raw_st.upper() != "ALL":
+            if raw_st not in _VALID_SOP_STATUSES:
+                raise ValueError(f"Invalid SOP predicate status filter: {raw_st!r}")
+            status_val = cast(SopPredicateStatus, raw_st)
+        raw_agr = (request.query_params.get("agreement_id") or "").strip()
+        agr_uuid = _parse_uuid_param(raw_agr, "agreement_id") if raw_agr else None
+        return status_val, agr_uuid
+
+    @router.get("/rpc/v1/workbench/tenants/{tenant_id}/sop_predicates")
+    async def get_workbench_sop_predicates(tenant_id: str, request: Request) -> Response:
+        async def _work() -> BaseModel:
+            status_val, agr_uuid = _parse_sop_filters(request)
+            return await run_in_threadpool(
+                lambda: wb_service.list_sop_predicates(
+                    tenant_id,
+                    status=status_val,
+                    agreement_id=agr_uuid,
+                )
+            )
+
+        return await _exec_rpc(request, mutating=False, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/sop_predicates")
+    async def post_workbench_sop_predicate(tenant_id: str, request: Request) -> Response:
+        async def _work() -> BaseModel:
+            body = await _parse_json_body(request)
+            if (
+                isinstance(body, dict)
+                and body.get("tenant_id") is not None
+                and str(body["tenant_id"]).strip() != tenant_id
+            ):
+                raise ValueError("Body tenant_id does not match path tenant_id")
+            req = SopPredicateUpsertRequest.model_validate(body)
+            return await run_in_threadpool(wb_service.upsert_sop_predicate, tenant_id, req)
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/sop_predicates/{predicate_id}/approve")
+    async def post_workbench_approve_sop_predicate(
+        tenant_id: str,
+        predicate_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work() -> BaseModel:
+            pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
+            body = await _parse_json_body(request)
+            if (
+                isinstance(body, dict)
+                and body.get("tenant_id") is not None
+                and str(body["tenant_id"]).strip() != tenant_id
+            ):
+                raise ValueError("Body tenant_id does not match path tenant_id")
+            req = SopPredicateApproveRequest.model_validate(body)
+            return await run_in_threadpool(
+                wb_service.approve_sop_predicate,
+                tenant_id,
+                pred_uuid,
+                req,
+            )
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/sop_predicates/{predicate_id}/revoke")
+    async def post_workbench_revoke_sop_predicate(
+        tenant_id: str,
+        predicate_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work() -> BaseModel:
+            pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
+            body = await _parse_json_body(request)
+            if (
+                isinstance(body, dict)
+                and body.get("tenant_id") is not None
+                and str(body["tenant_id"]).strip() != tenant_id
+            ):
+                raise ValueError("Body tenant_id does not match path tenant_id")
+            req = SopPredicateRevokeRequest.model_validate(body)
+            return await run_in_threadpool(
+                wb_service.revoke_sop_predicate,
+                tenant_id,
+                pred_uuid,
+                req,
+            )
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.get("/rpc/v1/onboarding/sop_predicates")
+    async def get_onboarding_sop_predicates(request: Request) -> Response:
+        async def _work() -> BaseModel:
+            tid = _resolve_onboarding_tenant_id(request)
+            status_val, agr_uuid = _parse_sop_filters(request)
+            return await run_in_threadpool(
+                lambda: wb_service.list_sop_predicates(
+                    tid,
+                    status=status_val,
+                    agreement_id=agr_uuid,
+                )
+            )
+
+        return await _exec_rpc(request, mutating=False, work=_work)
+
+    @router.post("/rpc/v1/onboarding/sop_predicates")
+    async def post_onboarding_sop_predicate(request: Request) -> Response:
+        async def _work() -> BaseModel:
+            body = await _parse_json_body(request)
+            tid = _resolve_onboarding_tenant_id(request, body)
+            req = SopPredicateUpsertRequest.model_validate(body)
+            return await run_in_threadpool(wb_service.upsert_sop_predicate, tid, req)
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/onboarding/sop_predicates/{predicate_id}/approve")
+    async def post_onboarding_approve_sop_predicate(
+        predicate_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work() -> BaseModel:
+            pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
+            body = await _parse_json_body(request)
+            tid = _resolve_onboarding_tenant_id(request, body)
+            req = SopPredicateApproveRequest.model_validate(body)
+            return await run_in_threadpool(
+                wb_service.approve_sop_predicate,
+                tid,
+                pred_uuid,
+                req,
+            )
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/onboarding/sop_predicates/{predicate_id}/revoke")
+    async def post_onboarding_revoke_sop_predicate(
+        predicate_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work() -> BaseModel:
+            pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
+            body = await _parse_json_body(request)
+            tid = _resolve_onboarding_tenant_id(request, body)
+            req = SopPredicateRevokeRequest.model_validate(body)
+            return await run_in_threadpool(
+                wb_service.revoke_sop_predicate,
+                tid,
+                pred_uuid,
+                req,
+            )
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.put("/rpc/v1/onboarding/agreements/{agreement_id}/terms")
+    async def put_onboarding_agreement_terms(
+        agreement_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work() -> BaseModel:
+            agr_uuid = _parse_uuid_param(agreement_id, "agreement_id")
+            body = await _parse_json_body(request)
+            tid = _resolve_onboarding_tenant_id(request, body)
+            if isinstance(body, dict) and "tenant_id" in body:
+                body = {k: v for k, v in body.items() if k != "tenant_id"}
+            req = AgreementTermsUpdateRequest.model_validate(body)
+            return await run_in_threadpool(
+                wb_service.update_agreement_terms,
+                tid,
                 agr_uuid,
                 req,
             )

@@ -61,9 +61,98 @@ def resolve_positive_hourly_cost(
 
 WorkCalendarCode = Literal["ANZ_MON_FRI", "UAE_MON_FRI_FRI_PRAYER", "KSA_SUN_THU"]
 AgreementArchetype = Literal["AYCE", "PREPAID_BLOCK", "RETAINER", "TM"]
+PrepaidResetCadence = Literal["MONTHLY", "AGREEMENT_TERM"]
+ClauseRole = Literal[
+    "COVERED_SCOPE",
+    "BILLABLE_VARIATION",
+    "PREPAID_POOL",
+    "GOODWILL_WAIVER",
+    "ANY",
+]
 WorkEventSourceModel = Literal["helpdesk.ticket", "project.task"]
 PriorityLevel = Literal["P1", "P2", "P3", "P4"]
 EscalationTier = Literal["L1", "L2", "L3"]
+
+_CORE_WORK_EVENT_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "tenant_id",
+        "external_system",
+        "external_source_model",
+        "source_model",
+        "external_event_ref",
+        "external_agreement_ref",
+        "agreement_ref",
+        "sale_order_id",
+        "partner_id",
+        "name",
+        "priority",
+        "priority_level",
+        "escalation_tier",
+        "create_date",
+        "service_timestamp",
+        "authoritative_sla_due_at",
+        "sla_deadline",
+        "date_deadline",
+        "ci_asset_refs",
+        "shift_start_ts",
+        "shift_end_ts",
+        "custom_fields",
+        "write_date",
+    }
+)
+
+_KNOWN_SOP_CUSTOM_KEYS: frozenset[str] = frozenset(
+    {
+        "work_scope",
+        "vendor_fault_unconfirmed",
+        "evidence_hold",
+        "change_approval_ref",
+        "change_approved",
+        "maintenance_window_ts",
+        "maintenance_window_start_ts",
+        "maintenance_window_end_ts",
+        "urgency_tier",
+        "root_cause",
+        "scope_flag",
+        "approval_status",
+        "ticket_category",
+    }
+)
+
+
+def extract_work_event_custom_fields(
+    rec: dict[str, Any],
+    mapping: StudioMappingSpec | None = None,
+) -> dict[str, Any]:
+    """Extract custom_fields dict from a raw/mapped work_event record for GL010 SOP predicates."""
+    out: dict[str, Any] = {}
+    raw_cf = rec.get("custom_fields")
+    if isinstance(raw_cf, dict):
+        for k, v in raw_cf.items():
+            key_str = str(k).strip()
+            if key_str and v is not None:
+                out[key_str] = v
+
+    mapped_targets: set[str] = set()
+    if mapping is not None:
+        mapped_targets.update(mapping.field_aliases.keys())
+        mapped_targets.update(mapping.value_maps.keys())
+        mapped_targets.update(mapping.defaults.keys())
+
+    for k, v in rec.items():
+        key_str = str(k).strip()
+        if not key_str or key_str in _CORE_WORK_EVENT_KEYS or v is None:
+            continue
+        if (
+            key_str.startswith("x_")
+            or key_str in _KNOWN_SOP_CUSTOM_KEYS
+            or key_str in mapped_targets
+        ):
+            out.setdefault(key_str, v)
+    return out
+
+
 ClauseCategory = Literal[
     "scope_exclusion",
     "included_coverage",
@@ -148,6 +237,11 @@ class CanonicalAgreement(_StrictAdapterModel):
     target_ehr_floor: Decimal = Field(gt=Decimal("0.00"))
     prepaid_hours_cap: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
     rate_card_matrix: dict[str, Decimal]
+    rate_schedule: list[dict[str, Any]] = Field(default_factory=list)
+    realization_routing: dict[str, str] = Field(default_factory=dict)
+    prepaid_reset_cadence: PrepaidResetCadence = "MONTHLY"
+    b1_value_covered_delivery: bool = False
+    b1_covered_salaried_rate: Decimal | None = Field(default=None, gt=Decimal("0.00"))
     contract_attachments: list[str] = Field(default_factory=list)
     write_date: datetime | None = None
 
@@ -181,6 +275,9 @@ class CanonicalWorkEvent(_StrictAdapterModel):
     authoritative_sla_due_at: datetime | None = None
     escalation_tier: EscalationTier = "L1"
     ci_asset_refs: list[str] = Field(default_factory=list)
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
+    shift_start_ts: datetime | None = None
+    shift_end_ts: datetime | None = None
     write_date: datetime | None = None
 
     @field_validator("service_timestamp")
@@ -188,10 +285,20 @@ class CanonicalWorkEvent(_StrictAdapterModel):
     def _validate_service_ts(cls, value: datetime) -> datetime:
         return _normalize_utc(value)
 
-    @field_validator("authoritative_sla_due_at", "write_date")
+    @field_validator("authoritative_sla_due_at", "shift_start_ts", "shift_end_ts", "write_date")
     @classmethod
     def _validate_opt_dt(cls, value: datetime | None) -> datetime | None:
         return _normalize_optional_utc(value)
+
+    @model_validator(mode="after")
+    def _check_shift_order(self) -> CanonicalWorkEvent:
+        if (
+            self.shift_start_ts is not None
+            and self.shift_end_ts is not None
+            and self.shift_end_ts <= self.shift_start_ts
+        ):
+            raise ValueError("shift_end_ts must be strictly greater than shift_start_ts")
+        return self
 
 
 class CanonicalTimesheetEntry(_StrictAdapterModel):
@@ -232,6 +339,7 @@ class CanonicalContractClause(_StrictAdapterModel):
     valid_to: datetime | None = None
     sanitized_text: str
     rate_overrides: dict[str, Decimal] = Field(default_factory=dict)
+    clause_role: ClauseRole | None = None
     clause_origin: Literal["upstream", "workbench_rider"] = "upstream"
     rider_slug: str | None = None
     overridden_upstream_sha256: str | None = None

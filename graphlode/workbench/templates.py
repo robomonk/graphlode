@@ -350,6 +350,8 @@ def render_onboarding_page(
             {k: f"{v:.2f}" for k, v in sorted(ag.rate_card_matrix.items())},
             sort_keys=True,
         )
+        sched_json_str = json.dumps(ag.rate_schedule, sort_keys=True)
+        routing_json_str = json.dumps(ag.realization_routing, sort_keys=True)
         agr_opts.append(
             f'<option value="{ag_id_esc}">{_esc(ag.external_agreement_ref)} '
             f"({_esc(ag.archetype)})</option>"
@@ -360,7 +362,12 @@ def render_onboarding_page(
             f'data-mrr="{_esc(ag.monthly_mrr)}" '
             f'data-ehr-floor="{_esc(ag.target_ehr_floor)}" '
             f'data-prepaid-cap="{_esc(ag.prepaid_hours_cap)}" '
-            f'data-rate-card="{_esc(rc_json_str)}">'
+            f'data-rate-card="{_esc(rc_json_str)}" '
+            f'data-rate-schedule="{_esc(sched_json_str)}" '
+            f'data-realization-routing="{_esc(routing_json_str)}" '
+            f'data-prepaid-cadence="{_esc(ag.prepaid_reset_cadence)}" '
+            f'data-b1-covered="{"true" if ag.b1_value_covered_delivery else "false"}" '
+            f'data-b1-salaried-rate="{_esc(ag.b1_covered_salaried_rate or "")}">'
             f"{_esc(ag.external_agreement_ref)} ({_esc(ag.archetype)})</option>"
         )
         status_badge = (
@@ -394,10 +401,18 @@ def render_onboarding_page(
             indent=2,
             sort_keys=True,
         )
+        first_sched = json.dumps(first_ag.rate_schedule, indent=2, sort_keys=True)
+        first_routing = json.dumps(first_ag.realization_routing, indent=2, sort_keys=True)
         arch_options = "".join(
             f'<option value="{a}"{" selected" if a == first_ag.archetype else ""}>{a}</option>'
             for a in ("AYCE", "PREPAID_BLOCK", "RETAINER", "TM")
         )
+        cadence_options = "".join(
+            f'<option value="{c}"{" selected" if c == first_ag.prepaid_reset_cadence else ""}>'
+            f"{c}</option>"
+            for c in ("MONTHLY", "AGREEMENT_TERM")
+        )
+        b1_checked = " checked" if first_ag.b1_value_covered_delivery else ""
         terms_card_html = (
             '<section class="card">\n'
             "  <h2>Verify / Edit Agreement Commercial Terms &amp; Rate Card</h2>\n"
@@ -409,14 +424,28 @@ def render_onboarding_page(
             '    <div class="form-row"><label>Prepaid Hours Cap</label>'
             f'<input type="text" name="prepaid_hours_cap" class="mono" '
             f'value="{_esc(first_ag.prepaid_hours_cap)}"></div>\n'
+            '    <div class="form-row"><label>Prepaid Reset Cadence</label>'
+            f'<select name="prepaid_reset_cadence">{cadence_options}</select></div>\n'
             '    <div class="form-row"><label>Monthly MRR</label>'
             f'<input type="text" name="monthly_mrr" class="mono" '
             f'value="{_esc(first_ag.monthly_mrr)}"></div>\n'
             '    <div class="form-row"><label>Target EHR Floor</label>'
             f'<input type="text" name="target_ehr_floor" class="mono" '
             f'value="{_esc(first_ag.target_ehr_floor)}"></div>\n'
+            '    <div class="form-row"><label><input type="checkbox" '
+            f'name="b1_value_covered_delivery"{b1_checked}> '
+            "Opt-in Column B1 salaried accounting on covered/prepaid delivery</label></div>\n"
+            '    <div class="form-row"><label>B1 Covered Salaried Rate Override (optional)</label>'
+            f'<input type="text" name="b1_covered_salaried_rate" class="mono" '
+            f'value="{_esc(first_ag.b1_covered_salaried_rate or "")}"></div>\n'
             '    <div class="form-row"><label>Rate Card Matrix JSON</label>'
             f'<textarea name="rate_card_json" class="mono">{_esc(first_rc)}</textarea></div>\n'
+            '    <div class="form-row"><label>Time-Windowed Rate Schedule JSON Array</label>'
+            f'<textarea name="rate_schedule_json" class="mono">'
+            f"{_esc(first_sched)}</textarea></div>\n"
+            '    <div class="form-row"><label>Realization Routing JSON</label>'
+            f'<textarea name="realization_routing_json" class="mono">'
+            f"{_esc(first_routing)}</textarea></div>\n"
             '    <button type="submit" class="btn btn-primary">'
             "Save Verified Terms (Demotes Sign-Off on Change)</button>\n"
             "  </form>\n"
@@ -502,6 +531,80 @@ def render_onboarding_page(
         "    </form>\n"
         "  </section>\n"
         "</div>\n"
+        '<section class="card">\n'
+        "  <h2>Declarative SOP Predicates (GL010 SAVEPOINT Rules)</h2>\n"
+        "  <table><thead><tr>"
+        "<th>Rule Code</th><th>Scope</th><th>Status</th><th>Effect</th>"
+        "<th>Buckets</th><th>Remediation Hint</th><th>Action</th>"
+        "</tr></thead><tbody>"
+        + (
+            "".join(
+                "<tr>"
+                f'<td class="mono">{_esc(sp.sop_rule_code)}</td>'
+                f'<td class="mono">{_esc(sp.agreement_id or "TENANT-WIDE")}</td>'
+                f'<td><span class="badge '
+                + (
+                    "badge-ok"
+                    if sp.status == "SDM_SIGNED_OFF"
+                    else ("badge-danger" if sp.status == "REVOKED" else "badge-warn")
+                )
+                + f'">{_esc(sp.status)}</span></td>'
+                f'<td class="mono">{_esc(sp.effect)}</td>'
+                f'<td class="mono">{_esc(", ".join(sp.applies_to_buckets))}</td>'
+                f"<td>{_esc(sp.remediation_hint)}</td>"
+                "<td>"
+                + (
+                    f'<button type="button" class="btn btn-primary" '
+                    f'data-action="approve-sop-predicate-btn" data-tenant-id="{tid_esc}" '
+                    f'data-predicate-id="{_esc(sp.predicate_id)}">Approve (Arm GL010)</button> '
+                    if sp.status == "DRAFT"
+                    else ""
+                )
+                + (
+                    f'<button type="button" class="btn" '
+                    f'data-action="revoke-sop-predicate-btn" data-tenant-id="{tid_esc}" '
+                    f'data-predicate-id="{_esc(sp.predicate_id)}">Revoke</button>'
+                    if sp.status != "REVOKED"
+                    else '<span class="muted">Revoked</span>'
+                )
+                + "</td></tr>"
+                for sp in state.sop_predicates
+            )
+            or (
+                '<tr><td colspan="7" class="muted">'
+                "No declarative SOP predicates configured.</td></tr>"
+            )
+        )
+        + "</tbody></table>\n"
+        f'  <form data-action="sop-predicate-form" data-tenant-id="{tid_esc}">\n'
+        '    <div class="form-row"><label>Upsert Draft SOP Predicate JSON</label>'
+        '<textarea name="sop_predicate_json" class="mono">'
+        + _esc(
+            json.dumps(
+                {
+                    "sop_rule_code": "SOP-SCOPE-ROUTINE",
+                    "source_doc_sha256": "0" * 64,
+                    "applies_to_buckets": ["VARIATION_DRAFT_OR_APPROVED"],
+                    "condition_ast": {
+                        "op": "field_eq",
+                        "source": "custom_fields",
+                        "key": "work_scope",
+                        "value": "in_scope_routine",
+                    },
+                    "effect": "FORBID_BUCKET",
+                    "effect_params": {},
+                    "remediation_hint": (
+                        "Ticket scope is routine in-scope maintenance; "
+                        "book COVERED_AYCE_DELIVERY or abstain."
+                    ),
+                },
+                indent=2,
+            )
+        )
+        + "</textarea></div>\n"
+        '    <button type="submit" class="btn">Upsert Draft SOP Predicate</button>\n'
+        "  </form>\n"
+        "</section>\n"
         '<section class="card">\n'
         "  <h2>Active Contract Clauses (Check rows to supersede on next Rider submission)</h2>\n"
         "  <table><thead><tr>"

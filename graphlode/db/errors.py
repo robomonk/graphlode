@@ -1,4 +1,4 @@
-"""Typed PostgreSQL GL001-GL009 constraint exceptions and plain-English diagnostics."""
+"""Typed PostgreSQL GL001-GL010 constraint exceptions and plain-English diagnostics."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class MigrationChecksumDriftError(Exception):
 
 
 class GraphlodeConstraintError(Exception):
-    """Base exception for deterministic GL001-GL009 PostgreSQL constraint failures."""
+    """Base exception for deterministic GL001-GL010 PostgreSQL constraint failures."""
 
     CODE: ClassVar[str] = "GL000"
     ERROR_NAME: ClassVar[str] = "GraphlodeConstraintError"
@@ -140,20 +140,35 @@ class WaiverExpiredError(GraphlodeConstraintError):
     )
 
     def _summary(self) -> str:
-        if self.detail.context.get("reason") == "customer_tenant_partner_forbidden_in_staff_roster":
+        reason = self.detail.context.get("reason")
+        if reason == "customer_tenant_partner_forbidden_in_staff_roster":
             return (
                 "Customer-tenant partner or commercial_partner_id cannot be registered "
                 "in the internal MSP staff-authority roster."
+            )
+        if reason == "active_waiver_supersedes_billing":
+            return (
+                "An active, verified internal-staff waiver or chatter promise governs "
+                "this work event and supersedes out-of-scope variation billing."
             )
         if self.detail.context.get("tx_superseded_at") is not None:
             return "Cited chatter waiver or promise has been superseded by a newer contract rule."
         return "Work event service_timestamp falls outside the cited waiver's valid_window."
 
     def _remediation(self) -> str:
-        if self.detail.context.get("reason") == "customer_tenant_partner_forbidden_in_staff_roster":
+        reason = self.detail.context.get("reason")
+        if reason == "customer_tenant_partner_forbidden_in_staff_roster":
             return (
                 "Register only internal MSP staff partner_ref and MSP commercial_partner_ref "
                 "identifiers that do not belong to any customer tenant."
+            )
+        if reason == "active_waiver_supersedes_billing":
+            hint = self.detail.context.get("remediation_hint")
+            if isinstance(hint, str) and hint.strip():
+                return hint.strip()
+            return (
+                "Book the work under QBR_GOODWILL_LEDGER (QBR_GOODWILL_MEMO) citing the "
+                "active internal waiver_entity_uid instead of VARIATION_DRAFT_OR_APPROVED."
             )
         return self.REMEDIATION_TEMPLATE
 
@@ -200,6 +215,22 @@ class EntitlementMismatchError(GraphlodeConstraintError):
         "outbox_idempotency_key_conflict": (
             "Outbox idempotency_key is already bound to a different (event_id, agreement_id)."
         ),
+        "engagement_realization_mismatch": (
+            "Assigned engineer's engagement tag requires a different realization_class "
+            "under this agreement's realization routing rules."
+        ),
+        "clause_role_mismatch": (
+            "Cited contract_clause carries a clause_role incompatible with the "
+            "target ledger bucket."
+        ),
+        "prepaid_pool_not_exhausted": (
+            "PREPAID_BLOCK agreement still has unexhausted pool hours for this period "
+            "that must be drawn down into PREPAID_BLOCK_BURNDOWN before booking variation overrun."
+        ),
+        "covered_delivery_salaried_opt_in_required": (
+            "COVERED_AYCE_DELIVERY and PREPAID_BLOCK_BURNDOWN only permit "
+            "INTERCEPTED_SALARIED_HOURS when agreements.b1_value_covered_delivery is enabled."
+        ),
     }
 
     _REASON_REMEDIATIONS: ClassVar[dict[str, str]] = {
@@ -231,6 +262,23 @@ class EntitlementMismatchError(GraphlodeConstraintError):
         "outbox_idempotency_key_conflict": (
             "Supply a distinct idempotency_key scoped to the target work event and agreement."
         ),
+        "engagement_realization_mismatch": (
+            "Switch realization_class to match the engineer's engagement tag "
+            "(e.g. INTERCEPTED_SALARIED_HOURS for engagement:salaried or "
+            "HARD_EXTERNAL_CASH for engagement:subcontractor)."
+        ),
+        "clause_role_mismatch": (
+            "Cite a contract_clause whose clause_role matches the target bucket "
+            "(e.g. BILLABLE_VARIATION for VARIATION_DRAFT_OR_APPROVED)."
+        ),
+        "prepaid_pool_not_exhausted": (
+            "Split the event so remaining_pool_hours are booked to PREPAID_BLOCK_BURNDOWN "
+            "first and only excess hours are booked to VARIATION_DRAFT_OR_APPROVED."
+        ),
+        "covered_delivery_salaried_opt_in_required": (
+            "Leave realization_class=None (0.00 economic_value) or enable "
+            "agreements.b1_value_covered_delivery in the SDM Workbench."
+        ),
     }
 
     def _summary(self) -> str:
@@ -238,6 +286,9 @@ class EntitlementMismatchError(GraphlodeConstraintError):
         return self._REASON_SUMMARIES.get(reason, self.SUMMARY_TEMPLATE)
 
     def _remediation(self) -> str:
+        hint = self.detail.context.get("remediation_hint")
+        if isinstance(hint, str) and hint.strip():
+            return hint.strip()
         reason = str(self.detail.context.get("reason") or "")
         return self._REASON_REMEDIATIONS.get(reason, self.REMEDIATION_TEMPLATE)
 
@@ -300,6 +351,41 @@ class PublicChatterLeakError(GraphlodeConstraintError):
     )
 
 
+class SopPolicyViolationError(GraphlodeConstraintError):
+    """GL010: Candidate ledger batch violated a signed-off tenant declarative SOP predicate."""
+
+    CODE: ClassVar[str] = "GL010"
+    ERROR_NAME: ClassVar[str] = "SopPolicyViolationError"
+    SUMMARY_TEMPLATE: ClassVar[str] = (
+        "Candidate ledger batch violated a tenant-approved declarative SOP predicate."
+    )
+    REMEDIATION_TEMPLATE: ClassVar[str] = (
+        "Inspect detail.context.sop_rule_code and remediation_hint, then re-route "
+        "or adjust the candidate ledger batch to comply with the signed-off SOP."
+    )
+
+    def _summary(self) -> str:
+        rule_code = self.detail.context.get("sop_rule_code")
+        effect = self.detail.context.get("effect")
+        reason = self.detail.context.get("reason")
+        if isinstance(rule_code, str) and rule_code.strip():
+            if isinstance(effect, str) and effect.strip():
+                return (
+                    f"Signed-off SOP predicate '{rule_code.strip()}' ({effect.strip()}) "
+                    "rejected the candidate ledger batch."
+                )
+            return f"SOP predicate '{rule_code.strip()}' rejected the candidate operation."
+        if isinstance(reason, str) and reason.strip():
+            return f"Declarative SOP predicate validation failed ({reason.strip()})."
+        return self.SUMMARY_TEMPLATE
+
+    def _remediation(self) -> str:
+        hint = self.detail.context.get("remediation_hint")
+        if isinstance(hint, str) and hint.strip():
+            return hint.strip()
+        return self.REMEDIATION_TEMPLATE
+
+
 _ERROR_BY_CODE: dict[str, type[GraphlodeConstraintError]] = {
     cls.CODE: cls
     for cls in (
@@ -312,12 +398,13 @@ _ERROR_BY_CODE: dict[str, type[GraphlodeConstraintError]] = {
         TenantContextError,
         CypherInjectionError,
         PublicChatterLeakError,
+        SopPolicyViolationError,
     )
 }
 
 
 def map_psycopg_error(exc: psycopg.Error) -> GraphlodeConstraintError | None:
-    """Translate a psycopg.Error with SQLSTATE GL001-GL009 into a typed domain exception."""
+    """Translate a psycopg.Error with SQLSTATE GL001-GL010 into a typed domain exception."""
     code = exc.sqlstate
     if code is None or code not in _ERROR_BY_CODE:
         return None

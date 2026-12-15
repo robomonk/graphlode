@@ -32,12 +32,20 @@ from graphlode.runtime.egm_loop import (
 from graphlode.runtime.fast_cards import FastCardService
 from graphlode.runtime.harness2 import Harness2Compiler
 from graphlode.runtime.models import (
+    ContextAgreementSummary,
+    ContextClauseSummary,
+    ContextRetrieveRequest,
+    ContextRetrieveResponse,
+    ContextSopPredicateSummary,
+    ContextWaiverSummary,
+    ContextWorkEventSummary,
     FastCardRequest,
     FastCardResponse,
     Harness2CompileRequest,
     Harness2CompileResponse,
     RunbookBatchUpsertRequest,
     RunbookBatchUpsertResponse,
+    SinkBucket,
     TriageBatchRequest,
     TriageBatchResponse,
     TriageEventRequest,
@@ -532,7 +540,13 @@ def _resolve_triage_item(
                 refreshed_legs = [
                     leg.model_copy(update={"economic_value": None})
                     if (
-                        leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                        (
+                            leg.bucket in ("VARIATION_DRAFT_OR_APPROVED", "QBR_GOODWILL_LEDGER")
+                            or (
+                                leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN")
+                                and leg.realization_class is not None
+                            )
+                        )
                         and leg.debit_hours > Decimal("0.00")
                     )
                     else leg
@@ -822,11 +836,517 @@ def create_runtime_router(
     return router
 
 
+def retrieve_context(
+    pool: ConnectionCheckoutPool,
+    request: ContextRetrieveRequest,
+) -> ContextRetrieveResponse:
+    """Retrieve grounded tenant/event/agreement/clause/waiver & active SOP predicate context."""
+    t0 = time.perf_counter()
+    tid = validate_tenant_slug(request.tenant_id)
+
+    try:
+        with pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '2s';")
+            cur.execute(
+                "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                (tid,),
+            )
+            cur.execute(
+                """
+                SELECT currency_code,
+                       work_calendar_code,
+                       timezone_iana,
+                       COALESCE(required_clearances, '{}'::text[])
+                  FROM graphlode.tenants
+                 WHERE tenant_id = %s;
+                """,
+                (tid,),
+            )
+            t_row = cur.fetchone()
+            if t_row is None:
+                conn.rollback()
+                raise LookupError(f"Tenant {tid!r} not found")
+
+            currency_code = str(t_row[0]).strip()
+            work_calendar_code = str(t_row[1]).strip()
+            timezone_iana = str(t_row[2]).strip()
+            required_clearances = [str(c) for c in (t_row[3] or [])]
+
+            target_agr_id: UUID | None = request.agreement_id
+            work_event_summary: ContextWorkEventSummary | None = None
+            ref_service_ts: Any = None
+            target_ext_ev_ref: str | None = None
+
+            if request.event_id is not None:
+                cur.execute(
+                    """
+                    SELECT event_id,
+                           agreement_id,
+                           external_source_model,
+                           external_event_ref,
+                           priority_level,
+                           escalation_tier,
+                           service_timestamp,
+                           shift_start_ts,
+                           shift_end_ts,
+                           COALESCE(ci_asset_refs, '{}'::text[]),
+                           COALESCE(custom_fields, '{}'::jsonb),
+                           graphlode.classify_rate_tier(tenant_id, service_timestamp)
+                      FROM graphlode.work_events
+                     WHERE tenant_id = %s AND event_id = %s;
+                    """,
+                    (tid, request.event_id),
+                )
+                we_row = cur.fetchone()
+                if we_row is None:
+                    conn.rollback()
+                    raise LookupError(f"work_event {request.event_id} not found for tenant {tid!r}")
+                we_agr_id = we_row[1] if isinstance(we_row[1], UUID) else UUID(str(we_row[1]))
+                if target_agr_id is not None and target_agr_id != we_agr_id:
+                    conn.rollback()
+                    raise ValueError("Provided agreement_id does not match work_event.agreement_id")
+                target_agr_id = we_agr_id
+                ref_service_ts = we_row[6]
+                target_ext_ev_ref = str(we_row[3])
+                cf_raw = we_row[10]
+                cf_dict = cf_raw if isinstance(cf_raw, dict) else json.loads(str(cf_raw))
+                work_event_summary = ContextWorkEventSummary(
+                    event_id=we_row[0] if isinstance(we_row[0], UUID) else UUID(str(we_row[0])),
+                    agreement_id=we_agr_id,
+                    external_source_model=str(we_row[2]),
+                    external_event_ref=target_ext_ev_ref,
+                    priority_level=str(we_row[4]),
+                    escalation_tier=str(we_row[5]),
+                    service_timestamp=we_row[6],
+                    shift_start_ts=we_row[7],
+                    shift_end_ts=we_row[8],
+                    ci_asset_refs=[str(x) for x in (we_row[9] or [])],
+                    custom_fields=cf_dict,
+                    rate_tier=str(we_row[11]),
+                )
+
+            cur.execute(
+                """
+                SELECT a.agreement_id,
+                       a.external_agreement_ref,
+                       a.archetype,
+                       a.ruleset_status,
+                       CASE
+                           WHEN pg_catalog.lower_inf(a.valid_window)
+                             OR pg_catalog.lower(a.valid_window) = '-infinity'::timestamptz
+                           THEN NULL
+                           ELSE pg_catalog.lower(a.valid_window)
+                       END AS valid_from,
+                       CASE
+                           WHEN pg_catalog.upper_inf(a.valid_window)
+                             OR pg_catalog.upper(a.valid_window) = 'infinity'::timestamptz
+                           THEN NULL
+                           ELSE pg_catalog.upper(a.valid_window)
+                       END AS valid_to,
+                       a.rate_card_matrix,
+                       COALESCE(a.rate_schedule, '[]'::jsonb),
+                       COALESCE(a.realization_routing, '{}'::jsonb),
+                       a.prepaid_hours_cap,
+                       a.prepaid_reset_cadence,
+                       a.b1_value_covered_delivery,
+                       a.b1_covered_salaried_rate
+                  FROM graphlode.agreements a
+                 WHERE a.tenant_id = %s
+                   AND (%s::uuid IS NULL OR a.agreement_id = %s::uuid)
+                 ORDER BY a.external_agreement_ref ASC, a.agreement_id ASC;
+                """,
+                (tid, target_agr_id, target_agr_id),
+            )
+            agr_rows = cur.fetchall()
+            if target_agr_id is not None and not agr_rows:
+                conn.rollback()
+                raise LookupError(f"Agreement {target_agr_id} not found for tenant {tid!r}")
+
+            agr_summaries: list[ContextAgreementSummary] = []
+            target_ext_agr_refs: list[str] = []
+            for a_row in agr_rows:
+                a_uid = a_row[0] if isinstance(a_row[0], UUID) else UUID(str(a_row[0]))
+                a_ext_ref = str(a_row[1])
+                target_ext_agr_refs.append(a_ext_ref)
+                rc_raw = a_row[6] if isinstance(a_row[6], dict) else json.loads(str(a_row[6]))
+                rs_raw = a_row[7] if isinstance(a_row[7], list) else json.loads(str(a_row[7]))
+                rr_raw = a_row[8] if isinstance(a_row[8], dict) else json.loads(str(a_row[8]))
+                cap_dec = Decimal(str(a_row[9])).quantize(_TWO_DEC)
+                cadence_str = str(a_row[10] or "MONTHLY")
+
+                rem_pool: Decimal | None = None
+                if str(a_row[2]) == "PREPAID_BLOCK" and cap_dec > Decimal("0.00"):
+                    if ref_service_ts is not None and cadence_str == "MONTHLY":
+                        cur.execute(
+                            """
+                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
+                              FROM graphlode.conservation_ledger cl
+                              JOIN graphlode.work_events we2
+                                ON we2.tenant_id = cl.tenant_id
+                               AND we2.event_id = cl.event_id
+                             WHERE cl.tenant_id = %s
+                               AND cl.agreement_id = %s
+                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
+                               AND we2.service_timestamp >= (
+                                   pg_catalog.date_trunc(
+                                       'month',
+                                       %s::timestamptz AT TIME ZONE %s
+                                   ) AT TIME ZONE %s
+                               )
+                               AND we2.service_timestamp <= %s::timestamptz;
+                            """,
+                            (
+                                tid,
+                                a_uid,
+                                ref_service_ts,
+                                timezone_iana,
+                                timezone_iana,
+                                ref_service_ts,
+                            ),
+                        )
+                    elif ref_service_ts is not None:
+                        cur.execute(
+                            """
+                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
+                              FROM graphlode.conservation_ledger cl
+                              JOIN graphlode.work_events we2
+                                ON we2.tenant_id = cl.tenant_id
+                               AND we2.event_id = cl.event_id
+                             WHERE cl.tenant_id = %s
+                               AND cl.agreement_id = %s
+                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
+                               AND we2.service_timestamp <= %s::timestamptz;
+                            """,
+                            (tid, a_uid, ref_service_ts),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
+                              FROM graphlode.conservation_ledger cl
+                             WHERE cl.tenant_id = %s
+                               AND cl.agreement_id = %s
+                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN';
+                            """,
+                            (tid, a_uid),
+                        )
+                    used_row = cur.fetchone()
+                    used_hrs = (
+                        Decimal(str(used_row[0])).quantize(_TWO_DEC)
+                        if used_row is not None
+                        else Decimal("0.00")
+                    )
+                    rem_pool = max(Decimal("0.00"), cap_dec - max(Decimal("0.00"), used_hrs))
+
+                agr_summaries.append(
+                    ContextAgreementSummary(
+                        agreement_id=a_uid,
+                        external_agreement_ref=a_ext_ref,
+                        archetype=str(a_row[2]),
+                        ruleset_status=str(a_row[3]),
+                        valid_from=a_row[4],
+                        valid_to=a_row[5],
+                        rate_card_matrix={
+                            str(k): Decimal(str(v)).quantize(_TWO_DEC) for k, v in rc_raw.items()
+                        },
+                        rate_schedule=[dict(x) for x in rs_raw if isinstance(x, dict)],
+                        realization_routing={str(k): str(v) for k, v in rr_raw.items()},
+                        prepaid_hours_cap=cap_dec,
+                        prepaid_reset_cadence=cadence_str,
+                        b1_value_covered_delivery=bool(a_row[11]),
+                        b1_covered_salaried_rate=(
+                            Decimal(str(a_row[12])).quantize(_TWO_DEC)
+                            if a_row[12] is not None
+                            else None
+                        ),
+                        remaining_pool_hours=rem_pool,
+                    )
+                )
+
+            clauses_out: list[ContextClauseSummary] = []
+            if request.include_clauses:
+                cur.execute(
+                    """
+                    SELECT entity_uid, external_entity_ref, canonical_payload, clause_role
+                      FROM graphlode.domain_entities
+                     WHERE tenant_id = %s
+                       AND entity_type = 'contract_clause'
+                       AND tx_superseded_at IS NULL
+                       AND (%s::timestamptz IS NULL OR %s::timestamptz <@ valid_window)
+                       AND (
+                           cardinality(%s::text[]) = 0
+                           OR canonical_payload->>'external_agreement_ref' IS NULL
+                           OR canonical_payload->>'external_agreement_ref' = ANY(%s::text[])
+                       )
+                     ORDER BY external_entity_ref ASC, entity_uid ASC
+                     LIMIT 64;
+                    """,
+                    (
+                        tid,
+                        ref_service_ts,
+                        ref_service_ts,
+                        target_ext_agr_refs if target_agr_id is not None else [],
+                        target_ext_agr_refs if target_agr_id is not None else [],
+                    ),
+                )
+                for crow in cur.fetchall():
+                    cpay = crow[2] if isinstance(crow[2], dict) else json.loads(str(crow[2]))
+                    ro_raw = cpay.get("rate_overrides")
+                    ro_map = (
+                        {str(k): Decimal(str(v)).quantize(_TWO_DEC) for k, v in ro_raw.items()}
+                        if isinstance(ro_raw, dict)
+                        else {}
+                    )
+                    crole = crow[3] if crow[3] is not None else cpay.get("clause_role")
+                    clauses_out.append(
+                        ContextClauseSummary(
+                            entity_uid=(
+                                crow[0] if isinstance(crow[0], UUID) else UUID(str(crow[0]))
+                            ),
+                            external_entity_ref=str(crow[1]) if crow[1] is not None else None,
+                            external_agreement_ref=(
+                                str(cpay["external_agreement_ref"])
+                                if cpay.get("external_agreement_ref") is not None
+                                else None
+                            ),
+                            clause_code=str(cpay.get("clause_code") or crow[1] or ""),
+                            clause_category=str(cpay.get("clause_category") or "general"),
+                            clause_role=str(crole) if crole is not None else None,
+                            sanitized_text=str(cpay.get("sanitized_text") or ""),
+                            rate_overrides=ro_map,
+                        )
+                    )
+
+            waivers_out: list[ContextWaiverSummary] = []
+            if request.include_waivers:
+                cur.execute(
+                    """
+                    SELECT entity_uid,
+                           entity_type,
+                           external_entity_ref,
+                           canonical_payload,
+                           valid_window::text,
+                           CASE
+                               WHEN %s::timestamptz IS NULL THEN true
+                               ELSE (%s::timestamptz <@ valid_window)
+                           END AS in_win
+                      FROM graphlode.domain_entities
+                     WHERE tenant_id = %s
+                       AND entity_type IN ('waiver', 'chatter_promise')
+                       AND tx_superseded_at IS NULL
+                       AND COALESCE(canonical_payload->'superseded', 'false'::jsonb)
+                           IS DISTINCT FROM 'true'::jsonb
+                       AND (
+                           (
+                               %s::text IS NULL
+                               AND (
+                                   cardinality(%s::text[]) = 0
+                                   OR canonical_payload->>'external_agreement_ref' IS NULL
+                                   OR canonical_payload->>'external_agreement_ref' = ANY(%s::text[])
+                               )
+                           )
+                           OR canonical_payload->>'external_event_ref' = %s::text
+                           OR canonical_payload->>'event_id' = %s::text
+                           OR (
+                               (
+                                   COALESCE(
+                                       canonical_payload->'applies_to_agreement',
+                                       'false'::jsonb
+                                   ) = 'true'::jsonb
+                                   OR (
+                                       NULLIF(canonical_payload->>'event_id', '') IS NULL
+                                       AND NULLIF(canonical_payload->>'external_event_ref', '')
+                                           IS NULL
+                                   )
+                               )
+                               AND (
+                                   cardinality(%s::text[]) = 0
+                                   OR canonical_payload->>'external_agreement_ref' = ANY(%s::text[])
+                               )
+                           )
+                       )
+                     ORDER BY tx_recorded_at DESC, entity_uid ASC
+                     LIMIT 32;
+                    """,
+                    (
+                        ref_service_ts,
+                        ref_service_ts,
+                        tid,
+                        target_ext_ev_ref,
+                        target_ext_agr_refs if target_agr_id is not None else [],
+                        target_ext_agr_refs if target_agr_id is not None else [],
+                        target_ext_ev_ref,
+                        str(request.event_id) if request.event_id is not None else None,
+                        target_ext_agr_refs if target_agr_id is not None else [],
+                        target_ext_agr_refs if target_agr_id is not None else [],
+                    ),
+                )
+                for wrow in cur.fetchall():
+                    wpay = wrow[3] if isinstance(wrow[3], dict) else json.loads(str(wrow[3]))
+                    raw_auth = wpay.get("author_is_internal_staff")
+                    waivers_out.append(
+                        ContextWaiverSummary(
+                            entity_uid=(
+                                wrow[0] if isinstance(wrow[0], UUID) else UUID(str(wrow[0]))
+                            ),
+                            entity_type=str(wrow[1]),
+                            external_entity_ref=str(wrow[2]) if wrow[2] is not None else None,
+                            external_agreement_ref=(
+                                str(wpay["external_agreement_ref"])
+                                if wpay.get("external_agreement_ref") is not None
+                                else None
+                            ),
+                            external_event_ref=(
+                                str(wpay["external_event_ref"])
+                                if wpay.get("external_event_ref") is not None
+                                else None
+                            ),
+                            author_is_internal_staff=(
+                                raw_auth if isinstance(raw_auth, bool) else None
+                            ),
+                            in_service_window=bool(wrow[5]),
+                            sanitized_text=str(wpay.get("sanitized_text") or ""),
+                            valid_window=str(wrow[4]),
+                        )
+                    )
+
+            # Strictly active SDM_SIGNED_OFF, hash-verified SOP predicates (100% SQL GL010 parity)
+            cur.execute(
+                """
+                SELECT predicate_id,
+                       agreement_id,
+                       sop_rule_code,
+                       source_doc_sha256,
+                       signed_doc_sha256,
+                       applies_to_buckets,
+                       condition_ast,
+                       effect,
+                       effect_params,
+                       remediation_hint
+                  FROM graphlode.tenant_sop_predicates
+                 WHERE tenant_id = %s
+                   AND status = 'SDM_SIGNED_OFF'
+                   AND signed_doc_sha256 IS NOT NULL
+                   AND signed_doc_sha256 = source_doc_sha256
+                   AND (
+                       %s::uuid IS NULL
+                       OR agreement_id IS NULL
+                       OR agreement_id = %s::uuid
+                   )
+                 ORDER BY agreement_id NULLS LAST, sop_rule_code ASC;
+                """,
+                (tid, target_agr_id, target_agr_id),
+            )
+            sop_out: list[ContextSopPredicateSummary] = []
+            for srow in cur.fetchall():
+                sop_out.append(
+                    ContextSopPredicateSummary(
+                        predicate_id=(srow[0] if isinstance(srow[0], UUID) else UUID(str(srow[0]))),
+                        agreement_id=(
+                            (srow[1] if isinstance(srow[1], UUID) else UUID(str(srow[1])))
+                            if srow[1] is not None
+                            else None
+                        ),
+                        sop_rule_code=str(srow[2]),
+                        status="SDM_SIGNED_OFF",
+                        source_doc_sha256=str(srow[3]).strip(),
+                        signed_doc_sha256=str(srow[4]).strip() if srow[4] is not None else None,
+                        applies_to_buckets=[cast(SinkBucket, str(b)) for b in (srow[5] or [])],
+                        condition_ast=(
+                            srow[6] if isinstance(srow[6], dict) else json.loads(str(srow[6]))
+                        ),
+                        effect=str(srow[7]),
+                        effect_params=(
+                            srow[8] if isinstance(srow[8], dict) else json.loads(str(srow[8]))
+                        ),
+                        remediation_hint=str(srow[9]),
+                    )
+                )
+            conn.rollback()
+    except psycopg.Error as exc:
+        mapped = map_psycopg_error(exc)
+        if mapped is not None:
+            raise mapped from exc
+        raise
+
+    return ContextRetrieveResponse(
+        tenant_id=tid,
+        currency_code=currency_code,
+        work_calendar_code=work_calendar_code,
+        timezone_iana=timezone_iana,
+        required_clearances=required_clearances,
+        work_event=work_event_summary,
+        agreements=agr_summaries,
+        clauses=clauses_out,
+        waivers=waivers_out,
+        sop_predicates=sop_out,
+        latency_us=max(1, int((time.perf_counter() - t0) * 1_000_000)),
+    )
+
+
+def create_context_router(
+    *,
+    pool: ConnectionCheckoutPool | Callable[[], ConnectionCheckoutPool],
+    internal_rpc_token: str | None = None,
+    allow_unauthenticated: bool = False,
+) -> APIRouter:
+    """Build composable /rpc/v1/context/retrieve FastAPI router aligned with SQL GL010 rules."""
+    token_dep = build_internal_token_guard(
+        internal_rpc_token,
+        allow_unauthenticated=allow_unauthenticated,
+    )
+    router = APIRouter(prefix="/rpc/v1/context", dependencies=[Depends(token_dep)])
+
+    def _get_pool() -> ConnectionCheckoutPool:
+        return pool() if callable(pool) else pool
+
+    @router.post("/retrieve", response_model=ContextRetrieveResponse)
+    def post_context_retrieve(
+        request: ContextRetrieveRequest,
+    ) -> ContextRetrieveResponse | JSONResponse:
+        try:
+            return retrieve_context(_get_pool(), request)
+        except LookupError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @router.get("/retrieve", response_model=ContextRetrieveResponse)
+    def get_context_retrieve(
+        tenant_id: Annotated[str, Query()],
+        event_id: Annotated[UUID | None, Query()] = None,
+        agreement_id: Annotated[UUID | None, Query()] = None,
+        include_clauses: Annotated[bool, Query()] = True,
+        include_waivers: Annotated[bool, Query()] = True,
+    ) -> ContextRetrieveResponse | JSONResponse:
+        try:
+            req = ContextRetrieveRequest(
+                tenant_id=tenant_id,
+                event_id=event_id,
+                agreement_id=agreement_id,
+                include_clauses=include_clauses,
+                include_waivers=include_waivers,
+            )
+            return retrieve_context(_get_pool(), req)
+        except LookupError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    return router
+
+
 list_triage_queue = _list_triage_queue
 resolve_triage_item = _resolve_triage_item
 
 __all__ = [
+    "create_context_router",
     "create_runtime_router",
     "list_triage_queue",
     "resolve_triage_item",
+    "retrieve_context",
 ]
