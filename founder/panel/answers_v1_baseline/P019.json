@@ -1,0 +1,13 @@
+{
+  "id": "P019",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "I cannot clear a pre-revenue vendor whose SOC 2 and CREST pen-test are still only planned to deploy containers and sidecars against our ERP, finance, and email stores, even in staging. Asking us for A$7,500 upfront plus our own IT setup effort without a single regulated reference customer—while citing just 29% accuracy on an unseen benchmark—fails both my CISO security bar and our 90-day payback requirement.",
+  "objection": "Paying A$7,500 upfront and committing our security and IT teams to wire an un-pen-tested, pre-revenue platform and third-party sidecars into our VPC puts all the compliance, integration, and financial risk on us before proving it can extract clean rules from messy real-world ERP data, emails, and PDFs.",
+  "would_change_my_mind": "Completed SOC 2 Type I and independent CREST pen-test reports, at least two referenceable regulated-enterprise deployments proving 90-day payback, and a no-upfront-fee diagnostic run on a sanitized offline export of one workflow before any live VPC or sidecar access.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 6000,
+  "price_too_expensive": 10000
+}

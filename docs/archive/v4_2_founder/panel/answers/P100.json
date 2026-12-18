@@ -1,0 +1,13 @@
+{
+  "id": "P100",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Every other AI service-desk tool gets an immediate veto from me for routing External-Odoo data to US cloud subprocessors or pushing browser extensions onto engineer endpoints, leaving us without clause-cited out-of-scope proof when defending 7-10% AYCE uplifts in QBRs. Running both the read-only 7-day PoV and the production container inside our own in-country air-gapped VPC—backed by a CREST pen-test, a signed <25-dependency SBOM mapped to DISP, CPS 230, UAE NESA, KSA NCA ECC, and NIS2, and a $0 CISO-veto gate—clears our residency bar.",
+  "objection": "Because UAE NESA, KSA NCA ECC/PDPL, and ANZ DISP prohibit pooling client MSAs and tickets across borders—and the OVHcloud GPU add-on only covers Sydney and the EU—I need to confirm that one A$5,000/month license covers separate air-gapped containers in each regional VPC alongside our own local GPU compute costs, and verify during the PoV that the bundled model weights and Odoo API permissions enforce DISP provenance and strict per-tenant isolation.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

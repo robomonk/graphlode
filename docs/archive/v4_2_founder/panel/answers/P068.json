@@ -1,0 +1,13 @@
+{
+  "id": "P068",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Running network:none inside our own in-country VPC with zero outbound internet, zero endpoint browser extensions, and a CREST pentest plus <25-dependency SBOM mapped to CPS 230, DISP, NCA, and NIS2 lets us enforce engineer clearances and SLA rules in External-Odoo without adding a cloud AI subprocessor to client questionnaires. Keeping P1/P2 incidents free of billing friction while routing P3/P4 drift as internal SDM chatter options (including QBR goodwill credits) protects VIP renewals, and the 7-day read-only PoV with a $0 CISO veto plus <90-minute Week-1 setup on our Top 10-15 contracts avoids weeks of upfront cleanup across 80+ agreements.",
+  "objection": "Many of our VIP banking, defense, and government scope understandings live in executive emails or side-letters outside Odoo chatter and PDF MSAs—so expanding past the first 10-15 contracts could still risk false-positive variation drafts if a busy SDM clicks approve without checking, and running BYO air-gapped warm-GPU VMs across ANZ, GCC, and UK/EU residency zones adds our own infrastructure cost since the OVHcloud add-on doesn't cover UAE/KSA and would introduce a subprocessor.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

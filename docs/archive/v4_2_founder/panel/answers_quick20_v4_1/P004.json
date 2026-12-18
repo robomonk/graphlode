@@ -1,0 +1,13 @@
+{
+  "id": "P004",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "I run a pure-play HaloPSA shop, so I'm not putting A$5,000 at risk or committing A$8,000 a month—nearly the salary of a full-time L2 engineer on top of what we already pay for Halo AI and Pia—into an Odoo-live product that won't even onboard native HaloPSA until Q2 2027. Even then, counting soft MTTR capacity hours and paper QBR credits toward the ROI threshold doesn't prove real net-new margin.",
+  "objection": "Our client MSAs, bolted-on SOW riders, and informal account-manager favours buried in ticket chatter are far too messy for AI to parse without flooding my SDMs with false-positive scope flags we can't actually bill.",
+  "would_change_my_mind": "A live, production-proven native HaloPSA integration priced around A$3,500–A$5,000/month, tested free on five of our messiest client contracts to prove low false positives on ticket-chatter waivers with ROI measured strictly on collected cash variations.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 7500
+}

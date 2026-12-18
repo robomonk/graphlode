@@ -1,0 +1,13 @@
+{
+  "id": "P060",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 15-25% of our senior L2/L3 engineering hours to out-of-scope firewall, project, and expired-waiver tickets in External-Odoo plus days of manual SDM spreadsheet audits, and A$5,000/month benchmarks well under one loaded L2 engineer's payroll. Because it runs air-gapped inside our own UAE/KSA VPC on month-to-month terms for 90 days and gates the 7-day historical PoV fee on our SDM confirming under 5% false positives and 3x hard recovery, the proof is there before any commitment.",
+  "objection": "I still doubt how cleanly an AI can reconcile our messy PDF MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter under a 5% false-positive rate, and since the OVHcloud warm-GPU enclave is only in Sydney or the EU, we also have to carry the cost and management of our own in-country GPU VM under UAE NESA and KSA NCA ECC/PDPL.",
+  "would_change_my_mind": "If the 7-day historical PoV exceeds a 5% false-positive rate on informal mail.message chatter waivers or if they required an annual lock-in upfront instead of month-to-month proof, I would walk immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10000
+}

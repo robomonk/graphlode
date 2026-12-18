@@ -1,0 +1,13 @@
+{
+  "id": "P026",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Keeping P1/P2 incidents completely free of billing friction while routing P3/P4 scope drift exclusively to our SDM as internal Odoo chatter notes—with a one-click QBR credit option instead of automated client nagging—lets us govern margin and engineer clearances without risking flagship AYCE renewals. Running network: none in our own Australian VPC with a CREST pen-test, zero endpoint extensions, and a CPS 230/DISP-mapped SBOM cleanly satisfies our banking and defence subprocessor questionnaires, and the read-only 7-day historical PoV lets my CISO and SDM verify everything before touching a live ticket.",
+  "objection": "Because standard Odoo internal mail.message notes sit in the same ticket chatter technicians work from with zero custom XML views, I still worry an L2 engineer will spot an out-of-scope flag and soft-stall a VIP client's P3 request while waiting on SDM sign-off, or accidentally reply on the client-visible chatter tab.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

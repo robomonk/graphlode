@@ -1,0 +1,13 @@
+{
+  "id": "P003",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "Native External Odoo scope governance without custom XML views hits our exact AYCE labor bleed, and the air-gapped VPC option addresses data residency, but an uncertified vendor with no published SOC 2 Type II report will never clear our CISO's APRA CPS 230 and DISP review. At A$8,000 a month—nearly the salary of an L2 engineer—I won't burn SDM time on a 7-day PoV for software security will veto before Month 1.",
+  "objection": "Even with an air-gapped backend VPC, deploying an unvetted browser overlay onto staff sessions and feeding it live Odoo tickets, client MSAs, and engineer security clearance records without SOC 2 Type II or independent third-party assurance is a hard CISO blocker—and counting soft QBR renewal credits toward a 3x ROI guarantee on an A$96,000/year commitment feels padded.",
+  "would_change_my_mind": "A published SOC 2 Type II report—or at minimum an independent third-party penetration test and auditable code package for both the browser overlay and VPC enclave—that our CISO signs off on under APRA CPS 230 and DISP before we start the PoV.",
+  "price_too_cheap": 2000,
+  "price_cheap": 4500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10500
+}

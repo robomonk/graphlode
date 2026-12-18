@@ -1,0 +1,13 @@
+{
+  "id": "P043",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "It clears our two non-negotiable vetoes—no custom Odoo XML views that break major Odoo.sh upgrades and no browser extensions on our Essential Eight locked-down engineer laptops—while giving us an air-gapped, CREST-tested CPS 230 and DISP artifact pack we can hand straight to banking and defense clients. With A$5,000/month gated behind a CISO-contingent 7-day historical PoV at under 5% false positives and 90 days month-to-month, the downside is controlled enough to run the diagnostic.",
+  "objection": "Even with zero custom XML views, major Odoo version upgrades still shift underlying External-Odoo API fields, and I worry both about how a network: none container bridges cleanly to Odoo.sh and whether scaling Teach Permanent Rule beyond the first 10–15 contracts turns into another ongoing maintenance tax for my SDM.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9500
+}

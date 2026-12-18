@@ -1,0 +1,13 @@
+{
+  "id": "P017",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "I refuse annual lock-ins and external cloud AI, so an in-country network:none container that works entirely inside Odoo mail.message chatter and costs $0 unless my CISO approves and my SDM verifies at least 3x hard-dollar recovery under a 5% false-positive rate on 90 days of our actual tickets is the exact proof-first deal I will sign. Month-to-month terms for 90 days backed by a 3x hard-recovery refund guarantee that excludes soft MTTR fluff keeps our financial downside near zero.",
+  "objection": "I still seriously doubt an AI can parse our messy client MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate, and because the turnkey OVHcloud GPU enclave is only in Sydney or the EU, my infra team has to provision our own UAE/KSA sovereign GPU compute and check ADHICS alignment just to run the diagnostic.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P066",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every quarter I sit in QBRs trying to defend a 7-10% annual AYCE uplift without clause-cited proof of the free out-of-scope work our team absorbed, and Graphlode gives my SDMs internal 'Log Contractual QBR Credit' chatter notes and QBR Renewal Goodwill Packs with zero custom Odoo XML views to break on version upgrades. Running air-gapped in an EU VPC with a CREST pen-test, zero client billing friction on P1/P2s, month-to-month terms for 90 days, and a CISO-contingent read-only PoV credited to Month 1 makes it a low-risk fix for a painful margin leak.",
+  "objection": "Because paper QBR credits are excluded from the 90-day 3x ROI guarantee hurdle, I worry our SDMs could feel nudged to send mid-quarter variation drafts that annoy flagship AYCE clients and hurt annual renewal retention rather than banking quiet QBR goodwill credits for renewal uplift negotiations.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1800,
+  "price_cheap": 3800,
+  "price_expensive": 7500,
+  "price_too_expensive": 10500
+}

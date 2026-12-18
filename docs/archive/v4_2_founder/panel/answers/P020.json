@@ -1,0 +1,13 @@
+{
+  "id": "P020",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Running inside our own in-country VPC with a CREST pen-test report, zero US subprocessors, zero custom Odoo ir.ui.view XML addons to break Odoo.sh upgrades, and zero technician browser extensions clears the exact security and upgrade blockers that usually kill Odoo tools for our NIS2, DORA, and FCA clients. At A$5,000/month software-only—roughly half an L2 engineer's salary with no cloud-hosting markup, month-to-month terms for 90 days, and $0 owed if our CISO vetoes or our SDM rejects the 7-day historical PoV—it earns a live test on our top-burn contracts.",
+  "objection": "Once we add our own in-country GPU VM compute on top of A$60,000/year software-only licensing, the cost is nontrivial, and their 3x 'hard recovery' guarantee still counts intercepted salaried engineer hours at loaded payroll cost plus SDM audit labor saved—neither of which hits my P&L unless clients actually sign paid variations—while our CISO still has to verify how a network:none container bridges live tickets and chatter notes to Odoo.sh in under 150ms.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1200,
+  "price_cheap": 3000,
+  "price_expensive": 5000,
+  "price_too_expensive": 7500
+}

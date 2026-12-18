@@ -1,0 +1,13 @@
+{
+  "id": "P049",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every Monday I am dealing with P1/P2 SLA breach root causes and 30+ unbilled L3 hours in Odoo Helpdesk, while blocking every US cloud AI tool and browser extension under UAE NESA, ADHICS, and KSA NCA ECC rules. Because Graphlode runs network-isolated inside our own in-country VPC with a CREST report, keeps P3/P4 scope flags strictly internal for the SDM with QBR goodwill credit options instead of nagging clients, and puts $0 at risk if my CISO vetoes the 7-day PoV, I will sign up.",
+  "objection": "My biggest worry is still client friction on flagship AYCE accounts—if an SDM uses automatic scope flags to hold up P3/P4 requests or push petty mid-year variations onto banking or government clients, one lost renewal wipes out a year of recovered L3 hours, and we also have to host our own in-country GPU compute since your turnkey OVHcloud enclave is only in Sydney and the EU.",
+  "would_change_my_mind": "If the workflow delayed ticket dispatch on flagship AYCE accounts pending SDM approval, exceeded a 5% false-positive rate on our MSAs, or failed our CISO's UAE NESA/ADHICS and KSA NCA ECC air-gap audit during the PoV, I would veto it immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3200,
+  "price_expensive": 6000,
+  "price_too_expensive": 8500
+}

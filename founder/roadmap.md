@@ -1,87 +1,44 @@
-# Graphlode Product, Sovereignty & Commercial Roadmap (`v0.1.3` -> `v0.3.0+`)
+# Graphlode Product, Sovereignty & Commercial Roadmap (`v5.0` — Company Brain Pivot)
 
-* **Date:** December 11, 2026
+* **Date:** December 17, 2026
 * **Legal Entity:** Huginn Pty Ltd (Australia) trading as **Graphlode**
-* **Baseline Release:** `v0.1.3` (`219d500` — `5 / 24` runtime SBOM, `12` SQL migrations `0001`–`0012`, `107 / 107` tests passing at `90.08%` combined branch coverage, `DEFECT-2026-001`..`011` closed)
-* **Strategic North Star:** Build the sovereign, deterministic contract-and-margin brain for regulated B2B2B service practices — preserving a lean, air-gappable `<25`-dependency runtime kernel while offering opt-in sidecar plugins and leak-proof customer-hosted `DFSDT` QLoRA specialization.
+* **Current Shipped Codebase:** `v0.2.1` sovereign PostgreSQL 17 + Apache AGE + `pgvector` kernel (`7 / 24` hash-pinned runtime SBOM, `140 / 140` tests at `90.19%` branch coverage) + isolated `graphlode-spike-v2` empirically proving the PostgreSQL `SAVEPOINT` Business Compiler across `3,650` `tau-bench` Retail & unseen Airline episodes.
+* **Strategic North Star:** Build the **Sovereign Executable Company Brain Platform** for regulated mid-market enterprises—compiling scattered operational know-how into deterministic `SAVEPOINT` business rules, executable skills, and certified zero-regression private open-weight models.
 
 ---
 
-## 1. Architectural Guardrails Governing Every Roadmap Phase
+## 1. Non-Negotiable Architectural Guardrails
 
-Every future release MUST preserve the core invariants in `AGENTS.md` and `docs/PRODUCT_INVARIANTS.md`:
-
-1. **Lean Core vs. Optional Sidecar Boundary:** The shipped core appliance stays strictly `<= 24` (`5 / 24` today) `==`-pinned permissive runtime packages (`Apache 2.0`, `PostgreSQL`, `BSD`, `MIT`), `6` `graphlode` core tables + `3` `graphlode_ops` operational tables, `FORCE ROW LEVEL SECURITY`, `GL001`–`GL009`, and dual air-gap profiles (`archive-pov` `network_mode: "none"` and `private-vlan` `internal: true`). Training pipelines and external connectors run in **separate opt-in containers / Docker Compose profiles** so disabled capabilities introduce zero dependencies, credentials, CVEs, or egress routes.
-2. **Memory (`FORCE RLS`) vs. Weights (`DFSDT` QLoRA) Separation:**
-   - Extra operational data from opt-in plugins lands strictly in tenant-isolated `graphlode.domain_entities` (`untrusted_data: true`, `FORCE RLS`, per-tenant `Apache AGE` graph) for instant grounded retrieval and instant client offboarding via `deprovision_tenant_graph()`.
-   - Shared customer-hosted QLoRA weights **never** train on raw SaaS documents. They train strictly on `SAVEPOINT` + Goldfish/SDM-verified trajectories pseudonymized via `scripts/graphlode_scrub.py` (`ORG_<HEX>`, `CONTACT_<HEX>`, `CI_<HEX>`, `PHONE_<HEX>`) and audited with adversarial cross-client canary extraction probes (`0` Client A secrets regurgitated under Client B prompts).
-3. **MCP at the Edge, Never Unconstrained Inside Reasoning:** Optional plugins may consume vendor MCP/REST APIs to normalize allowlisted records into `/rpc/v1/ingest/*` and `/rpc/v1/runtime/runbooks`, and Graphlode itself may expose a governed **Graphlode MCP Server** (`read-only` + `dry_run(commit=False)`). Live reasoning never invokes external MCP mutators outside `SAVEPOINT` + Transactional Outbox (`GL009` + 60-second undo).
-4. **CISO Non-Negotiables:** Never require blanket tenant-wide M365/Gmail `Mail.Read` inbox scraping or un-scoped corporate Slack/Notion crawls; ingest strictly fenced operational chatter attached to tickets/contracts or explicitly allowlisted client folders/objects.
-
----
-
-## 2. Sequenced Execution Roadmap
-
-### Phase 0 — `v0.1.3` Enclave C Certification & Stage 3 Proving Ground *(Active Now)*
-- **Objective:** Pass `12 / 12` black-box certification gates (`./redteam/verify_release_gates.sh`) on `v0.1.3` (`219d500`), run blind intake + Screen B onboarding across all 10 ANZ/GCC tenants, execute 450 triage/settlement episodes + CPU smoke check, and snapshot verified baseline metrics.
-- **Exit Criteria:** `12 / 12` release gates green; baseline stock 14B accuracy, latency, and `scorecard.chain_proof.valid == true` recorded.
+1. **Lean Core vs. Opt-In Sidecar Boundary:** The shipped Core container stays strictly `<25` hash-pinned permissive runtime packages (`Apache-2.0`, `PostgreSQL`, `BSD`, `MIT`, `PSF-2.0`, `ISC`, plus narrow `psycopg*` `LGPL-3.0-only` driver carve-out), `FORCE ROW LEVEL SECURITY`, dual network profiles (`archive-pov` literal `network_mode: "none"` vs. `private-vlan` zero-internet internal bridge + TLS override), zero compilers/`git`, and zero frontier-lab lock-in. Connectors (Singer/MCP/CDC) and optional GPU training/certification runners execute strictly in separate opt-in containers.
+2. **Two-Tier Hybrid Graph Discipline:**
+   - *Tier 1 (Deterministic Backbone — `PostgreSQL 17` + `Apache AGE` + Closed-AST `SAVEPOINT` Predicates):* Owns hard entities, ERP handoffs, approvals, conservation limits, `<5 ms` dry-run checks, regression probes, and deterministic audit diffs.
+   - *Tier 2 (`pgvector` Evidence Store anchored to Tier 1):* Owns unstructured email/Slack/ticket/contract excerpts with exact provenance for candidate rule discovery and runtime context—never used as ungrounded hard triggers or RL reward targets.
+3. **Decoupled Employee UX & Audit Trail (*Bhambri et al., ACL 2026*):** Private model `<think>` stays internal to the inference runtime (`strip_thinking_for_user()`). Employee recommendations, drafts, and compliance audit trails render `100%` deterministically from PostgreSQL `SAVEPOINT` diffs and Tier-1 graph provenance.
+4. **Option 1 Scoped Operational Ingestion Now, Option 2 ACL-Ready:** Allowlist operational mailboxes, channels, ERP/finance tables, and policy folders in v1; stamp `access_scope` on every row, skill, and trace so department/per-user ACLs (Option 2) activate cleanly in Enterprise tiers.
+5. **Zero Unverified Model Promotion:** No fine-tuned adapter or new open-weight base model (`Qwen4`, `Llama 5`, etc.) ever promotes to production without passing the customer's automated historical trace + `SAVEPOINT` replay certification gate with zero regressions.
 
 ---
 
-### Phase 1 — `v0.1.4` Investor & Boardroom Workbench UI Polish *(Next: ~3–5 Focused Days | `0` New Runtime Dependencies)*
-- **Why Now:** Investors and MSP boards buy what they can *see* in a 5-minute live demo. All backend APIs, Dual-Column Scorecards, provenance excerpts, SHA-256 chain proofs, and 60-second undo mechanics already work; upgrading the presentation layer turns the live 10-tenant / 450-episode dataset into a Series-A-grade executive demo with zero backend or SBOM risk.
-- **Scope (`templates.py`, `workbench.css`, `workbench.js` only — `100%` offline, strict CSP `'self'`):**
-  1. **Screen A (Executive ROI Hero Screen):** Fintech-grade visual hierarchy + pure-SVG charts: `3x` Charter Guarantee progress bar/gauge, Column A (Hard External Cash) vs. Column B1 (Intercepted Salaried) vs. Column B2 (QBR Goodwill) stacked breakdown, per-agreement Actual EHR vs. Target Floor horizontal bars, and interactive period selector.
-  2. **Screen C (Live Demo "Aha!" Screen):** Replace raw `json.dumps(proposed_payload)` cells with structured **Decision Cards** showing Ticket + Priority + Hours -> Proposed Action & Dollar Recovery -> Cited Contract Clause excerpt -> Goldfish verdict badge -> expandable **Odoo Internal Note (`mail.mt_note`) preview** + smooth `[60-Second Undo Last Rule]` countdown bar (minimizing full-page reloads).
-  3. **Screen B (Commercial Zero-SSH Onboarding):** Replace raw JSON textareas for Rate Card Matrix and `x_studio_*` Field Mappings with clean structured form rows, and replace engineering jargon (`GL002`, `DRAFT_UNVERIFIED`, `X-Graphlode-Internal-Token`, `Drain Outbox`) with executive commercial copy.
+## 2. Sequenced Execution Roadmap (Dec 2026 – Dec 2027)
 
----
+### Phase 1B — Front-Door Ingestion & Rule Discovery Proof *(COMPLETED Step 1 on `CRMArena-Pro`, Dec 17–18, 2026 — CPU-Only on `lode-dev`)*
+- **Objective:** Prove the missing half of the Company Brain—reliably extracting real unwritten operational rules and policy-vs-practice contradictions from messy multi-source records (ERP handoffs + emails/tickets/contracts) into the Two-Tier Hybrid Graph + Executable Skills + `SAVEPOINT` predicates.
+- **Completed Deliverables:**
+  1. Benchmarked zero-peeking CPU ingestion, mining, and Customer Validation Workbench on Salesforce Research's `34 MB` `CRMArena-Pro` B2B database (`5,287` nodes, `12,252` edges, `14,754` docs → `100%` blind `quote_approval`, `97.5%` privacy blocking, `94%` case routing, `90%` lead routing, `100%` recall on all `80/80` invalid configs, `1.72 ms` PG17 `SAVEPOINT` p50, auto-detected prose typo & historical drift).
+  2. Authored formal `docs/designs/11_v2_0_company_brain_platform.md` (EGM Module 11) + `AGENTS.md` `v5.0` amendments, graduating directly off `graphlode-spike-v2` into `/home/ubuntu/graphlode` (wiring Odoo 19 directly as Connector #1 rather than duplicating Odoo work in the throwaway spike).
 
-### Phase 2 — Sprint 2 Warm AU & ME Real-Data Shadow PoVs *(Dec 2026 – Jan 2027)*
-- **Objective:** Run 90-day retrospective read-only Shadow PoVs (`archive-pov` / scrubbed Path B or in-country Path A) on Top-10–15 highest-burn contracts from our warm Australian and Middle East External-Odoo MSP design partners.
+### Phase 2 — Clean-Slate Graphlode v2 Core Platform *(Weeks 3–6: Jan 2027, Pre-YC)*
+- **Objective:** Freeze `v0.2.1` cleanly on `main` and ship generalized **Graphlode v2.0** (`workspaces`, `access_scopes`, `entities`, `entity_links`, `process_records`, `handoff_events`, `skills`, `policy_predicates`, `resource_ledger`), cherry-picking `v0.2.1`'s proven security, RBAC, DB-backed revocation, `SAVEPOINT` compiler, outbox, and PII scrubber primitives.
 - **Deliverables:**
-  - Verify `< 4`-hour ingestion, `< 90`-minute SDM Top-10–15 Ruleset Sign-Off, `< 5%` SDM-graded false positives, and audited Dual-Column QBR Scorecards.
-  - Capture authentic, dirty-world **`SAVEPOINT` error-recovery trajectories** (`trajectories/*.jsonl`) to seed Phase 3 `DFSDT` QLoRA training.
-  - Convert `1–2` warm design partners into paid Month-1 pilots or binding LOIs.
+  1. Generalized Two-Tier Hybrid Graph + Closed-AST `SAVEPOINT` Business Compiler + MCP/API Policy Firewall (`dry_run(commit=False)` + idempotent write-back with 60-second undo).
+  2. Operations Control Room UI (Workflow Handoff Discovery Map, Rule Sign-Off + 50-case `<50 ms` historical conflict probe, Daily Approval Queue, Decoupled Audit Diff Viewer).
+  3. Reference opt-in sidecar connectors (REST/CSV/Odoo/NetSuite/Zendesk/M365 shared-mailbox allowlist) + reproducible public `tau-bench` + Phase 1B benchmark demo for **YC Spring 2027**.
 
----
+### Phase 3 — First Paid 14-Day Sovereign Process Diagnostics & CISO Assurance Gate *(Months 2–4: Feb – Apr 2027)*
+- **Objective:** Validate real enterprise willingness to pay with `3–5` cold paid **14-Day Sovereign Process Diagnostics (`A$7,500`, credited to Month 1)** across ANZ/GCC/UK regulated mid-market ops teams (targeting `1` painful workflow per company: pricing exceptions, refunds/credits, invoice disputes, or claims approvals).
+- **Compliance Gate:** Commission independent CREST penetration test (`A$18,500`) + SOC 2 Type I readiness platform & auditor kickoff (`A$16,000`) once real diagnostic demand validates the wedge, paired with `<25`-dep signed SBOM and CUEC shared-responsibility pack.
 
-### Phase 3 — `v0.2.0` Leak-Proof Customer-Hosted `DFSDT` QLoRA & Opt-In MCP Sidecar Plugin Bus *(Sprint 3 / Pre-YC: ~5–8 Focused Days)*
-- **Why Wait Until Post-PoV:** Real Sprint-2 trajectories prevent overfitting synthetic data and yield credible investor benchmarks on live dirty MSP workloads.
-- **Deliverables:**
-  1. **Burst-GPU `DFSDT` Dataset Compiler & QLoRA Trainer (`~2–3 days`, separate `docker/trainer` image):**
-     - Exports `SAVEPOINT` + Goldfish/SDM-verified episodes from `TrajectorySink` (`<SYNTAX>`, `<ERROR_ANALYSIS>`, `<BACKTRACK>`, `<VERIFY>`).
-     - Runs deterministic `graphlode_scrub.py` PII pseudonymization + zero-canary pre-training gate.
-     - Trains 4-bit QLoRA adapters (e.g. `Qwen2.5-14B-Instruct`) on a single burst GPU (`L40S`), benchmarked offline against stock 14B and regional frontier baselines, plus an automated **cross-client canary memorization extraction audit** (`0` Client A leaks under Client B prompts).
-  2. **`vLLM` Multi-LoRA Serving (`~1 day`):**
-     - Mount trained adapters via `vLLM --enable-lora` and add optional per-tenant adapter routing in `graphlode/runtime/vllm_client.py` (shared scrubbed MSP reasoning adapter + optional isolated per-client LoRA for Tier-3 `DISP`/classified clients).
-  3. **Opt-In Sidecar Plugin Contract + 1–2 Reference MCP/REST Bridges (`~2–3 days`):**
-     - Standardized Docker Compose opt-in plugin contract (`--profile plugin-*`, per-plugin egress allowlist, explicit object/folder scope allowlist, `untrusted_data: true`, strict handoff to `/rpc/v1/ingest/*` and `/rpc/v1/runtime/runbooks`).
-     - Ship `1–2` high-signal read-only reference sidecars:
-       - **MCP Knowledge Bridge** (IT Glue / Hudu or explicitly scoped Notion/Confluence runbook folder -> `/rpc/v1/runtime/runbooks`).
-       - **Commercial SOW Bridge** (optional Salesforce/CRM SOW PDFs + renewal metadata -> archive/rider ingestion).
-     - Expose a governed **Graphlode MCP Server** (`read-only` scope/runbook lookup + `dry_run(commit=False)`), positioning Graphlode as the deterministic contract-truth layer for customers' existing internal agents.
-
----
-
-### Phase 4 — `v0.3.0` SOC 2 Type I / ISO 27001 Readiness & Phase-1B PSA Expansion *(Post-Pilot Commercial Scale: Months 3–7)*
-
-#### A. Closing the 4 Technical SOC 2 Type I Gaps *(~7–12 Engineering Days)*
-*Commission external certification spend only after first paid pilot conversions (BYO air-gapped PoVs rely on the Pre-SOC-2 CREST Pen-Test + Signed SBOM CISO Gate first).*
-1. **Per-User Identity, RBAC & Bound `actor` (`CC6.1–CC6.3`, 3–5 days):** OIDC/SSO (or reverse-proxy-verified IdP/JWT headers) with role separation (`viewer`, `sdm`, `admin`), MFA via customer IdP, and server-bound `actor` attribution on sign-offs and approvals (replacing caller-supplied `actor` strings and the single shared Workbench login token).
-2. **Structured Security Audit Log & Auth Throttling (`CC7.2–CC7.3`, 2–3 days):** Tamper-evident SIEM-ready JSON audit stream (logins, failures, `401`/`403`, control-plane & terms mutations with verified user ID, IP, UTC timestamp, request ID), PostgreSQL `log_connections` / `log_disconnections` / `log_statement = 'ddl'`, and Workbench login rate-limiting.
-3. **Transport & Certificate Hardening (`CC6.7`, 1–2 days):** Bundled TLS/HSTS termination option for `private-vlan`, Postgres `sslmode=verify-full` against managed/rotatable CA certs (replacing 10-year self-signed certs), and `unix_socket_permissions = 0770`.
-4. **File-Mounted Secrets, Encrypted Backups & CUEC Pack (`CC6.1`, `C1.1–C1.2`, 1–2 days):** `*_FILE` Docker secrets + dual-token zero-downtime rotation window, encrypted `backup_restore_verify.sh --snapshot` output, automated runtime retention/purge policy, and a formal Customer Shared-Responsibility (CUEC) matrix.
-
-*Indicative SOC 2 Type I External Budget (2026 startup rates):*
-- **Lean DIY Path:** `~$11,000–$15,000 USD` (`~A$17k–A$23k`), `4–8 weeks`.
-- **Turnkey Path** *(compliance platform + AICPA CPA Type I + independent grey-box pentest)*: `~$27,500–$49,500 USD` (`~A$42k–A$76k`), `6–10 weeks`. Map overlapping controls (`~80%`) to **ISO 27001** for ANZ (`DISP`/`CPS 230`) and GCC (`NCA ECC`/`NESA`) enterprise procurement.
-
-#### B. Vertical Integration & Frontend Scaling *(Months 6–18)*
-- **Tier-1 Specialty IT MSP Rails (Priority Order):**
-  1. **`adapter_halopsa` Sidecar (Month 6–7):** Unlocks UK (`~39%` PSA share) and ANZ pure-play MSPs (`Customers #10–#100`).
-  2. **IT Glue / Hudu Deep Runbook Sync:** Per-client CI/asset & L3 runbook enrichment.
-  3. **ConnectWise PSA & Datto Autotask (Year 2):** North American & legacy MSP scale.
-- **Tier-2 Conditional Sidecars (Customer-Pulled Only):** Salesforce/HubSpot CRM-vs-PSA contract bridge; Jira Service Management (JSM) + Tempo for cloud-native MSPs; Xero/QBO draft variation export; ServiceNow in Phase 2/3 enterprise.
-- **Tier-3 Permanently Excluded (CISO Moat):** Blanket M365/Gmail inbox scraping, un-scoped Slack/Teams/Notion crawls, Jira Software dev sprint boards, and raw RMM device-alert polling.
-- **Optional Dedicated SPA Frontend (Post-Seed, `2–3 weeks`):** Static React/Tailwind bundle served by FastAPI (`0` added Python runtime deps) adding an interactive `Apache AGE` Contract -> Clause -> Waiver -> Ticket lineage explorer and multi-user workflows.
+### Phase 4 — Core Platform Scale + Quarterly Model Evolution Managed Service *(Months 5–12: May – Dec 2027)*
+- **Fast Loop Expansion:** Convert diagnostic clients to **`A$5,000/mo`** BYO-VPC Core Platform subscriptions (plus optional `+A$1,500/mo` OVHcloud Sydney/EU warm-GPU enclave), expanding inside approved enclaves from Workflow #1 → Workflows #2–#5.
+- **Slow Loop Upsell Activation (`A$7,500/quarter`):** Once early cohorts accumulate `1,000+` real verified production traces, activate the **Quarterly Model Evolution & Certified Upgrade** managed service (`~90%` automated replay harness certifying `Qwen3 → Qwen4 / Llama 5` upgrades and controlled multi-wave online RL/distillation behind strict zero-regression diff scorecards).
+- **Enterprise Closure (H2 2027):** Complete SOC 2 Type I/II + ISO 27001 mapping, customer IdP OIDC/SSO, and activate Option 2 per-department/per-user ACLs (`access_scope`) for `500–1,000+` employee regulated accounts.

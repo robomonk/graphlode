@@ -1,0 +1,13 @@
+{
+  "id": "P089",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every Monday I review P1/P2 SLA breaches and 30+ unbilled L3 hours lost to out-of-scope Odoo Helpdesk work, and this is the first tool that catches scope drift purely through mail.message chatter without custom ir.ui.view XML modules that break Odoo.sh upgrades or browser extensions on locked-down endpoints. Backed by a CREST pen-test, NIS2/DORA mapping, and a CISO-contingent PoV credited into a month-to-month 90-day 3x hard-recovery guarantee, it fits our governance rules without locking us into another RPA coding tax.",
+  "objection": "I still want proof of how a network: none air-gapped container bridges cleanly if our Odoo environment runs on Odoo.sh without us maintaining a brittle relay, and whether major Odoo version upgrades that refactor Subscriptions or Timesheets RPC fields—or tuning rules across dozens of bespoke client MSAs—quietly turn into an n8n-style internal maintenance burden.",
+  "would_change_my_mind": "If the PoV required installing any custom addon on Odoo.sh, opening firewall paths our CISO rejects under NIS2/DORA or UK FCA rules, or dedicating internal engineering hours every month to fix broken Odoo field mappings and false positives.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

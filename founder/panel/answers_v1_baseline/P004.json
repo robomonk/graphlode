@@ -1,0 +1,13 @@
+{
+  "id": "P004",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "I am not putting a pre-revenue tool with only 'planned' SOC 2 and CREST pen-tests anywhere near our ERP or finance workflows—my risk and compliance committee would kill it on sight. Even setting audits aside, 29% unseen accuracy on a synthetic airline benchmark doesn't prove it can handle real invoice or logistics exceptions, and the A$7,500 diagnostic has no downside protection if it falls flat.",
+  "objection": "There is no completed security audit or live regulated customer proof, the headline unseen accuracy is only 29%, and pitching an extra A$7,500/quarter for 'Quarterly Model Evolution' when fine-tuning hasn't even proven it beats off-the-shelf open-weight upgrades makes this feel like paying enterprise money to fund someone else's R&D.",
+  "would_change_my_mind": "A completed independent CREST pen-test paired with a contractual money-back guarantee on the A$7,500 diagnostic tied to verifiable accuracy on our own historical ERP and invoice exceptions, backed by at least one live regulated customer.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 8000
+}

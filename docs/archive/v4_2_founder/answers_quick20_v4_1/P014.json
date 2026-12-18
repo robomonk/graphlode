@@ -1,0 +1,13 @@
+{
+  "id": "P014",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "timing",
+  "reason": "The air-gapped sovereign enclave with zero US AI subprocessors and clause-cited QBR renewal credits addresses both my residency mandates and the 15-25% of senior L2/L3 hours we lose to out-of-scope AYCE work, but we run HaloPSA rather than Odoo. I am not committing budget or signing off on a PoV before the native HaloPSA integration is actually live.",
+  "objection": "We run HaloPSA rather than Odoo, so paying or committing resources before the Q2 2027 HaloPSA connector is live and verifiable under our DISP, NCA, and CPS 230 controls is premature.",
+  "would_change_my_mind": "A production-ready native HaloPSA connector running inside our single-tenant sovereign enclave or air-gapped VPC today, allowing us to run the 7-day fee-at-risk historical PoV directly on our HaloPSA tickets and top highest-burn contracts.",
+  "price_too_cheap": 2500,
+  "price_cheap": 5000,
+  "price_expensive": 9500,
+  "price_too_expensive": 14000
+}

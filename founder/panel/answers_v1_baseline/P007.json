@@ -1,0 +1,13 @@
+{
+  "id": "P007",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "As a regulated-enterprise CISO, I cannot sign off on a pre-revenue vendor whose SOC 2 Type I/II and independent CREST pen-test are still only planned, especially when you want sidecars wired into our ERP, finance, email, and document stores. The zero-egress VPC container and <25 hash-pinned packages are the right instinct, but I would veto even a staging diagnostic until independent security assurance and external write-path blast-radius controls are proven.",
+  "objection": "A PostgreSQL SAVEPOINT proves rollback inside your own database on tau-bench, not inside our live external ERP or finance ledger—once an approved write crosses a Singer, MCP, or webhook connector, '60-second undo' cannot un-post a settled journal entry or claim payout, and nothing here explains who owns the blast radius if a connector breaks. Combined with no completed CREST pen-test, no SOC 2 report, and a pre-revenue vendor requesting sidecar access across sensitive internal systems, third-party risk management blocks this on sight.",
+  "would_change_my_mind": "Finish the independent CREST pen-test and SOC 2 Type I first, and let me run the 14-day diagnostic strictly read-only on anonymized staging exports alongside an explicit architecture for how external ERP writes are gated and rolled back outside Postgres.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 8000,
+  "price_too_expensive": 15000
+}

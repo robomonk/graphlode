@@ -1,0 +1,13 @@
+{
+  "id": "P022",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We bleed 30+ unbilled L3 engineering hours every week in Odoo Helpdesk on out-of-scope AYCE changes plus days of manual SDM spreadsheet audits, and almost nothing in the MSP market handles External-Odoo natively without breaking DISP and APRA CPS 230 data-sovereignty rules. Because both the 7-day read-only diagnostic and the container run entirely inside our own in-country VPC with zero cross-border transfer, zero custom Odoo XML views, a CREST pen-test report, and a hard CISO veto, I would run the PoV and budget the subscription.",
+  "objection": "My biggest lingering doubt is whether a purely local air-gapped model can accurately reconcile multi-amendment PDF MSAs against informal mail.message chatter waivers at under a 5% false-positive rate—and how much hidden Sydney cloud GPU cost or VPC networking friction around 'network: none' isolation our infra team will end up carrying to hit sub-150ms latency.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9500
+}

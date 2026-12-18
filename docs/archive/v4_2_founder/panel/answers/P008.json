@@ -1,0 +1,13 @@
+{
+  "id": "P008",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "It is the rare External-Odoo tool I wouldn't immediately veto on sovereign compliance—running network: none in our own in-country VPC with a CREST pen-test report, <25-dependency SBOM, clearance checks, and zero technician browser extensions actually meets our DISP, CPS 230, KSA NCA, and NIS2 bar. Keeping scope flags internal to Odoo chatter with a [Log Contractual QBR Credit] workflow lets us curb 15-25% L2/L3 leakage and walk into QBRs with clause-cited proof for our 7-10% annual uplift without annoying flagship AYCE clients mid-quarter.",
+  "objection": "Even though alerts stay inside internal chatter and skip P1/P2 incidents, I worry SDMs chasing the 3x hard-recovery hurdle will push mid-term variation invoices on flagship AYCE accounts instead of logging QBR goodwill credits, creating friction right before annual renewals.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9500
+}

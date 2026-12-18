@@ -1,0 +1,13 @@
+{
+  "id": "P096",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 30+ senior L3 hours every week to unbilled out-of-scope changes in Odoo Helpdesk and burn days of SDM time on pre-bill spreadsheet audits. Because Graphlode runs air-gapped for our CPS 230 and DISP obligations and keeps P3/P4 flags strictly internal—letting SDMs log QBR goodwill credits instead of firing off automated variations to flagship AYCE clients—the fee-at-risk 7-day PoV into month-to-month is a clear yes.",
+  "objection": "Even with human SDM approval in the loop, I worry an overworked SDM will either send variation drafts that irritate flagship AYCE accounts ahead of annual renewal or bottleneck P3 ticket dispatch while reviewing clauses.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 9500
+}

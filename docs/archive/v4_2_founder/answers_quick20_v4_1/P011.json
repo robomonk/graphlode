@@ -1,0 +1,13 @@
+{
+  "id": "P011",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Running inside our own air-gapped VPC with zero outbound internet, zero US AI subprocessors, and pre-dispatch clearance checks clears my DISP and CPS 230 sovereignty veto while keeping everything inside internal chatter notes where my techs actually work. Because P3/P4 scope drift goes privately to the SDM instead of auto-nagging AYCE clients—and there is no annual lock-in behind a 7-day historical PoV we only pay for if our own SDM confirms A$100,000/yr in actionable recovery—I will approve starting.",
+  "objection": "Even with a human SDM gate, pushing upfront variations on P3/P4 tickets can still irritate our best AYCE clients into renewal churn, and if we fall back on logging QBR Renewal Credits instead, I doubt how much of that 3x ROI guarantee will be hard cash versus paper credits we waive at renewal—plus I need to audit how that browser overlay accesses live ERP/PSA sessions.",
+  "would_change_my_mind": "If the 7-day historical PoV reaches its A$100,000/yr target mostly through soft QBR credits we cannot enforce without risking AYCE renewal churn rather than hard recoverable variations and verified engineer capacity.",
+  "price_too_cheap": 2500,
+  "price_cheap": 5000,
+  "price_expensive": 8500,
+  "price_too_expensive": 12000
+}

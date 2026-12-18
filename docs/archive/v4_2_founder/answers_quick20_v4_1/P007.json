@@ -1,0 +1,13 @@
+{
+  "id": "P007",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "Native External Odoo chatter integration with zero US cloud subprocessors gets past my initial filter, but under UAE NESA and KSA NCA ECC/PDPL I cannot send banking or defense contracts and ticket logs to an OVHcloud Sydney or unattested regional enclave—even through a PII scrubber—just to run the 7-day PoV. Until I can test it inside our own in-country air-gapped VPC without paying A$8,000/month for bundled enclave GPUs we cannot legally use, I am not taking on the false-positive risk.",
+  "objection": "Our client MSAs, layered SOW riders, and informal account-manager promises buried in Odoo ticket chatter are too messy for an AI configured in 90 minutes to parse without constant false positives—and running the PoV through a local PII scrubber strips out the exact context needed to prove it works.",
+  "would_change_my_mind": "A self-hosted air-gapped PoV container we can run inside our own UAE/KSA VPC on unredacted contracts and Odoo chatter—paired with software-only BYO-GPU pricing—that proves a <5% false-positive rate to my SDM.",
+  "price_too_cheap": 2500,
+  "price_cheap": 5000,
+  "price_expensive": 8500,
+  "price_too_expensive": 12000
+}

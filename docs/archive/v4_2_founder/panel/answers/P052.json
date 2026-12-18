@@ -1,0 +1,13 @@
+{
+  "id": "P052",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Every other service-desk AI tool gets blocked at my gate because it ships banking or DISP ticket data to US cloud LLMs, touches Odoo ir.ui.view XML that breaks upgrades, or pushes browser extensions onto our Essential Eight locked-down engineer laptops. Running air-gapped inside our own ANZ VPC with a CREST pen-test, a sub-25-dependency SBOM, pure mail.message chatter workflow, and a $0-if-CISO-vetoes PoV makes A$5,000/month easy to authorize against our scope-drift leakage and clearance dispatch risk.",
+  "objection": "I still need to verify during the PoV how a container claiming network: none bridges live Odoo.sh or self-hosted Odoo tickets and signed local-VPC links without over-privileged API tokens across client tenants, plus BYO VPC means absorbing our own sovereign GPU compute cost on top of A$5,000/month since adding OVHcloud triggers extra APRA CPS 230 fourth-party scrutiny.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3200,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P079",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "At A$5,000 a month—roughly half the loaded payroll of one UK/EU L2 engineer—stopping unbilled scope drift across our Odoo Helpdesk and Subscriptions tenants via native mail.message chatter without custom ir.ui.view XML modules or technician browser extensions clears my biggest architectural red lines. With a CREST pen-test, NIS2/DORA mapping, a CISO-vetoable 7-day historical PoV credited to Month 1, and 90 days month-to-month backed by a 3x hard-payroll recovery refund guarantee, the proof happens before any annual lock-in.",
+  "objection": "Having watched tools like Rewst and n8n turn into a permanent internal programmer tax, my main doubt is how an air-gapped network:none container connects cleanly to live External-Odoo tickets and survives major Odoo version upgrades without fragile glue or forcing us onto the extra A$1,500/month OVHcloud EU GPU enclave, and whether teaching rules beyond the top 15 contracts quietly shifts false-positive triage onto my SDMs.",
+  "would_change_my_mind": "If connecting to Odoo required any custom XML module that risked breaking major Odoo upgrades, if false positives exceeded 5% during the 7-day PoV, or if annual lock-in were forced upfront without the 90-day month-to-month proof period, I would pull out immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

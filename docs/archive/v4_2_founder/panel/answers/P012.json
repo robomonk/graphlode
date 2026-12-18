@@ -1,0 +1,13 @@
+{
+  "id": "P012",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We're bleeding 15-25% of our senior L2/L3 engineering hours to out-of-scope AYCE requests in Odoo Helpdesk plus days of manual SDM spreadsheet audits, and this works directly in mail.message chatter with zero custom ir.ui.view XML addons to break Odoo.sh upgrades and zero browser extensions on our locked-down endpoints. Backing an in-country air-gapped container (mapped to CPS 230, DISP, and Essential Eight) with a $0-on-CISO-veto historical PoV and a 90-day 3x hard-recovery guarantee makes A$5,000/month a straightforward yes.",
+  "objection": "My main lingering doubt is how cleanly a network: none VPC container bridges to Odoo.sh and serves signed local-VPC action links inside chatter without workflow lag, and whether an air-gapped local model can actually parse messy PDF MSAs and informal chatter waivers at under a 5% false-positive rate without creating noise for my SDM.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

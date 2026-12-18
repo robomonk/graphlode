@@ -1,0 +1,13 @@
+{
+  "id": "P017",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "Native External Odoo support without custom XML views and zero US cloud AI subprocessors catches my attention, as almost nothing fits our stack. However, putting UAE/Saudi Arabia in the headline while naming OVHcloud Sydney/regional, pricing in AUD with bundled GPU compute, and proposing a PoV via an external enclave or local PII scrubber will not pass our UAE NESA and KSA NCA ECC/PDPL banking and defense subprocessor audits.",
+  "objection": "We cannot let banking or defense ticket text and PDF contracts leave KSA or the UAE—even through a local PII scrubber—while deploying in our own air-gapped VPC means paying twice for GPU compute without seeing any security audit artifacts, and I seriously doubt our SDM can sign off 10–15 messy regulated contracts and Odoo chatter histories in under 90 minutes without weeks of cleanup.",
+  "would_change_my_mind": "An audited air-gapped VPC deployment package (with CISO subprocessor/architecture documentation and software-only BYO-GPU pricing) so we can run the 7-day fee-at-risk PoV on our Top 10–15 Odoo contracts strictly inside our in-country UAE/KSA network with zero cross-border data transfer.",
+  "price_too_cheap": 2500,
+  "price_cheap": 5000,
+  "price_expensive": 8500,
+  "price_too_expensive": 12000
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P008",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every other AI service-desk tool fails our APRA CPS 230 and DISP subprocessor questionnaires because of US cloud AI endpoints, whereas deploying Graphlode inside our own air-gapped VPC with zero outbound internet and zero custom Odoo XML views actually passes my gate. Because P1/P2 stays friction-free and P3/P4 scope drift stays in internal SDM chatter for QBR Renewal Credits rather than auto-flagging clients, I will start with the local-PII-scrubbed A$5,000 fee-at-risk PoV and roll into Month 1 once our SDM confirms the recovery.",
+  "objection": "Paying A$8,000/month in hard cash makes me nervous that SDMs will feel pressured to push upfront variations that annoy our best AYCE clients and cause renewal churn instead of banking softer QBR Renewal Credits, and our security team still has to vet the browser overlay against Essential Eight and DISP controls.",
+  "would_change_my_mind": "If the browser overlay required any outbound internet telemetry or the PoV showed ROI only worked by aggressively invoicing mid-contract variations to top AYCE clients, I would walk away.",
+  "price_too_cheap": 2500,
+  "price_cheap": 5000,
+  "price_expensive": 8000,
+  "price_too_expensive": 12000
+}

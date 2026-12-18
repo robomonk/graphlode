@@ -1,0 +1,13 @@
+{
+  "id": "P009",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "The flat-fee sovereign VPC architecture and pre-write SAVEPOINT guardrails directly address our finance team's pushback on per-seat Copilot/Glean renewals and runaway cloud credits, but I cannot approve an uncertified, pre-revenue vendor whose SOC 2 and CREST pen-test are still only planned. Even a 14-day staging diagnostic will not pass our compliance gate without verified audit reports and full dependency clearance on the opt-in sidecars.",
+  "objection": "Deploying a pre-revenue vendor with no completed SOC 2 or independent CREST pen-test inside our VPC—and wiring Singer, MCP, webhook, and CDC sidecars into ERP, finance, and ticketing systems—is an automatic compliance block; while 0% escaped illegal writes on tau-bench is encouraging, 29% unseen task accuracy and zero live production references will not justify a security exception.",
+  "would_change_my_mind": "Completed independent CREST pen-test and SOC 2 evidence, a verifiable hash-pinned SBOM security package covering every opt-in sidecar in addition to the core container, and a reference deployment in a regulated enterprise running the diagnostic on anonymized staging data.",
+  "price_too_cheap": 1500,
+  "price_cheap": 4000,
+  "price_expensive": 8000,
+  "price_too_expensive": 14000
+}

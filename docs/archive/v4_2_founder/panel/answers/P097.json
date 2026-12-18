@@ -1,0 +1,13 @@
+{
+  "id": "P097",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Running air-gapped with network: none, zero endpoint extensions, a CREST pen-test, and a <25-dependency SBOM mapped to CPS 230, DISP, KSA NCA, and NIS2 clears my sovereign security gate, while keeping P1/P2 free of billing friction and routing P3/P4 drift solely to internal SDM chatter protects our VIP AYCE relationships from mid-incident invoice surprises. With 30+ unbilled L3 hours leaking out of Odoo Helpdesk every week, a CISO-vetoable in-VPC historical PoV and a 90-day 3x guarantee tied to recovered variations and intercepted L2/L3 payroll rather than soft MTTR fluff makes A$5,000/month worth approving.",
+  "objection": "Slipping 'SDM pre-bill/QBR audit labor saved' into the 3x ROI guarantee still leaves room for soft time-savings math, and because our ANZ, GCC, and UK/EU practices require isolated in-country residency—with no turnkey OVHcloud GPU enclave offered in UAE or Saudi Arabia—our real monthly outlay once we provision our own local GPU VMs will sit well above the A$5,000 software fee.",
+  "would_change_my_mind": "If isolating client data residency across our ANZ, GCC, and UK/EU practices required buying a separate A$5,000/month subscription for each regional sovereign VPC rather than pooling our managed tenants under one license tier, I would veto the deal.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 8000
+}

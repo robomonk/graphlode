@@ -1,0 +1,13 @@
+{
+  "id": "P042",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 30+ senior L3 hours every week in Odoo Helpdesk to unbilled out-of-scope changes plus days of manual SDM spreadsheet audits, so A$5,000 a month easily pays for itself if it intercepts that leakage natively in chatter without custom Odoo XML views. Having an independent CREST pen-test report, a signed sub-25-dependency SBOM inside a network-none VPC container, and $0 owed if our CISO vetoes the 7-day PoV clears my security bar to move forward.",
+  "objection": "Without a completed SOC 2 Type II certificate today—and with UK FCA explicitly alongside NIS2/DORA for our regulated tenants plus AUD-denominated billing—our financial-services clients will still scrutinize this on third-party ICT registers, and I remain sceptical that parser false positives stay under 5% across years of messy PDF SOWs and informal chatter waivers.",
+  "would_change_my_mind": "If our CISO rejects the CREST pen-test scope or signed SBOM during security review, or if the 7-day historical PoV exceeds a 5% false-positive rate on our real PDF contracts and Odoo chatter.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 10000
+}

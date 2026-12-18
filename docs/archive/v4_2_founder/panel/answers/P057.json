@@ -1,0 +1,13 @@
+{
+  "id": "P057",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "I've had to veto every US-cloud AI tool, custom Odoo XML addon, and browser extension my ops peers brought me while sitting in QBRs unable to defend a 7-10% AYCE uplift with clause-cited proof of absorbed out-of-scope work. Running air-gapped inside our own in-country VPC as a 100% chatter-native workflow—with pre-dispatch engineer clearance checks, a CREST pen-test report, a signed <25-dependency SBOM, and a $0-if-I-veto read-only diagnostic—finally solves both problems without breaking Odoo.sh upgrades or sovereign residency.",
+  "objection": "Before lifting my CISO veto during the 7-day diagnostic, I need proof of how a 'network: none' container bridges to live External-Odoo (especially Odoo.sh) and serves local-VPC links under least-privilege API scoping, full provenance of the embedded model weights, hard per-tenant context isolation so a DISP or banking client's MSA never leaks into another client's chatter, and confirmation that one A$5,000/month license covers separate sovereign VPC deployments across ANZ, UAE/KSA, and UK/EU.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 2000,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

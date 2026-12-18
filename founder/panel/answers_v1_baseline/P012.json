@@ -1,0 +1,13 @@
+{
+  "id": "P012",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "The deterministic SAVEPOINT guardrails speak directly to my fear of LLMs corrupting finance and claims records, but I won't pay A$7,500 upfront and burn IT security cycles wiring a pre-revenue vendor without SOC 2 or a CREST pen-test into our staging VPC. Synthetic retail and airline benchmarks don't prove you can extract clean rules from our messy ERP records, PDF policies, and old email threads.",
+  "objection": "Paying A$7,500 upfront and taking on VPC setup and CPS 230 vendor-risk review before you have independent security certification or proof on real financial exception data puts all the risk and IT effort on us.",
+  "would_change_my_mind": "A no-upfront-fee offline diagnostic on an anonymised export of our real policy PDFs, exception emails, and ERP records, with payment and VPC staging deployment triggered only after it proves clean rule extraction and passes an independent pen-test.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 6000,
+  "price_too_expensive": 9000
+}

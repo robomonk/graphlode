@@ -1,0 +1,13 @@
+{
+  "id": "P016",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "The flat pricing and managed GPU option make sense, but I cannot bring a pre-revenue vendor with no completed SOC 2 or CREST pen-test into a regulated financial services VPC and wire Singer/CDC sidecars into our systems just to run a diagnostic. Citing a 29% airline benchmark instead of regulated claims or credit workflows tells me this is still too early and too IT-heavy for my team.",
+  "objection": "Under APRA CPS 230 and DORA, our CISO and risk committee will reject VPC deployment and sidecar connectors for an uncertified, pre-revenue vendor—and standing up containers across ERP, ticketing, finance, and email sounds like months of internal IT plumbing before I even know whether my ops staff will see exact policy citations and source records inside their existing tools.",
+  "would_change_my_mind": "Completed SOC 2 and CREST pen-test, plus a zero-IT-setup proof on an anonymized export of our own historical claims or credit exceptions showing exact policy citations and source records inside our existing workflow before asking IT to touch our VPC.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 8500,
+  "price_too_expensive": 14000
+}

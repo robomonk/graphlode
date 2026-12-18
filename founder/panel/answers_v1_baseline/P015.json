@@ -1,0 +1,13 @@
+{
+  "id": "P015",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "The flat-fee BYO-VPC architecture is refreshing, but I won't let a pre-revenue vendor with no SOC 2 or CREST pen-test attach sidecars to our ERP, finance, and email stack off an academic tau-bench test showing 29% unseen accuracy. A PostgreSQL SAVEPOINT inside your container doesn't reassure me about real writes hitting our external systems.",
+  "objection": "How '60-second undo' actually works once an approved action writes out through a Singer, MCP, or webhook connector into our live ERP or finance system—a local Postgres SAVEPOINT can't un-post a financial entry or recall a payout, and without SOC 2, a pen-test, or clear failure ownership, my team wears the blast radius if a connector breaks.",
+  "would_change_my_mind": "Show me a completed independent CREST pen-test and let us run the 14-day diagnostic strictly in read-only shadow mode on our own real exception cases, with a clear engineering spec for how external ERP writes are held or compensated inside our existing tools.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 12000
+}

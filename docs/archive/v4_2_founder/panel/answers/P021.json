@@ -1,0 +1,13 @@
+{
+  "id": "P021",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 15-25% of our senior L2 and L3 engineering hours to unbilled firewall, project, and expired-waiver creep inside Odoo AYCE tickets, and my technicians and SDM ignore any tool outside Odoo chatter. Because Graphlode deploys air-gapped in our own ANZ VPC for CPS 230 and DISP compliance and backs the A$5,000/month fee with a fee-at-risk PoV and 90-day 3x guarantee tied strictly to hard variation revenue and intercepted payroll rather than soft MTTR estimates, I would run the pilot.",
+  "objection": "A$60,000 a year feels steep stacked against our existing Odoo subscriptions, and I worry that once we expand past our top 15 contracts into messy legacy SOWs, clients conditioned to free favours will push back on variations—leaving us paying A$5,000 a month for 'intercepted hours' that don't convert into collected variation cash.",
+  "would_change_my_mind": "If the 7-day historical PoV exceeds a 5% false-positive rate on our real Odoo chatter waivers and PDF SOWs, or leans on theoretical reallocated engineering time rather than genuinely billable client variations, I would cancel before Month 1.",
+  "price_too_cheap": 1200,
+  "price_cheap": 2500,
+  "price_expensive": 5000,
+  "price_too_expensive": 7500
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P067",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "We lose real margin to unbilled out-of-scope L2/L3 work in Odoo, and keeping alerts 100% inside internal mail.message chatter with zero custom XML views means my SDM and engineers will actually use it while staying compliant with NIS2 and DORA. Because the 7-day read-only historical diagnostic runs air-gapped in our own VPC with a $0 CISO veto, SDM sign-off on >=3x recovery at <5% false positives, and 90-day month-to-month refund protection, it clears my proof-first bar without annual lock-in.",
+  "objection": "Counting 'SDM pre-bill/QBR audit labor saved' toward the 3x ROI guarantee still looks like soft productivity padding unless I cut headcount, and running local GPU inference in our own VPC—or paying an extra A$1,500/month for the OVHcloud EU enclave while navigating UK FCA residency and AUD currency billing—pushes the true monthly cost above the A$5,000 headline.",
+  "would_change_my_mind": "If the 7-day historical PoV only cleared the 3x hurdle by leaning on SDM audit-hour savings rather than hard billable variation cash and intercepted L2/L3 write-offs, or exceeded a 5% false-positive rate in Odoo chatter.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 8000
+}

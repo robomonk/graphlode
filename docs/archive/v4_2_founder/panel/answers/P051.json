@@ -1,0 +1,13 @@
+{
+  "id": "P051",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We block Odoo IAP OpenAI/Gemini, AWS Bedrock, and technician browser extensions under APRA CPS 230, DISP, and Essential Eight, so an in-country air-gapped VPC container backed by a CREST pen-test, a signed <25-dependency SBOM, and zero-XML mail.message chatter notes is the first scope-and-SLA governance tool that can pass our CISO gate. With $0 owed if our CISO vetoes the 7-day in-VPC PoV, 90-day month-to-month terms, and a 3x refund guarantee tied to hard variation revenue and intercepted out-of-scope L2/L3 payroll rather than soft MTTR estimates, A$5,000 a month clears my benchmark against loaded L2 payroll to run the pilot.",
+  "objection": "Counting verified SDM pre-bill and QBR audit labor saved toward the 3x ROI hurdle risks diluting real recovered variation cash and intercepted L2 payroll with internal time savings, and because we would self-host in our own VPC rather than place regulated client contracts on an external OVHcloud enclave, A$5,000 a month software-only still leaves us funding our own air-gapped GPU VM.",
+  "would_change_my_mind": "I would walk away if our CISO found any gap in the CREST report or VPC isolation wiring to our Odoo instance, or if the 3x guarantee allowed SDM audit time savings rather than hard variation cash and intercepted out-of-scope engineering payroll to do the heavy lifting.",
+  "price_too_cheap": 1200,
+  "price_cheap": 2800,
+  "price_expensive": 5000,
+  "price_too_expensive": 7500
+}

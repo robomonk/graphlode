@@ -1,0 +1,13 @@
+{
+  "id": "P054",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "It is the first External-Odoo AI tool I do not have to block on client DISP, CPS 230, NCA ECC, NESA, or NIS2 subprocessor and endpoint questionnaires—running air-gapped in our own in-country VPC with zero outbound internet, zero technician browser extensions, a third-party CREST pen-test, a signed sub-25-dependency SBOM, and pre-dispatch engineer clearance checks. Because I hold an unconditional $0 CISO veto on the 7-day read-only in-VPC PoV (with a local PII scrubber option) and we owe nothing unless our SDM confirms under a 5% false-positive rate and 3x annualized hard recovery on 90 days of our own data, it clears my bar to proceed.",
+  "objection": "I still seriously doubt a local air-gapped model running without frontier cloud compute can parse our tangled PDF MSAs, layered SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate—and before lifting my CISO veto I will scrutinize how a container claiming 'network: none' bridges to live External-Odoo tickets and serves signed local-VPC links without creating a Tier-0 data-aggregation risk.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3200,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

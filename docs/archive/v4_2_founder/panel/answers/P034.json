@@ -1,0 +1,13 @@
+{
+  "id": "P034",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 30+ unbilled L3 hours a week in Odoo Helpdesk alongside Monday P1/P2 SLA postmortems, and this fits our CPS 230 and DISP air-gapped requirements while keeping P1/P2s free of billing friction and routing P3/P4 scope drift solely to internal SDM chatter with QBR credit options instead of surprising VIP AYCE clients. Having the A$5,000 PoV fee completely at risk on a read-only test against our own historical tickets at under a 5% false-positive rate lets us verify accuracy before anything touches live delivery.",
+  "objection": "Our client MSAs, layered SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter are genuinely messy, so I still worry that if false positives creep above 5% in live operation and a busy SDM approves a flawed variation draft on a VIP AYCE account, we risk triggering renewal churn.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

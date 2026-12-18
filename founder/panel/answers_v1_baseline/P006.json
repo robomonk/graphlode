@@ -1,0 +1,13 @@
+{
+  "id": "P006",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "I like the BYO-VPC architecture, flat-fee pricing, and deterministic PostgreSQL SAVEPOINT guardrails, but I cannot put an uncertified, pre-revenue vendor with only 'planned' SOC 2 and CREST pen-test reports inside our regulated VPC. Even a 14-day staging diagnostic connecting ERP, finance, ticketing, and mailbox feeds via third-party sidecars triggers months of InfoSec and vendor risk review here.",
+  "objection": "Even if the core container has under 25 hash-pinned packages, wiring Singer, MCP, webhook, and CDC sidecars to our ERP, finance, ticketing, and shared mailboxes creates a massive unverified dependency and credential review bottleneck with no completed SOC 2 or CREST pen-test to clear InfoSec—and unless recommendations surface inside existing tools with exact policy citations and source records, my ops staff will ignore them.",
+  "would_change_my_mind": "Completed SOC 2 Type II and an independent CREST pen-test report covering both the core container and every sidecar connector (with full pinned SBOMs), plus a zero-egress offline diagnostic option using exported sample records so we can verify exact policy citations and guardrail accuracy before any live VPC integration.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 8000,
+  "price_too_expensive": 12000
+}

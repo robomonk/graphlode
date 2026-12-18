@@ -1,0 +1,13 @@
+{
+  "id": "P027",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "At A$5,000 a month—roughly half a loaded ANZ L2 engineer—with 90 days month-to-month and zero billing friction on P1/P2 incidents, keeping P3/P4 scope flags strictly inside internal SDM chatter with a QBR goodwill-credit option protects our VIP renewals. Putting the A$5,000 7-day in-VPC historical PoV fee completely at risk until our CISO clears it and our own SDM verifies under a 5% false-positive rate and 3x hard recovery gives me the proof I require before committing.",
+  "objection": "I still doubt a local AI container can reliably parse our messy PDF SOW riders and casual account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate, and if a rushed SDM rubber-stamps even one bad variation draft on an informally waived item, it risks churning a VIP AYCE client.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6000,
+  "price_too_expensive": 8500
+}

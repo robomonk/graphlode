@@ -1,0 +1,96 @@
+{
+ "n": 100,
+ "seed": 767365,
+ "customer": {
+  "business": "Graphlode (Sovereign Air-Gapped External-Odoo MSP Service-Desk SLA, Capacity & AYCE Margin Governance Engine)",
+  "target": "CEOs/Managing Directors, COOs, Service Delivery Directors, and CISOs authorizing MSP operations and security budgets (A$150K-A$800K/yr) at regulated mid-market External-Odoo MSPs, MSSPs, and technical service practices (35-160 managed client tenants, 20-90 engineers, A$5M-A$40M firm revenue) across Australia/NZ, GCC (UAE & Saudi Arabia), and UK/EU",
+  "where": "Australia & New Zealand (Sydney, Melbourne, Brisbane, Perth), GCC (Dubai, Abu Dhabi, Riyadh), and UK & EU (London, Manchester, Frankfurt, Amsterdam)",
+  "age": [
+   33,
+   57
+  ],
+  "segments": [
+   {
+    "name": "ANZ Regulated External-Odoo MSP/MSSP CEO, COO, or Service Delivery Director (APRA CPS 230 / CRS 230.0 / DISP / Essential Eight, 35-150 client tenants, running Odoo Enterprise, Odoo.sh, or self-hosted Odoo)",
+    "share": 0.3,
+    "income": [
+     210000,
+     390000
+    ]
+   },
+   {
+    "name": "GCC (UAE & Saudi Arabia) Regulated External-Odoo MSP/MSSP CEO, COO, or Operations Director (UAE NESA / ADHICS / KSA NCA ECC & PDPL, 40-150 client tenants, running Odoo Helpdesk + Project + Subscriptions)",
+    "share": 0.3,
+    "income": [
+     240000,
+     460000
+    ]
+   },
+   {
+    "name": "UK & EU Regulated External-Odoo MSP / Technical Service Practice COO or Managing Director (NIS2 / DORA / UK FCA, 40-150 client tenants, running Odoo Helpdesk + Timesheets + Subscriptions)",
+    "share": 0.2,
+    "income": [
+     195000,
+     360000
+    ]
+   },
+   {
+    "name": "MSP/MSSP CISO or Head of Sovereign Compliance & Architecture (Co-Approver / Veto Holder on client data residency, DISP/NCA/CPS 230/NIS2 audits, and External-Odoo security across ANZ, GCC, and UK/EU practices)",
+    "share": 0.2,
+    "income": [
+     220000,
+     380000
+    ]
+   }
+  ],
+  "behaviours": [
+   {
+    "name": "Bleeding silent AYCE labor & L3 escalations in Odoo",
+    "share": 0.25,
+    "how": "Sees 15-25% of senior L2/L3 engineering hours lost to out-of-scope firewall, project, or expired-waiver requests inside External-Odoo Helpdesk tickets under fixed-fee AYCE contracts, plus days of manual SDM spreadsheet audits before billing and QBRs."
+   },
+   {
+    "name": "Burned by fragile Odoo upgrades or RPA coding tax",
+    "share": 0.2,
+    "how": "Has suffered broken Odoo x_studio_* or custom XML modules during major Odoo version upgrades, or watched workflow tools like Rewst and n8n demand a dedicated internal programmer to maintain."
+   },
+   {
+    "name": "Sovereign CISO / regulator gatekeeper",
+    "share": 0.2,
+    "how": "Blocks multi-tenant US/global cloud AI tools (including Odoo IAP OpenAI/Gemini, US AWS Bedrock, and untrusted browser extensions) because banking, government, defense, or healthcare clients enforce DISP, APRA CPS 230, KSA NCA ECC, UAE NESA, or NIS2/DORA residency rules."
+   },
+   {
+    "name": "Churn-averse relationship protector",
+    "share": 0.15,
+    "how": "Refuses aggressive automated billing tools that surprise VIP AYCE clients mid-incident and trigger contract churn at renewal."
+   },
+   {
+    "name": "Cost-disciplined BYO-infra operator",
+    "share": 0.1,
+    "how": "Already operates in-country VM/VPC infrastructure and compares every recurring software subscription against hiring another A$110K-A$140K/yr L2 engineer, refusing to pay padded cloud-hosting markups or soft-hour ROI claims."
+   },
+   {
+    "name": "Proof-first hard-dollar ROI sceptic",
+    "share": 0.1,
+    "how": "Refuses long annual software lock-ins unless a short, zero-data-leakage historical diagnostic on their own Odoo tickets and MSAs proves hard dollar recovery and low false positives first."
+   }
+  ],
+  "objections": [
+   "Is A$5,000 a month justified against our existing Odoo subscriptions unless the ROI comes from hard recovered variation cash and intercepted out-of-scope payroll rather than soft productivity estimates?",
+   "Our client MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter are too messy for AI to parse at under a 5% false-positive rate.",
+   "Flagging out-of-scope work automatically could annoy our flagship AYCE clients and hurt annual renewal retention.",
+   "We refuse to install custom Odoo ir.ui.view XML addons that break Odoo.sh upgrades OR push browser extensions onto our engineers' locked-down endpoints.",
+   "Without a completed SOC 2 Type II certificate today, we need an independent CREST pen-test, signed container SBOM, and CISO sign-off before paying a cent.",
+   "Under UAE NESA, KSA NCA ECC/PDPL, or ANZ DISP rules, we cannot export unredacted client MSAs and ticket chatter across borders even for a 7-day diagnostic.",
+   "Our Service Delivery Manager cannot spare weeks cleaning documentation and mapping 80+ contracts before seeing whether this works."
+  ],
+  "habits": [
+   "you start Mondays reviewing P1/P2 SLA breach root causes and why L3 engineers logged 30+ unbilled hours in Odoo Helpdesk on out-of-scope client changes",
+   "you sit in quarterly business reviews (QBRs) trying to defend a 7-10% annual AYCE uplift without clause-cited proof of the free out-of-scope work your team absorbed",
+   "your banking, government, defense, or healthcare clients regularly send subprocessor and endpoint-security questionnaires asking where Odoo ticket text and PDF MSAs are processed",
+   "your dispatch lead, SDM, and technicians live all day inside Odoo ticket queues and internal mail.message chatter notes and ignore separate external portals",
+   "you benchmark every new recurring software line item against loaded L2 engineering payroll and insist on month-to-month proof before an annual commitment"
+  ]
+ },
+ "pitch": "Graphlode — Air-Gapped Service-Desk SLA, Runbook & AYCE Margin Governance Built Natively for Regulated External-Odoo MSPs & MSSPs (Australia/NZ, UAE/Saudi Arabia & UK/EU).\nDeployed as an auditable container inside your own in-country air-gapped VPC (`network: none`, zero outbound internet, zero US cloud AI subprocessors; backed by an independent third-party CREST penetration-test report + signed `<25`-dependency SBOM mapped to APRA CPS 230, DISP, Essential Eight, UAE NESA, KSA NCA ECC/PDPL, and NIS2/DORA), Graphlode cross-checks live External-Odoo tickets, engineer clearances, PDF MSAs/SOWs, and `mail.message` chatter waivers before work is dispatched or written off.\n100% chatter-native operator workflow (zero custom Odoo XML views and zero browser extensions on technician endpoints): on P1/P2 incidents, engineers receive <150ms local runbook and SLA notes with zero client billing friction; on P3/P4 scope drift, your Service Delivery Manager gets clause-cited internal `mail.message` chatter notes with signed local-VPC links (`[Approve Variation Draft]`, `[Log Contractual QBR Credit]`, `[Teach Permanent Rule]`, `[60-Second Undo]`), after a <90-minute Week-1 SDM sign-off on your Top 10–15 highest-burn contracts.\nSoftware-only BYO air-gapped VPC pricing (in AUD/month, month-to-month flexibility for the first 90 days with no annual lock-in): A$5,000/month for 41–150 managed client tenants (A$2,500/month for up to 40 tenants; A$9,500–A$15,000/month for 150+ tenants), with an optional +A$1,500/month Turnkey Dedicated Single-Tenant OVHcloud (Sydney / EU) Warm-GPU Enclave add-on if you prefer zero VM management.\nHard-Recovery 90-Day 3x ROI Guarantee: We guarantee >=3x your 90-day software fees measured strictly on hard auditable recovery — approved upfront client variation revenue, verified out-of-scope L2/L3 engineering hours intercepted prior to write-off (at direct loaded payroll cost or signed renewal uplift), and verified SDM pre-bill/QBR audit labor saved (soft MTTR estimates and paper QBR credits are excluded from the hurdle, while QBR Renewal Goodwill Packs are included free) — or you choose up to a 60-day free extension or a 100% pilot-fee refund and exit.\nOpening offer (capped at 2–3 cohorts/month): Start with a CISO-contingent 7-day read-only 90-day historical PoV Diagnostic run directly inside your own in-country VPC (zero cross-border transfer, or via local PII scrubber) for A$5,000 fee-at-risk — $0 owed if your CISO vetoes, payable only if your SDM confirms >=3x your annualized software fee (e.g., >=A$180,000/yr at the A$5,000/mo tier) in hard billable OOS variations, avoided SLA penalty credits, and SDM audit labor saved at a <5% false-positive rate, and credited 100% against Month 1 (give all four price answers in AUD per month for the ongoing software subscription)."
+}

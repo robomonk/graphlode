@@ -1,0 +1,13 @@
+{
+  "id": "P032",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every quarter I sit in QBRs trying to defend a 7-10% AYCE uplift without clause-cited proof of the out-of-scope work my engineers quietly absorbed, and this is the first ANZ External-Odoo tool that works purely through mail.message chatter with zero custom XML views and zero endpoint browser extensions. Because it runs in-country for APRA CPS 230 and Essential Eight compliance with month-to-month terms and owes $0 if our CISO vetoes the 7-day read-only PoV, putting A$5,000 at risk against Month 1 is a sensible commercial bet.",
+  "objection": "Promising 'zero custom Odoo XML views' does not automatically guarantee zero upgrade fragility—I want proof of how an air-gapped 'network: none' container connects to Odoo.sh or Odoo Enterprise in under 150ms without sneaking in a backend Python module or fragile automated-action hooks that break major Odoo upgrades, and that teaching permanent contract rules won't quietly turn into another Rewst-style maintenance tax.",
+  "would_change_my_mind": "Discovering during the CISO review that hitting <150ms chatter delivery still requires installing a server-side Odoo Python addon or brittle Odoo automation hooks that complicate major Odoo version upgrades.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 10000
+}

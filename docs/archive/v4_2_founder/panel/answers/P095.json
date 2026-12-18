@@ -1,0 +1,13 @@
+{
+  "id": "P095",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every cloud AI plugin for Odoo is blocked on sight for our UAE NESA, ADHICS, and KSA NCA ECC clients, so an air-gapped network:none container with a CREST pen-test, a <25-dependency signed SBOM, and zero technician browser extensions actually clears our sovereign security gate. Backing the A$5,000/month tier with a CISO-contingent PoV and a 90-day 3x refund guarantee tied to hard variation revenue and intercepted L2/L3 out-of-scope payroll—excluding soft MTTR estimates—makes it worth buying to defend our 7-10% annual AYCE renewal uplifts.",
+  "objection": "Your turnkey OVHcloud warm-GPU enclave only sits in Sydney or the EU, which is unusable under UAE NESA/ADHICS and KSA NCA ECC/PDPL residency rules, so we have to provision and pay for our own warm-GPU compute inside sovereign GCC VPCs on top of A$5,000/month—and I still dislike seeing 'SDM pre-bill/QBR audit labor saved' tucked inside the 3x ROI hurdle alongside real collected variation cash.",
+  "would_change_my_mind": "If our single A$5,000/month 41-150 tenant license did not allow us to run separate in-country air-gapped containers across both our UAE and Saudi sovereign VPCs without paying double, I would pass.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3200,
+  "price_expensive": 6500,
+  "price_too_expensive": 8500
+}

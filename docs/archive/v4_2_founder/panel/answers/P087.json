@@ -1,0 +1,13 @@
+{
+  "id": "P087",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "I lose 30+ L3 engineering hours every week to out-of-scope Odoo Helpdesk changes alongside Monday P1/P2 SLA post-mortems, and this tackles both without exposing VIP clients to automated mid-incident billing friction. Running the 7-day read-only PoV inside our own in-country air-gapped VPC with a CISO veto—and keeping P3/P4 flags strictly in internal SDM chatter with a QBR goodwill credit option—clears both our NIS2/DORA data-residency rules and my refusal to ambush AYCE relationships.",
+  "objection": "Flagging historical out-of-scope hours on paper is easier than enforcing them without churn—if our SDM leans heavily on logging QBR goodwill credits to protect sensitive VIP renewals rather than pushing upfront variations, or if an off-chatter promise was missed, I worry whether peaceful L3 interception and SLA avoidance alone will comfortably clear the 3x hard-recovery bar.",
+  "would_change_my_mind": "If the 7-day PoV counts relationship-protected VIP tickets that our SDM would only ever absorb as QBR goodwill toward the A$5,000 fee trigger instead of letting us exclude them.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 9500
+}

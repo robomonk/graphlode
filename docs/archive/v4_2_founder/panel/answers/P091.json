@@ -1,0 +1,13 @@
+{
+  "id": "P091",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "We block cloud AI tools and browser extensions because our UAE and Saudi banking, defense, government, and healthcare clients audit where Odoo ticket text and PDF MSAs are processed under NESA, ADHICS, and KSA NCA ECC/PDPL, and Graphlode runs air-gapped with network: none inside our own in-country VPC backed by a CREST pen-test, a sub-25-dependency SBOM, and zero endpoint extensions. Scoping Week 1 to a 90-minute SDM sign-off on our top 10-15 highest-burn contracts—after a CISO-contingent 7-day read-only PoV that owes nothing unless our SDM confirms 3x hard recovery—answers my concern about burning weeks mapping 80+ contracts before seeing if it works.",
+  "objection": "Your turnkey OVHcloud Sydney/EU GPU enclave is unusable under UAE NESA, ADHICS, and KSA NCA ECC/PDPL residency rules, meaning we have to provision and pay for unstated local GPU hardware inside our own in-country VPC, and I still worry messy legacy PDF MSAs and informal Odoo chatter waivers will need much more than 90 minutes of SDM cleanup to stay under a 5% false-positive rate.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9500
+}

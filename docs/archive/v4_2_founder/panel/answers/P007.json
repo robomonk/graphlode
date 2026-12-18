@@ -1,0 +1,13 @@
+{
+  "id": "P007",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "It clears my two immediate architecture vetoes—zero custom Odoo XML views that break Odoo.sh upgrades and zero browser extensions on locked-down engineer endpoints—while running inside our own in-country VPC with an independent CREST pen-test report and a signed <25-dependency SBOM mapped to CPS 230, DISP, NCA ECC, and NIS2. Because the 7-day read-only in-VPC historical diagnostic costs $0 if I veto as CISO, only bills if our SDM confirms >=3x annualized hard recovery at <5% false positives, and carries no annual lock-in for the first 90 days, it meets my proof-first bar.",
+  "objection": "A container advertised as network: none still needs an API bridge to cross-check live External-Odoo tickets and serve signed local-VPC links in chatter, so I will scrutinize the Odoo service-account blast radius and cross-tenant isolation in the CREST report—and since the turnkey OVHcloud GPU enclave only covers Sydney and EU, keeping UAE and Saudi tenant data in-country under NESA and KSA NCA ECC/PDPL means extra BYO GPU VPC overhead on top of the A$5,000/month fee.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 8500
+}

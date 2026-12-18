@@ -1,0 +1,13 @@
+{
+  "id": "P030",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "It operates purely inside Odoo mail.message chatter where my dispatch lead, SDM, and engineers live all day, without installing custom ir.ui.view XML addons that break Odoo.sh upgrades or pushing browser extensions onto locked-down endpoints. With a CREST pen-test report for our UK/EU NIS2 and DORA posture, a CISO-contingent 7-day read-only PoV, and 90-day month-to-month terms backed by a 3x hard-recovery refund guarantee, I can stop AYCE L2/L3 scope bleed without hiring an internal programmer to babysit RPA workflows.",
+  "objection": "I still want proof of how an air-gapped 'network: none' container bridges cleanly to live Odoo.sh in under 150ms, and confirmation that Graphlode—not my internal team—maintains the external API mappings across Odoo Helpdesk, Timesheets, and Subscriptions when Odoo changes schemas during major version upgrades.",
+  "would_change_my_mind": "If connecting to Odoo.sh or wiring '[Approve Variation Draft]' into our Subscriptions and Timesheets requires custom Odoo modules, brittle middleware scripts my team has to maintain across upgrades, or exceeds the 5% false-positive cap during the 7-day PoV.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10000
+}

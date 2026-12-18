@@ -1,0 +1,13 @@
+{
+  "id": "P011",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "At A$5,000 a month—well under half the loaded payroll of a single L2 engineer—stopping even part of the 15–25% senior L2/L3 hours we lose to out-of-scope AYCE tickets and manual SDM pre-bill audits inside Odoo is an easy payroll benchmark win, especially since it runs air-gapped for APRA CPS 230 and DISP with zero custom Odoo XML views. The 7-day read-only historical PoV, <90-minute SDM sign-off on just our top 10–15 bleeding contracts, and 90-day month-to-month 3x hard-recovery refund guarantee give me proof before committing annually.",
+  "objection": "I still doubt how cleanly it will interpret messy legacy PDF SOWs, expired waivers, and informal variation history across all 80+ client contracts once we move beyond the top 10–15 accounts without pulling my Service Delivery Manager into weeks of contract cleanup.",
+  "would_change_my_mind": "If the 7-day historical diagnostic exceeds the 5% false-positive hurdle on our existing PDF MSAs and SOWs or requires my SDM to spend days normalizing contracts upfront before generating reliable scope-drift flags, I would walk away.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10500
+}

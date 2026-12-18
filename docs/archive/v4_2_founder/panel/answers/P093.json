@@ -1,0 +1,13 @@
+{
+  "id": "P093",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "A chatter-native container inside our own in-country VPC—with zero custom Odoo ir.ui.view XML addons to break Odoo.sh upgrades, zero endpoint browser extensions, a CREST pentest report, and a signed <25-dependency SBOM—actually clears my DISP, CPS 230, NCA, and NIS2 gates. At A$5,000/month software-only on our BYO infrastructure (roughly half an L2 engineer's salary with no padded hosting markup and a $0-owed CISO-veto PoV), intercepting 30+ unbilled L3 out-of-scope hours and P1/P2 SLA or clearance slips before dispatch makes hard financial sense.",
+  "objection": "I still want proof of how a container described as 'network: none' bridges to live External-Odoo APIs and serves signed local-VPC links without requiring an over-scoped Odoo API key, whether one A$5,000/month BYO-VPC subscription covers isolated regional deployments across our ANZ, GCC, and UK/EU jurisdictions once we add our own warm-GPU compute, and that 'SDM audit labor saved' won't be used to pad the 3x PoV hurdle.",
+  "would_change_my_mind": "I would veto the PoV and walk away if satisfying ANZ, GCC, and UK/EU data residency required paying separate A$5,000/month licences per regional VPC or granting broad External-Odoo admin credentials outside our VPC controls.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 8500
+}

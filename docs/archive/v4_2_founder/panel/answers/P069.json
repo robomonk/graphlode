@@ -1,0 +1,13 @@
+{
+  "id": "P069",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Losing 30+ L3 engineering hours every week to unbilled out-of-scope changes while reviewing P1/P2 SLA breaches every Monday is unsustainable, and Graphlode addresses both inside our in-country air-gapped VPC without putting automated billing friction in front of clients. Keeping P1/P2 incidents strictly on sub-150ms runbooks while routing P3/P4 scope drift privately to our SDMs—with one-click QBR goodwill credits alongside variation drafts and a read-only PoV start—lets us stop silent write-offs without surprising flagship AYCE accounts.",
+  "objection": "I still worry that cross-checking P3/P4 tickets before work is dispatched could delay pickup for flagship VIP clients when an SDM is tied up in meetings, or tempt an SDM to send upfront variations instead of logging QBR goodwill credits just to clear the 3x hard-recovery hurdle.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

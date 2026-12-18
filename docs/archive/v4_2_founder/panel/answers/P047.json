@@ -1,0 +1,13 @@
+{
+  "id": "P047",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Running both the 7-day diagnostic and the live container inside our own in-country VPC with zero cross-border transfer, CREST pen-test backing for CPS 230 and DISP, and zero custom Odoo XML views clears the exact compliance and upgrade-fragility traps that usually make me kill vendor pitches. At A$5,000 a month—roughly half a loaded ANZ L2 engineer—with a $0 CISO veto, the PoV credited to Month 1, and 90 days month-to-month under a 3x hard-recovery guarantee, I get auditable proof on leaked AYCE variations before any annual commitment.",
+  "objection": "Bridging a network: none container to live External-Odoo tickets at under 150ms while footing either BYO GPU compute or the extra A$1,500/month Sydney GPU enclave pushes our true monthly burn toward A$6,500, and I still worry our engineers will end up babysitting API connectors when major Odoo upgrades alter underlying helpdesk or contract models.",
+  "would_change_my_mind": "If our CISO found any outbound telemetry leaving our ANZ VPC or any host-side Odoo dependency that breaks during major Odoo version upgrades, I would veto it immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

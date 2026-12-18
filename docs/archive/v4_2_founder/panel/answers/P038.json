@@ -1,0 +1,13 @@
+{
+  "id": "P038",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 15-25% of our senior L2/L3 engineering hours to out-of-scope AYCE requests in Odoo Helpdesk and burn days on manual SDM spreadsheet audits, while our banking, defense, and healthcare clients under UAE NESA, ADHICS, and KSA NCA ECC/PDPL strictly forbid cloud AI subprocessors or endpoint browser extensions. Running an air-gapped container inside our own in-country VPC that proves >=3x hard recovery in a 7-day read-only historical PoV—and only asks for under 90 minutes of Week-1 SDM sign-off on our top 10-15 highest-burn contracts—lets me plug that margin leak without pulling my SDM into weeks of mapping 80+ contracts first.",
+  "objection": "I still worry whether messy legacy PDF MSAs, Project and Subscriptions boundaries, and years of informal Odoo chatter waivers across 80+ clients will truly stay under a 5% false-positive rate beyond the top 10-15 contracts without dragging my SDM into weeks of cleanup—plus our own infra team must host and maintain in-country GPU VMs in the UAE and Saudi Arabia since the turnkey OVHcloud enclave is only in Sydney or the EU.",
+  "would_change_my_mind": "If the 7-day historical PoV requires days of upfront SDM contract cleanup to stay under a 5% false-positive rate, or if our CISO finds any outbound network dependency during review, I would walk away.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 10000
+}

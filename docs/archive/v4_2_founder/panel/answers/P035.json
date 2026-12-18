@@ -1,0 +1,13 @@
+{
+  "id": "P035",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Running network:none inside our own in-country VPC—even for the CISO-contingent 7-day read-only diagnostic—with zero technician browser extensions and a CREST-tested <25-dependency SBOM lets us govern External-Odoo SLAs and PDF MSAs without crossing borders or adding subprocessors to banking and defense questionnaires. Just as importantly, keeping P1/P2 incidents completely free of billing friction while routing P3/P4 scope drift solely as internal SDM chatter notes with QBR credit logging and 60-second undo protects our VIP AYCE relationships from surprise mid-incident invoices.",
+  "objection": "Because paper QBR credits are excluded from the 90-day 3x hard-recovery hurdle, I will need strict internal guardrails so SDMs do not push variation drafts onto sensitive VIP AYCE clients instead of logging goodwill credits, and our infrastructure team still has to host GPU compute inside our own UK/EU VPC since the OVHcloud EU enclave add-on would introduce a subprocessor and does not cover UK-only FCA or defense residency.",
+  "would_change_my_mind": "If the 7-day in-VPC diagnostic misread informal mail.message chatter waivers above a 5% false-positive rate or failed our CISO's NIS2, DORA, and UK FCA container review, I would veto the purchase.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

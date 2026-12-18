@@ -1,0 +1,13 @@
+{
+  "id": "P064",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Unbilled L2/L3 scope drift buried in Odoo chatter costs us real margin, and keeping everything inside mail.message while scoping Week 1 to our top 10-15 highest-burn contracts means my SDM and engineers won't ignore an external portal or stall out mapping 80+ agreements. With an air-gapped in-country VPC container mapped to APRA CPS 230, DISP, and Essential Eight, month-to-month terms for 90 days, and a 7-day historical PoV we only pay for if our CISO signs off and my SDM verifies 3x hard-dollar recovery at under 5% false positives, it clears my bar to start.",
+  "objection": "Even across just our top 10-15 highest-burn clients, real entitlements sit across aged PDF MSAs, bolt-on SOWs, and ad-hoc chatter waivers, so I still doubt an air-gapped model stays under a 5% false-positive rate without my SDM spending much more than 90 minutes tracking down clean contract packs and adjudicating edge cases.",
+  "would_change_my_mind": "If preparing contracts for the 7-day historical PoV turns into days of manual SDM cleanup, or if connecting the air-gapped container to our Odoo instance requires outbound VPC egress or an annual lock-in, I would walk immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

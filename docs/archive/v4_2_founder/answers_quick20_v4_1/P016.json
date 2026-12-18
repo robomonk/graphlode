@@ -1,0 +1,13 @@
+{
+  "id": "P016",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "price",
+  "reason": "A$8,000 a month (A$96K a year) is too steep for scope and SLA governance when Gradient is US$498/mo and Thread or Pia run A$4.5K–A$6K/mo. Worse, we are a pure-play HaloPSA shop and your native HaloPSA onboarding doesn't even open until Q2 2027, so I'm not putting A$5,000 at risk on a PoV where A$100K/yr in paper recovery barely covers your A$96K/yr fee.",
+  "objection": "Your A$100K/yr PoV threshold and 3x ROI guarantee pad the math with soft MTTR capacity hours and uncollected QBR renewal credits instead of banked variation cash, all for an Odoo-live product that hasn't proven native HaloPSA ticket-chatter performance in production yet.",
+  "would_change_my_mind": "A production-live native HaloPSA integration priced around A$5,000/month for 50–150 tenants, with the PoV fee and ROI guarantee tied strictly to realized variation revenue rather than soft capacity hours.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 5500,
+  "price_too_expensive": 7500
+}

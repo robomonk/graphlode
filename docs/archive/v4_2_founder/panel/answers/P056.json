@@ -1,0 +1,13 @@
+{
+  "id": "P056",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "At A$5,000 a month—roughly half the loaded payroll of one UK/EU L2 engineer—with 90 days month-to-month and an air-gapped container that posts only internal SDM chatter notes with zero P1/P2 billing friction, this won't surprise VIP AYCE clients mid-incident or trigger renewal churn. Putting the A$5,000 PoV fee completely at risk until our CISO clears it and my SDM confirms under a 5% false-positive rate on 90 days of our actual Odoo history gives me the proof I require before committing.",
+  "objection": "I still doubt any AI can cleanly reconcile our messy PDF MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate without creating triage noise for my SDM, and for our UK FCA clients we will likely have to host and manage the warm-GPU VM inside our own UK VPC since the turnkey OVHcloud enclave is only listed for Sydney and the EU.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

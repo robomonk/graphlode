@@ -1,0 +1,13 @@
+{
+  "id": "P023",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "I block almost every AI tool our ops leads pitch because of US cloud subprocessors and endpoint browser extensions, so an air-gapped in-country container with zero outbound internet, zero technician extensions, a third-party CREST pen-test, and a <25-dependency signed SBOM actually survives our DISP, CPS 230, NCA ECC, NESA, and NIS2 client questionnaires while catching engineer-clearance mismatches before dispatch. Because the 7-day read-only in-VPC diagnostic costs $0 if I exercise my CISO veto or if false positives reach 5%, and credits 100% toward Month 1 with no annual lock-in, we can validate it on real tickets without compliance or budget exposure.",
+  "objection": "I still doubt a local air-gapped model can accurately reconcile messy PDF MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate beyond the initial 10–15 calibrated contracts, and I want to verify in the CREST report how a network:none container interfaces with live External-Odoo plus what in-country GPU compute we must self-host for GCC practices outside the Sydney/EU OVHcloud option.",
+  "would_change_my_mind": "I would flip to an immediate veto if the CREST report or SBOM exposed any outbound network path or hidden subprocessor, or if false positives on informal mail.message waivers hit 5% or higher during the 7-day historical PoV.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 10000
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P014",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We bleed 30+ unbilled L3 engineering hours in Odoo Helpdesk on out-of-scope changes alongside P1/P2 SLA risk, and until now I have blocked every AI tool because US cloud subprocessors and browser extensions breach our APRA CPS 230, DISP, and Essential Eight rules. An air-gapped container in our own Australian VPC with a CREST pen-test, a <25-dependency SBOM, a $0-on-CISO-veto 7-day historical PoV, and a <90-minute setup on just our Top 10–15 burn contracts makes A$5,000/month commercially sound.",
+  "objection": "I still doubt an air-gapped model will hit <5% false positives across messy PDF MSAs, SOW amendments, and side-channel client waivers missing from Odoo chatter without dragging our SDM into days of cleanup, and my security team will scrutinize how a 'network: none' container polls live Odoo at <150ms plus what BYO GPU compute adds inside our own VPC since DISP and CPS 230 rule out putting client data on OVHcloud.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 10000
+}

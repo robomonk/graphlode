@@ -1,0 +1,13 @@
+{
+  "id": "P058",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Operating 100% through standard mail.message chatter with zero custom Odoo XML views or endpoint extensions means this won't break on our next major Odoo upgrade or demand a dedicated programmer like Rewst or n8n, while the air-gapped CREST-tested container fits our APRA CPS 230 and DISP obligations. At A$5,000 a month—roughly half a loaded L2 engineer—the CISO-contingent 7-day read-only PoV and 90-day month-to-month 3x hard-recovery refund guarantee give me the hard variation and payroll-interception proof I require before any annual commitment.",
+  "objection": "Counting SDM audit labor saved and intercepted L2/L3 hours at loaded payroll alongside approved variation cash could satisfy the 3x ROI hurdle on paper without adding enough collected revenue, and needing either our own VPC GPU compute or the +A$1,500/month Sydney OVHcloud enclave pushes the real monthly burn toward A$6,500 right before month-to-month flexibility ends at Day 90.",
+  "would_change_my_mind": "If the 7-day historical PoV hit the 3x threshold mostly through estimated SDM admin time rather than hard billable out-of-scope variations, or if post-90-day terms forced an annual lock-in without an exit clause for major Odoo version upgrades.",
+  "price_too_cheap": 1200,
+  "price_cheap": 3000,
+  "price_expensive": 5000,
+  "price_too_expensive": 7500
+}

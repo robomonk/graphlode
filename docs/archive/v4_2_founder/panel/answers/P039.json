@@ -1,0 +1,13 @@
+{
+  "id": "P039",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "At A$5,000/month software-only inside our own in-country VPC—roughly half the cost of hiring another A$110K–A$140K/yr L2 engineer with zero cloud-hosting markup—a 100% Odoo mail.message chatter workflow with zero custom XML views is the first AYCE margin tool my SDM and technicians won't ignore. Because the 7-day read-only PoV runs air-gapped with a CREST pen-test and owes $0 unless our CISO clears it and my own SDM confirms >=3x annualized recovery at under a 5% false-positive rate, starting month-to-month is a disciplined bet.",
+  "objection": "A 90-day historical scan could still miss older informal account-manager waivers buried in legacy mail.message chatter or messy SOW riders once live P3/P4 tickets flow, and I won't let 'SDM audit labor saved' or unbilled intercepted hours valued at payroll cost pad the 3x hurdle unless they produce paid variations or defer an actual L2 hire—especially once I factor in our own BYO-VPC GPU VM compute cost.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 6000,
+  "price_too_expensive": 8000
+}

@@ -1,81 +1,83 @@
-# Unit economics: Graphlode v4.2 (Huginn Pty Ltd — Sovereign Air-Gapped MSP SLA, Runbook & AYCE Margin Brain)
+# Unit economics: Graphlode v5.0 (Huginn Pty Ltd — Sovereign Executable Company Brain Platform)
 
-## CFO's Note (Bottom-Up Audit Summary)
+## CFO's Note (Bottom-Up Audit & Panel Ramp Sanity Check)
 
-* **Unit Convention & Tax Basis:** In [numbers.json](file:///home/ubuntu/graphlode/founder/numbers.json), `days_per_month` is set to `1` and `unit` is `"active MSP subscription-month"`, so `"active MSP subscription-months a day"` in `unit_economics.py`'s output table equals **exact active paying MSP subscriptions billed each month**. All figures are in **AUD before tax** (`+10%` AU GST, `+5%` UAE VAT, `+15%` KSA VAT, or `+20%` UK VAT added on customer invoices as applicable). Every input is documented in [cfo-sources.md](file:///home/ubuntu/graphlode/founder/cfo-sources.md).
-* **The Margin (`76.5%` Fully-Loaded Contribution; `91.2%` Pure Software+Infra Gross Margin; `42.6%` Net Operating Margin at Plan):**
-  * Each active MSP subscription-month earns **A\$5,700.00** blended ARPU (`A\$5,175.00` weighted software base across `20%` Tier 1 `A\$2,500`, `65%` Tier 2 `A\$5,000`, and `15%` Tier 3 `A\$9,500`, plus `35%` attach of the `+A\$1,500.00/mo` Turnkey Dedicated OVHcloud Warm-GPU Enclave add-on).
-  * After **A\$1,342.00** in stressed variable costs—weighted sovereign infra (`A\$221.70`, reflecting `A\$600/mo` OVH Sydney/EU warm-`L4` GPU + VPS COGS on hosted enclaves vs. `A\$18/mo` on BYO air-gapped VPCs), burst `L40S` PoV/QLoRA compute (`A\$28.30`), **stressed `18-hr × 1.35 PoV ratio` dirty-MSA/`x_studio_*` onboarding + `3 hrs/mo` support at `A\$145/hr` (`A\$630.75`)**, a **stressed `15%` 90-day guarantee reserve (`A\$85.00`)**, and **`15%` Odoo/Halo partner co-sell commissions on `40%` of deals + payment fees (`A\$376.25`)**—each customer leaves **A\$4,358.00/month (`76.5%`)** to cover fixed overhead.
-  * **Deployment Split Check:** A pure **Tier-2 BYO Air-Gapped VPC customer (`A\$5,000/mo`, `A\$18/mo` infra COGS)** contributes **A\$3,861.70/mo (`77.2%`)**; a **Tier-2 Hosted OVH Warm-GPU Enclave customer (`A\$6,500/mo`, `A\$600/mo` infra COGS)** contributes **A\$4,779.70/mo (`73.5%`, generating `+A\$900/mo` gross profit on the `+A\$1,500/mo` infra add-on)**.
-  * Against **A\$27,000/mo** fixed overhead, **operating break-even is `6.20` $\rightarrow$ `7` active MSPs** (reached in **Month 7**), expanding to a **`43%` (`42.6%`) net operating profit margin** (`A\$34,012/mo` net profit) at the Month-12 exit rate of **`14` active MSPs** (`A\$79,800/mo` MRR / `A\$957,600` exit ARR).
-* **The Line to Watch (Cold Customer `#3–#14` Ramp Velocity):**
-  * The single assumption that moves Year-1 cash and profit most is **monthly customer ramp (`ramp_per_day`)**. In `unit_economics.py`'s sensitivity table below, a **`Volume -20%` shock** (`11.2` exit MSPs instead of `14`) swings Year-1 operating profit by **`-A\$74,086`** (from `+A\$46,430` to `-A\$27,656`), whereas **`Unit costs +15%`** still leaves **`+A\$29,320`** Year-1 operating profit (`39%` plan margin, break-even unchanged at `7` MSPs). Keeping PoV conversion tight via the Zero-GPU Disconnected Staging-Box PoV (`<4-hr` ingest, `<90-min` Top-15 ruleset sign-off) and activating Phase-1B `adapter_halopsa` in Month 6–7 protects the ramp.
-* **Cash Needed, Startup Payback & Cold CAC (`A\$112,124` Peak Cash Requirement):**
-  * Including **A\$46,000** in upfront pre-launch capital (`A\$18,500` third-party CREST pen-test, `A\$16,000` SOC 2 readiness + auditor deposit, `A\$5,200` B2B MSA/DPAs/ASIC, `A\$3,500` ABM dataset, `A\$2,800` Sprint 1–3 OVH GPU build), cumulative cash troughs in **Month 6 at `-A\$112,124`**—the exact working capital needed before Graphlode pays for itself—and **earns back 100% of the `A\$46,000` startup spend inside Year 1 (`Month 12`, `+A\$430` cumulative)**.
-  * **Cold Customer `#3–#14` CAC:** Fully-loaded Cold CAC (combining `A\$78,000/yr` fixed GTM, Year-1 partner commissions, and non-converted PoV labor across `12` net cold wins after warm Partners `#1–#2`) is **`A\$11,930` per landed MSP** (`A\$6,500` direct cash GTM ex-commission), paying back in **`2.7 months`** of contribution.
-* **Three Quantified Ways to Improve Margin & Cash (Tested via `unit_economics.py`):**
-  1. **Standardize Dirty-MSA OCR & `adapter_halopsa` Onboarding (`-40%` on onboarding/support labor line, from `A\$630.75` $\rightarrow$ `A\$378.45/mo`):** Lifts unit contribution to **`A\$4,610.30/mo` (`80.9%`)**, raises net margin at `14` MSPs from `42.6%` $\rightarrow$ **`47.0%`**, lowers break-even to **`5.86` (`6`) MSPs**, and increases Year-1 operating profit by **`+A\$21,446` (`A\$67,876`)**.
-  2. **Lift Optional `+A\$1,500/mo` Turnkey OVH Warm-GPU Enclave Attach from `35%` $\rightarrow$ `55%` across ANZ & UK/EU (`ARPU` `A\$5,700` $\rightarrow$ `A\$6,000/mo`; weighted infra COGS `A\$221.70` $\rightarrow$ `A\$338.10/mo`):** Raises unit contribution by `+A\$183.60/mo` to **`A\$4,541.60/mo`**, lowers break-even to **`5.95` (`6`) MSPs**, cuts peak cash needed to **`A\$108,334`**, and lifts Year-1 operating profit by **`+A\$15,606` (`A\$62,036`)**.
-  3. **Accelerate Phase-1B HaloPSA UK/ANZ Partner Co-Sell (`Volume +20%` $\rightarrow$ `16.8` exit MSPs within the `2–3` PoVs/mo capacity cap):** Lifts net operating margin at plan from `42.6%` $\rightarrow$ **`48.3%`**, pulls full startup payback forward to **Month 11**, cuts peak cash needed by **`-A\$14,798` (`A\$97,326`)**, and more than doubles Year-1 operating profit to **`A\$120,516` (`+A\$74,086`)**.
+* **Unit Convention & Tax Basis:** In [numbers.json](file:///home/ubuntu/graphlode/founder/numbers.json), `days_per_month = 1` and `unit = "active enterprise subscription-month"`, so every `"a day"` figure in `unit_economics.py` below equals **active paying enterprise subscriptions billed per month**. All amounts are in **AUD before tax** (`+10%` AU GST, `+5%` UAE VAT, `+15%` KSA VAT, or `+20%` UK VAT added on customer invoices). Every input traces to [cfo-sources.md](file:///home/ubuntu/graphlode/founder/cfo-sources.md).
+* **The Margin (`72.8%` Contribution; `47.6%` Net Operating Margin at Plan):**
+  * Each active enterprise subscription-month averages **A\$6,525.00** blended ARPU (`A\$5,450` weighted core software across `15%` `A\$3.5K` / `70%` `A\$5K` / `15%` `A\$9.5K`, plus `30%` attach of `+A\$1,500/mo` OVH GPU enclave and `25%` attach of `A\$7,500/qtr` [`A\$2,500/mo` eq.] Quarterly Model Evolution).
+  * After **A\$1,776.50** in stressed variable costs (infra `A\$192.60`, quarterly replay/sign-off `A\$265.00`, stressed `24-hr × 1.50` diagnostic onboarding + `3.5 hr/mo` support `A\$825.00`, `15%` guarantee reserve `A\$162.50`, partner co-sell + FX `A\$331.40`), each account contributes **A\$4,748.50/month (`72.8%`)**.
+  * Against **A\$23,000/month** lean fixed overhead, **operating break-even is `4.84 → 5` active enterprises** (reached in Month 7), scaling to **`48%` (`47.6%`) net operating margin** at `14` accounts (`A\$91,350/mo` MRR / `A\$1.10M` exit ARR).
+* **The Line to Watch & Critical Ramp Sanity Check (`Volume -20%` Swings Year 1 Negative; Panel Returned `0%` Cold Buy Rate):**
+  * **Monthly ramp (`ramp_per_day`)** moves profit more than any other input: a `Volume -20%` shock swings Year-1 operating profit by **`-A\$64,580`** (`+A\$46,898 → -A\$17,682`), whereas `Unit costs +15%` still leaves `+A\$28,778` operating profit.
+  * **Brutally Honest Panel Sanity Check:** Our 20-buyer cold consumer panel ([results.md](file:///home/ubuntu/graphlode/founder/panel/results.md)) returned **`0 buy · 20 pass (0%)`** — every buyer passed on `trust` because regulated enterprises will not be cold "Customer Zero" without completed SOC 2 + CREST reports and `1–2` live references. **Therefore, the `[0, 0, 1, 2, 3, 4, 6, 7, 9, 10, 12, 14]` ramp ONLY holds if Months 1–2 complete Phase 1B + CREST + SOC 2 Type I and close `1–2` Founding Design Partners via warm founder/network doors at `A\$0` upfront fee.** Without that cold-start bridge, Month-3–6 revenue drops toward `A\$0`.
+* **Cash Needed & Startup Payback Flag (`A\$139,015` Peak Cash; Payback Misses Month 12 by `-A\$1,602`):**
+  * With `A\$48,500` startup capital (`A\$18.5K` CREST pen-test, `A\$16K` SOC 2 Type I, `A\$6K` legal/IP, `A\$4.5K` ABM/demo, `A\$3.5K` Phase 1B GPU/build) and `0` paying customers in Months 1–2, cumulative cash troughs at **`-A\$139,015` in Month 6**.
+  * Year-1 operating profit (`+A\$46,898`) misses full startup payback in Month 12 by **`-A\$1,602`** (recovering in **Month 13**). Note also that pure Core at `A\$5,000/mo` with `0%` tier/upsell blend loses `-A\$56,802` in Year 1 (`--price 5000`), confirming that either the `A\$6,000/mo` price test, multi-department tiers, or Slow-Loop attach is financially required.
+* **Three Quantified Ways to Improve Margin & Pull Payback Inside Year 1 (Verified via `unit_economics.py`):**
+  1. **Automate Phase 1B Ingestion & First-Party Connectors (`-40%` on onboarding/support labor, `A\$825 → A\$495/mo`):** Lifts contribution to **`A\$5,078.50/mo` (`77.8%`)**, raises plan margin `47.6% → 52.7%`, cuts break-even to **`4.53` (`5`) accounts**, lifts Year-1 operating profit by **`+A\$22,440` (`A\$69,338`)**, pulls full startup payback to **Month 12 (`+A\$20,838` net)**, and lowers cash needed to `A\$135,715`.
+  2. **Validate Core Anchor at `A\$6,000/mo` (`+A\$700` blended ARPU → `A\$7,225/mo`, well below the `A\$9,982.50` re-test `PME`):** Lifts contribution to **`A\$5,448.50/mo` (`75.4%`)**, raises plan margin to **`52.7%`**, drops break-even to **`4.22` (`5`) accounts**, doubles Year-1 operating profit to **`A\$94,498` (`+A\$47,600`)**, achieves **Month-12 payback (`+A\$45,998` net)**, and cuts peak cash needed to `A\$132,015`.
+  3. **Lift Post-Day-90 Quarterly Model Evolution Attach from `25% → 50%` (`ARPU A\$7,150/mo`, variable `A\$1,866.50/mo`):** Lifts contribution to **`A\$5,283.50/mo` (`73.9%`)**, raises plan margin to **`50.9%`**, lifts Year-1 operating profit by **`+A\$36,380` (`A\$83,278`)**, pulls startup payback to **Month 12 (`+A\$34,778` net)**, and trims peak cash needed to `A\$133,665`.
 * **Verification Against `founder/board.md` Financial Conditions:**
-  * *Warm-GPU compute & BYO-VPC margin clarity:* Met—BYO-VPC (`A\$18/mo` COGS) and `+A\$1,500/mo` OVH warm-GPU enclave (`A\$600/mo` COGS) are priced and costed transparently with zero negative-margin leakage.
-  * *Capped guarantee exposure:* Met—soft MTTR and paper QBR credits are removed from the hurdle, uncapped free extensions are replaced by a `60-day` extension or `100%` pilot refund cap, and even a stressed `15%` claim rate costs only `A\$85/mo` (`1.5%` of ARPU).
-  * *Stressed dirty-MSA / custom-schema onboarding & Pre-SOC-2 CISO assurance budgeted:* Met—`18 hrs × 1.35` PoV labor (`A\$145/hr`), `A\$18,500` CREST pen-test, `A\$16,000` SOC 2 kickoff, and `A\$3,400/mo` ongoing SOC 2 + `A\$10M` PI/Cyber insurance are all fully funded inside Year-1 payback.
-* *Disclaimer:* This model is operational unit-economics analysis, not financial, tax, or legal advice. Have a qualified Australian accountant review Huginn Pty Ltd's GST/VAT treatment, R&D Tax Incentive eligibility, contractor/payroll structure, and cross-border withholding rules before moving funds.
+  * *Cold CAC & unit economics modeled:* Met (`A\$7,943` fully-loaded cold CAC, `1.7-month` contribution payback once trust gate clears).
+  * *SOC 2 & CREST capital funded:* Met (`A\$34,500` inside `A\$48,500` startup + `A\$3,400/mo` ongoing observation & `A\$10M` Cyber/PI cover), **provided the founder has `>= A\$145K–A\$165K` runway (or YC/pre-seed funding) before committing fixed burn**.
+  * *Not yet met:* Startup payback (`Month 13`) and real-world cold demand (`0/20` panel pass until certifications + `1–2` warm references exist).
+* *Disclaimer:* This model is operational unit-economics projection, not financial, tax, or legal advice. Have a qualified Australian accountant review Huginn Pty Ltd's GST/VAT treatment, R&D Tax Incentive eligibility, contractor/payroll structure, and tax obligations before committing capital.
 
 ---
 
 Every number below comes from the input file. Nothing is looked up or guessed.
 
-## One active MSP subscription-month
+## One active enterprise subscription-month
 
-| line | per active MSP subscription-month |
+| line | per active enterprise subscription-month |
 | --- | ---: |
-| Price | \$5,700.00 |
-| Weighted sovereign infra COGS (35% OVH warm-L4 GPU + VPS enclave @ A\$600/mo; 65% BYO-VPC artifact registry @ A\$18/mo) | -\$221.70 |
-| Burst PoV 90-day replay & quarterly Stage-B QLoRA distillation GPU compute (OVH L40S amortized) | -\$28.30 |
-| Stressed dirty-MSA / x_studio_* onboarding (18 hrs x 1.35 PoV ratio @ A\$145/hr over 18m) + 3 hrs/mo support | -\$630.75 |
-| 90-Day 3x Hard-Recovery Guarantee reserve (stressed 15% claim rate across 60-day extension / 100% pilot refund) | -\$85.00 |
-| Odoo / Halo partner co-sell referral share (15% on 40% partner-sourced deals) + B2B payment/FX fees | -\$376.25 |
-| **Contribution** (what each active MSP subscription-month leaves to pay the fixed costs) | **\$4,358.00** (76%) |
+| Price | \$6,525.00 |
+| Weighted sovereign infra COGS (30% OVH warm-L4 GPU + VPS enclave @ A\$600/mo; 70% BYO-VPC artifact registry @ A\$18/mo) | -\$192.60 |
+| Quarterly Model Evolution replay compute & engineer sign-off (25% attach @ A\$360/mo) + core replay CI amortization (A\$175/mo) | -\$265.00 |
+| Stressed 14-day diagnostic & onboarding labor (24 hrs x 1.50 ratio @ A\$150/hr over 18m) + 3.5 hrs/mo connector/rule support | -\$825.00 |
+| Risk-reversed diagnostic & 90-day guarantee reserve (stressed 15% claim rate amortized over 18m) | -\$162.50 |
+| ERP/SI co-sell referral commission (15% on 30% partner-sourced deals) + B2B payment/FX fees | -\$331.40 |
+| **Contribution** (what each active enterprise subscription-month leaves to pay the fixed costs) | **\$4,748.50** (73%) |
 
 ## The margin that matters
 
-Fixed costs: \$27,000 a month (Founder living draw (A\$9.5K/mo) + fractional implementation/adapter engineering capacity (A\$5.0K/mo) \$14,500, Cold Customer #3-#100 outbound GTM, ABM datasets & regional MSP/Odoo partner events (ANZ, GCC, UK/EU) \$6,500, SOC 2 Type II continuous audit observation, annual CREST re-test amortization & A\$10M Cyber/Tech PI insurance \$3,400, Central Stage-A OVHcloud R&D Foundry (private vRack core + synthetic chaos / CI regression GPUs) \$1,600, Corporate accounting, tax, legal & ASIC compliance (Huginn Pty Ltd) \$1,000).
+Fixed costs: \$23,000 a month (Founder living draw (A\$8.5K/mo) + H2-averaged fractional ingestion/connector engineering (A\$3.0K/mo) \$11,500, Cold regulated enterprise outbound GTM, ABM data, CISO/COO briefings & benchmark distribution \$5,500, SOC 2 Type II continuous audit observation, annual CREST re-test amortization & A\$10M Cyber/Tech PI insurance \$3,400, Central R&D Foundry OVHcloud infrastructure (L4/H100 burst evals, CI/CD, SBOM signing) \$1,600, Corporate accounting, tax, legal & ASIC compliance (Huginn Pty Ltd) \$1,000).
 
-- **Break-even: 7 active MSP subscription-months a day.** Below that you lose money every month.
-- **Profit margin at your plan** (14 a day): **43%** of every sale, after every cost.
-- Capacity: 30 a day.
+- **Break-even: 5 active enterprise subscription-months a day.** Below that you lose money every month.
+- **Profit margin at your plan** (14 a day): **48%** of every sale, after every cost.
+- Capacity: 25 a day.
 
 ## Year 1, month by month
 
-| month | active MSP subscription-months a day | revenue | profit | cumulative (after \$46,000 startup) |
+| month | active enterprise subscription-months a day | revenue | profit | cumulative (after \$48,500 startup) |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 2 | \$11,400 | -\$18,284 | -\$64,284 |
-| 2 | 2 | \$11,400 | -\$18,284 | -\$82,568 |
-| 3 | 3 | \$17,100 | -\$13,926 | -\$96,494 |
-| 4 | 4 | \$22,800 | -\$9,568 | -\$106,062 |
-| 5 | 5 | \$28,500 | -\$5,210 | -\$111,272 |
-| 6 | 6 | \$34,200 | -\$852 | -\$112,124 |
-| 7 | 7 | \$39,900 | \$3,506 | -\$108,618 |
-| 8 | 8 | \$45,600 | \$7,864 | -\$100,754 |
-| 9 | 10 | \$57,000 | \$16,580 | -\$84,174 |
-| 10 | 11 | \$62,700 | \$20,938 | -\$63,236 |
-| 11 | 13 | \$74,100 | \$29,654 | -\$33,582 |
-| 12 | 14 | \$79,800 | \$34,012 | \$430 |
+| 1 | 0 | \$0 | -\$23,000 | -\$71,500 |
+| 2 | 0 | \$0 | -\$23,000 | -\$94,500 |
+| 3 | 1 | \$6,525 | -\$18,252 | -\$112,752 |
+| 4 | 2 | \$13,050 | -\$13,503 | -\$126,254 |
+| 5 | 3 | \$19,575 | -\$8,754 | -\$135,009 |
+| 6 | 4 | \$26,100 | -\$4,006 | -\$139,015 |
+| 7 | 6 | \$39,150 | \$5,491 | -\$133,524 |
+| 8 | 7 | \$45,675 | \$10,240 | -\$123,284 |
+| 9 | 9 | \$58,725 | \$19,736 | -\$103,548 |
+| 10 | 10 | \$65,250 | \$24,485 | -\$79,063 |
+| 11 | 12 | \$78,300 | \$33,982 | -\$45,081 |
+| 12 | 14 | \$91,350 | \$43,479 | -\$1,602 |
 
-- **Year 1 operating profit: \$46,430** on \$484,500 of revenue.
-- After the \$46,000 startup spend: \$430.
-- Startup money earned back: month 12.
-- Cash you need before it pays for itself: **\$112,124**.
+- **Year 1 operating profit: \$46,898** on \$443,700 of revenue.
+- After the \$48,500 startup spend: -\$1,602.
+- Startup money earned back: not within year 1.
+- Cash you need before it pays for itself: **\$139,015**.
 
 ## What if
 
 | scenario | margin at plan | break-even a day | year 1 profit |
 | --- | ---: | ---: | ---: |
-| Base plan | 43% | 7 | \$46,430 |
-| Price -10% | 36% | 8 | -\$2,020 |
-| Volume -20% | 34% | 7 | -\$27,656 |
-| Unit costs +15% | 39% | 7 | \$29,320 |
+| Base plan | 48% | 5 | \$46,898 |
+| Price -10% | 42% | 6 | \$2,528 |
+| Volume -20% | 41% | 5 | -\$17,682 |
+| Unit costs +15% | 44% | 6 | \$28,778 |
 
-No red flags in these numbers. They are only as good as the inputs: check every cost against a real quote.
+## Red flags
+
+- The startup spend is not earned back within year 1.

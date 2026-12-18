@@ -1,0 +1,13 @@
+{
+  "id": "P014",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "I won't spend security review cycles or A$7,500 putting a pre-revenue vendor with planned-only SOC 2 and CREST pen-testing into our VPC when the only proof is a 29% unseen completion rate on an airline benchmark. Blocking illegal writes is table stakes under CPS 230 and DORA, not a business case if it still dumps roughly 71% of complex claims or compliance handoffs into manual exception queues with no pilot downside protection.",
+  "objection": "Stopping 100% of illegal writes doesn't help my floor if an open-weight model still fails to complete ~71% of complex unseen workflows and buries my ops team in manual approval-queue exceptions—and the pitch leans on database architecture jargon instead of proving that recommendations appear inside our existing tools with exact policy citations and source records.",
+  "would_change_my_mind": "A completed independent CREST pen-test plus a downside-protected, money-back benchmark on our own anonymized historical claims and compliance cases proving it resolves complex handoffs accurately inside our existing workflow—with exact policy citations and source records—and measurably shrinks our manual exception queue.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 12000
+}

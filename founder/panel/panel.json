@@ -1,96 +1,96 @@
 {
- "n": 100,
- "seed": 767365,
+ "n": 20,
+ "seed": 502026,
  "customer": {
-  "business": "Graphlode (Sovereign Air-Gapped External-Odoo MSP Service-Desk SLA, Capacity & AYCE Margin Governance Engine)",
-  "target": "CEOs/Managing Directors, COOs, Service Delivery Directors, and CISOs authorizing MSP operations and security budgets (A$150K-A$800K/yr) at regulated mid-market External-Odoo MSPs, MSSPs, and technical service practices (35-160 managed client tenants, 20-90 engineers, A$5M-A$40M firm revenue) across Australia/NZ, GCC (UAE & Saudi Arabia), and UK/EU",
-  "where": "Australia & New Zealand (Sydney, Melbourne, Brisbane, Perth), GCC (Dubai, Abu Dhabi, Riyadh), and UK & EU (London, Manchester, Frankfurt, Amsterdam)",
+  "business": "Graphlode (Sovereign Executable Company Brain Platform)",
+  "target": "COOs, VPs of Operations, CTOs, Heads of AI/Data, and CISOs authorizing operational AI and compliance budgets at regulated mid-market enterprises (50-1,000 employees, A$15M-A$500M revenue) across Financial Services, Insurance/Claims, Healthcare, Logistics, and B2B Commercial Operations in Australia/NZ, GCC (UAE & Saudi Arabia), and UK/EU",
+  "where": "Australia & New Zealand (Sydney, Melbourne, Brisbane, Auckland), GCC (Dubai, Abu Dhabi, Riyadh), and UK & EU (London, Frankfurt, Amsterdam)",
   "age": [
-   33,
-   57
+   34,
+   59
   ],
   "segments": [
    {
-    "name": "ANZ Regulated External-Odoo MSP/MSSP CEO, COO, or Service Delivery Director (APRA CPS 230 / CRS 230.0 / DISP / Essential Eight, 35-150 client tenants, running Odoo Enterprise, Odoo.sh, or self-hosted Odoo)",
+    "name": "Financial Services, Wealth & Insurance COO or VP of Operations (APRA CPS 230 / FCA / DORA / UAE NESA / KSA NCA, 50-1,000 staff, high-volume claims, credit, refund & compliance exception handoffs)",
     "share": 0.3,
     "income": [
-     210000,
-     390000
+     230000,
+     440000
     ]
    },
    {
-    "name": "GCC (UAE & Saudi Arabia) Regulated External-Odoo MSP/MSSP CEO, COO, or Operations Director (UAE NESA / ADHICS / KSA NCA ECC & PDPL, 40-150 client tenants, running Odoo Helpdesk + Project + Subscriptions)",
-    "share": 0.3,
+    "name": "Healthcare, Logistics & B2B Commercial Operations VP or Operations Director (Privacy Act / PDPL / GDPR / NIS2, 50-1,000 staff, ERP/ticketing/invoice/pricing exception workflows)",
+    "share": 0.25,
+    "income": [
+     200000,
+     370000
+    ]
+   },
+   {
+    "name": "Regulated Mid-Market CTO or Head of AI & Data Engineering (evaluating sovereign open-weight models, MCP/agent guardrails, and predictable flat-fee infra vs runaway cloud credits)",
+    "share": 0.25,
     "income": [
      240000,
-     460000
+     430000
     ]
    },
    {
-    "name": "UK & EU Regulated External-Odoo MSP / Technical Service Practice COO or Managing Director (NIS2 / DORA / UK FCA, 40-150 client tenants, running Odoo Helpdesk + Timesheets + Subscriptions)",
+    "name": "Regulated Enterprise CISO or Head of Risk & Compliance (veto holder on data residency, air-gapped deployment, SOC 2 / pen-testing, third-party sidecars, and deterministic AI write-path auditability)",
     "share": 0.2,
     "income": [
-     195000,
-     360000
-    ]
-   },
-   {
-    "name": "MSP/MSSP CISO or Head of Sovereign Compliance & Architecture (Co-Approver / Veto Holder on client data residency, DISP/NCA/CPS 230/NIS2 audits, and External-Odoo security across ANZ, GCC, and UK/EU practices)",
-    "share": 0.2,
-    "income": [
-     220000,
-     380000
+     230000,
+     410000
     ]
    }
   ],
   "behaviours": [
    {
-    "name": "Bleeding silent AYCE labor & L3 escalations in Odoo",
-    "share": 0.25,
-    "how": "Sees 15-25% of senior L2/L3 engineering hours lost to out-of-scope firewall, project, or expired-waiver requests inside External-Odoo Helpdesk tickets under fixed-fee AYCE contracts, plus days of manual SDM spreadsheet audits before billing and QBRs."
-   },
-   {
-    "name": "Burned by fragile Odoo upgrades or RPA coding tax",
+    "name": "Paranoid about AI hallucinations writing bad ERP/finance data",
     "share": 0.2,
-    "how": "Has suffered broken Odoo x_studio_* or custom XML modules during major Odoo version upgrades, or watched workflow tools like Rewst and n8n demand a dedicated internal programmer to maintain."
+    "how": "Wants AI to eliminate repetitive cross-system exception checking, but refuses to connect probabilistic LLMs or chatbots to live ERP, claims, or finance write APIs after seeing hallucinations and unverified field updates."
    },
    {
-    "name": "Sovereign CISO / regulator gatekeeper",
+    "name": "Strict sovereign CISO / compliance gatekeeper",
     "share": 0.2,
-    "how": "Blocks multi-tenant US/global cloud AI tools (including Odoo IAP OpenAI/Gemini, US AWS Bedrock, and untrusted browser extensions) because banking, government, defense, or healthcare clients enforce DISP, APRA CPS 230, KSA NCA ECC, UAE NESA, or NIS2/DORA residency rules."
+    "how": "Blocks US multi-tenant AI SaaS and uncertified pre-revenue vendors unless data stays strictly in-country/VPC, every container dependency and sidecar passes security audit, and SOC 2 / pen-test evidence is verified."
    },
    {
-    "name": "Churn-averse relationship protector",
+    "name": "Burned by per-seat AI bloat & runaway PAYG credit bills",
     "share": 0.15,
-    "how": "Refuses aggressive automated billing tools that surprise VIP AYCE clients mid-incident and trigger contract churn at renewal."
+    "how": "Saw Glean/Dust/Copilot per-seat costs pile up and fears uncapped Copilot Studio PAYG credit loops; demands predictable flat pricing and measurable workflow ROI."
    },
    {
-    "name": "Cost-disciplined BYO-infra operator",
-    "share": 0.1,
-    "how": "Already operates in-country VM/VPC infrastructure and compares every recurring software subscription against hiring another A$110K-A$140K/yr L2 engineer, refusing to pay padded cloud-hosting markups or soft-hour ROI claims."
+    "name": "Exhausted by Palantir/Celonis/DIY engineering & ETL complexity",
+    "share": 0.15,
+    "how": "Does not have a team of forward-deployed data engineers or six months for Celonis ETL or n8n/LangGraph maintenance; rejects anything requiring heavy internal IT setup before proving value."
    },
    {
-    "name": "Proof-first hard-dollar ROI sceptic",
-    "share": 0.1,
-    "how": "Refuses long annual software lock-ins unless a short, zero-data-leakage historical diagnostic on their own Odoo tickets and MSAs proves hard dollar recovery and low false positives first."
+    "name": "Proof-first skeptic of unproven AI & fine-tuning hype",
+    "share": 0.15,
+    "how": "Ignores architecture buzzwords and demands verifiable accuracy, clear downside protection on pilots, and hard evidence before paying for ongoing model fine-tuning or managed AI services."
+   },
+   {
+    "name": "Pragmatic workflow-first operations leader",
+    "share": 0.15,
+    "how": "Cares about fixing one bleeding operational bottleneck (refunds, pricing exceptions, claims, or invoice disputes) cleanly inside existing tools without forcing staff into another messy dashboard."
    }
   ],
   "objections": [
-   "Is A$5,000 a month justified against our existing Odoo subscriptions unless the ROI comes from hard recovered variation cash and intercepted out-of-scope payroll rather than soft productivity estimates?",
-   "Our client MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter are too messy for AI to parse at under a 5% false-positive rate.",
-   "Flagging out-of-scope work automatically could annoy our flagship AYCE clients and hurt annual renewal retention.",
-   "We refuse to install custom Odoo ir.ui.view XML addons that break Odoo.sh upgrades OR push browser extensions onto our engineers' locked-down endpoints.",
-   "Without a completed SOC 2 Type II certificate today, we need an independent CREST pen-test, signed container SBOM, and CISO sign-off before paying a cent.",
-   "Under UAE NESA, KSA NCA ECC/PDPL, or ANZ DISP rules, we cannot export unredacted client MSAs and ticket chatter across borders even for a 7-day diagnostic.",
-   "Our Service Delivery Manager cannot spare weeks cleaning documentation and mapping 80+ contracts before seeing whether this works."
+   "Why buy a broad 'Company Brain' from a pre-revenue startup with no SOC 2 Type II or CREST pen-test yet when Glean, Credal.ai, Cohere North, and Microsoft Copilot Studio already exist?",
+   "Paying A$7,500 upfront for a 14-day diagnostic—before proving your system can actually extract clean rules from our messy ERP, emails, and PDFs—puts all the risk and IT setup effort on us.",
+   "Connecting live ERP, finance, ticketing, and shared mailboxes through third-party Singer/MCP/CDC sidecars into our VPC creates a massive InfoSec review bottleneck that takes months, not 14 days.",
+   "Stopping 100% of illegal writes is great, but if an open-weight model still only completes ~29% of complex unseen workflows autonomously, won't our ops team drown in manual approval-queue exceptions?",
+   "Why should we pay an extra A$7,500/quarter (A$30,000/yr) for 'Quarterly Model Evolution' when fine-tuning hasn't even proven it beats off-the-shelf open-weight upgrades yet?",
+   "How does '60-second undo' actually work once an approved action writes into our live external ERP or finance system—and who owns the blast radius if a connector breaks?",
+   "We need predictable mid-market pricing without hiring a dedicated AI engineering team to manage GPU VMs or babysit broken prompt workflows."
   ],
   "habits": [
-   "you start Mondays reviewing P1/P2 SLA breach root causes and why L3 engineers logged 30+ unbilled hours in Odoo Helpdesk on out-of-scope client changes",
-   "you sit in quarterly business reviews (QBRs) trying to defend a 7-10% annual AYCE uplift without clause-cited proof of the free out-of-scope work your team absorbed",
-   "your banking, government, defense, or healthcare clients regularly send subprocessor and endpoint-security questionnaires asking where Odoo ticket text and PDF MSAs are processed",
-   "your dispatch lead, SDM, and technicians live all day inside Odoo ticket queues and internal mail.message chatter notes and ignore separate external portals",
-   "you benchmark every new recurring software line item against loaded L2 engineering payroll and insist on month-to-month proof before an annual commitment"
+   "you spend hours every week adjudicating messy refund, pricing, claims, or invoice exceptions where the real rule is buried across an ERP record, a PDF policy, and an old email thread",
+   "your risk and compliance committee routinely rejects US-hosted AI SaaS tools under APRA CPS 230, DISP, UAE NESA, KSA NCA ECC, FCA, or DORA rules",
+   "your IT and finance leads recently audited your AI spend and pushed back on per-seat Copilot/Glean renewals and unpredictable consumption-credit bills",
+   "your operations staff refuse to adopt standalone AI portals and ignore recommendations that do not show exact policy citations and source records",
+   "you evaluate every new enterprise software vendor against a strict CISO security questionnaire, reference customers, and a hard 90-day payback bar"
   ]
  },
- "pitch": "Graphlode — Air-Gapped Service-Desk SLA, Runbook & AYCE Margin Governance Built Natively for Regulated External-Odoo MSPs & MSSPs (Australia/NZ, UAE/Saudi Arabia & UK/EU).\nDeployed as an auditable container inside your own in-country air-gapped VPC (`network: none`, zero outbound internet, zero US cloud AI subprocessors; backed by an independent third-party CREST penetration-test report + signed `<25`-dependency SBOM mapped to APRA CPS 230, DISP, Essential Eight, UAE NESA, KSA NCA ECC/PDPL, and NIS2/DORA), Graphlode cross-checks live External-Odoo tickets, engineer clearances, PDF MSAs/SOWs, and `mail.message` chatter waivers before work is dispatched or written off.\n100% chatter-native operator workflow (zero custom Odoo XML views and zero browser extensions on technician endpoints): on P1/P2 incidents, engineers receive <150ms local runbook and SLA notes with zero client billing friction; on P3/P4 scope drift, your Service Delivery Manager gets clause-cited internal `mail.message` chatter notes with signed local-VPC links (`[Approve Variation Draft]`, `[Log Contractual QBR Credit]`, `[Teach Permanent Rule]`, `[60-Second Undo]`), after a <90-minute Week-1 SDM sign-off on your Top 10–15 highest-burn contracts.\nSoftware-only BYO air-gapped VPC pricing (in AUD/month, month-to-month flexibility for the first 90 days with no annual lock-in): A$5,000/month for 41–150 managed client tenants (A$2,500/month for up to 40 tenants; A$9,500–A$15,000/month for 150+ tenants), with an optional +A$1,500/month Turnkey Dedicated Single-Tenant OVHcloud (Sydney / EU) Warm-GPU Enclave add-on if you prefer zero VM management.\nHard-Recovery 90-Day 3x ROI Guarantee: We guarantee >=3x your 90-day software fees measured strictly on hard auditable recovery — approved upfront client variation revenue, verified out-of-scope L2/L3 engineering hours intercepted prior to write-off (at direct loaded payroll cost or signed renewal uplift), and verified SDM pre-bill/QBR audit labor saved (soft MTTR estimates and paper QBR credits are excluded from the hurdle, while QBR Renewal Goodwill Packs are included free) — or you choose up to a 60-day free extension or a 100% pilot-fee refund and exit.\nOpening offer (capped at 2–3 cohorts/month): Start with a CISO-contingent 7-day read-only 90-day historical PoV Diagnostic run directly inside your own in-country VPC (zero cross-border transfer, or via local PII scrubber) for A$5,000 fee-at-risk — $0 owed if your CISO vetoes, payable only if your SDM confirms >=3x your annualized software fee (e.g., >=A$180,000/yr at the A$5,000/mo tier) in hard billable OOS variations, avoided SLA penalty credits, and SDM audit labor saved at a <5% false-positive rate, and credited 100% against Month 1 (give all four price answers in AUD per month for the ongoing software subscription)."
+ "pitch": "Graphlode — Sovereign Pre-Write Policy Firewall & Assisted Exception Verification for Regulated Mid-Market Operations (Financial Services, Insurance/Claims, Healthcare, Logistics & B2B Ops across ANZ, GCC & UK/EU).\nBefore touching your live VPC, ERP, or email credentials, start with a Risk-Reversed 14-Day Offline Sovereign Process Diagnostic (A$7,500 fee-at-risk, 100% credited to Month 1; capped at 2 founding cohorts/month through March 31, 2027). You run our open, zero-dependency Python scrubber (graphlode_scrub.py) locally to strip PII from a historical sample of one high-friction workflow (claims, refunds, pricing, or invoice exceptions), then run our literal zero-network container (network_mode: \"none\") offline on that anonymized export—zero live ERP credentials, zero third-party sidecars, zero IT plumbing.\nDiagnostic Money-Back Guarantee: You owe A$0 if your CISO vetoes the offline container SBOM/architecture, and 100% fee-waived/refunded if within 14 days Graphlode fails on your own anonymized historical cases to (1) uncover verified policy-vs-practice contradictions with exact source citations, (2) compile an Executable Skill + <5 ms PostgreSQL SAVEPOINT Policy Compiler blocking 100% of illegal writes (proven 0 / 1,940 escaped illegal writes vs. 21%–25% baseline on tau-bench), and (3) deliver a 50-case replay benchmark meeting your pre-agreed assisted-decision precision bar.\nLive Production (Fast Loop — BYO-VPC Software, flat A$5,000/month with zero per-seat tax, zero runaway credit meters, and month-to-month flexibility for the first 90 days; optional +A$1,500/month dedicated single-tenant OVHcloud Sydney/EU warm-GPU enclave): Live VPC deployment and subscription billing begin ONLY after your CISO clears our commissioned independent CREST penetration-test report, SOC 2 Type I auditor engagement letter, and full signed SBOM covering both the <25-package core container and audited first-party read/draft connectors (no unvetted third-party Singer/CDC sidecars).\nSafe Assisted Workflow UX & Pre-Dispatch Hold (\"60-Second Undo\"): Recommendations attach inside your existing workflow queues with exact policy citations and source links (no separate portal for floor staff). Graphlode never blindly mutates settled financial ledgers: approved actions pass <5 ms SAVEPOINT checks and hold in an outbox for 60 seconds before dispatch (true instant cancel prior to external ERP commit) or write strictly as ERP draft records/internal notes, backed by a 12-month contractual liability cap. Automated quarterly replay certification for open-weight base-model upgrades (e.g., Qwen3 to Qwen4) is included in Core so model upgrades never silently break working workflows.\nOptional Managed Model Evolution Retainer (Slow Loop — A$7,500/quarter, only available after 90+ days and 1,000+ verified live traces): Strictly outcome-gated controlled model optimization and custom replay certification—A$0 billed for any quarter in which no candidate model strictly beats your current production baseline on your own historical trace scorecard with zero regressions. (Founding cohort offer; pre-revenue today, backed by our offline anonymized proof gate before any live access or subscription commitment.)"
 }

@@ -1,0 +1,13 @@
+{
+  "id": "P072",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "At A$5,000/month software-only inside our own air-gapped VPC on month-to-month terms, it costs less than half a loaded L2 engineer to stop unbilled AYCE scope bleed in Odoo without custom XML view debt. The independent CREST pen-test, signed <25-dependency SBOM, and CISO-contingent PoV where we pay nothing upfront clear our APRA CPS 230 and DISP security gates without waiting on SOC 2 Type II.",
+  "objection": "The optional +A$1,500/month Warm-GPU Enclave implies the container needs GPU compute to hit <150ms in our VPC, and the 3x guarantee still counts salaried SDM audit labor and intercepted hours at payroll cost alongside real billed variations.",
+  "would_change_my_mind": "If the 7-day PoV relies on salaried hours saved rather than hard billable client variations to clear the 3x ROI hurdle.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 6000,
+  "price_too_expensive": 8000
+}

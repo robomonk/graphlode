@@ -1,0 +1,13 @@
+{
+  "id": "P013",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "A dedicated Sydney sovereign enclave with zero US AI subprocessors that governs DISP clearances and AYCE scope drift on External Odoo today—using a zero-addon browser overlay with no custom Odoo XML views to break our Odoo.sh upgrades—fills an operational gap nothing else touches cleanly. Even though A$8,000/month approaches an L2 engineer's salary, the 7-day read-only PoV is only payable if my SDM confirms A$100,000/yr in recovery and the 90-day pilot-fee exit involves zero schema cleanup.",
+  "objection": "At A$96,000 a year I am trading off almost a full A$110K-A$140K L2 engineer headcount, so I worry that connecting to our bespoke Odoo x_studio_* schema or keeping the browser overlay working across Odoo version upgrades will still sneak in an internal programmer tax—and that soft MTTR capacity hours and QBR Renewal Credits could pad the 3x ROI guarantee instead of hard billed variations.",
+  "would_change_my_mind": "Discovering during the 7-day PoV that mapping our x_studio_* fields or fixing overlay breaks after Odoo.sh upgrades requires ongoing internal developer hours from my team, or that most of the A$100,000/yr recovery is theoretical time-savings rather than billable variations.",
+  "price_too_cheap": 2000,
+  "price_cheap": 4500,
+  "price_expensive": 8000,
+  "price_too_expensive": 10500
+}

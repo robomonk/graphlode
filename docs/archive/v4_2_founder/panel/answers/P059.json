@@ -1,0 +1,13 @@
+{
+  "id": "P059",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We're losing 15-25% of senior L2/L3 hours to out-of-scope AYCE requests in External-Odoo, and normal cloud AI tools are an automatic veto for me because our banking, government, defense, and healthcare clients scrutinize every subprocessor and endpoint extension. Running air-gapped inside our own in-country VPC with zero outbound traffic, a CREST report and signed <25-dependency SBOM, and a $0-owed CISO-veto PoV backed by a 3x hard variation and intercepted-payroll recovery guarantee clears both my sovereign compliance bar and my ROI threshold.",
+  "objection": "A$5,000/month is software-only on top of our existing Odoo subscriptions, meaning we still pay to run our own in-country GPU compute across ANZ, GCC, and UK/EU VPCs (especially in UAE/Saudi Arabia where the Sydney/EU OVHcloud enclave doesn't cover residency), and I'll push hard on how 'intercepted L2/L3 hours' and 'SDM audit labor saved' are verified so the 3x guarantee isn't padded with theoretical time savings.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 7500
+}

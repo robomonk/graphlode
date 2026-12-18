@@ -1,0 +1,13 @@
+{
+  "id": "P015",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "timing",
+  "reason": "We are a pure-play HaloPSA MSP whose dispatchers and engineers live strictly inside HaloPSA ticket queues and internal notes, so an Odoo-only live product with native HaloPSA pushed out to Q2 2027 is a non-starter today. I actually like keeping P1/P2 friction-free and banking P3/P4 drift as QBR Renewal Credits instead of surprising VIP clients with mid-incident bills, but I am not putting A$5,000 at risk or committing toward an A$8,000/month subscription before native HaloPSA exists.",
+  "objection": "Even once native HaloPSA lands, I doubt it can reconcile years of messy PDF SOWs and informal ticket-note waivers in under 90 minutes without dragging my SDM into weeks of cleanup across 100 client contracts—or counting deliberate VIP relationship goodwill as 'actionable recovery' to justify A$8,000/month when we refuse to aggressively bill out-of-scope.",
+  "would_change_my_mind": "Live, production-proven native HaloPSA internal-note and browser-overlay integration today—validated on 10 of our messy contracts in a zero-commitment 7-day diagnostic proving <90-minute SDM setup—priced closer to A$5,000–A$6,000/month.",
+  "price_too_cheap": 2000,
+  "price_cheap": 4000,
+  "price_expensive": 6000,
+  "price_too_expensive": 8500
+}

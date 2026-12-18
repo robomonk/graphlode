@@ -1,0 +1,13 @@
+{
+  "id": "P077",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Running both the CISO-contingent 7-day diagnostic and the live container inside our own ANZ air-gapped VPC clears my immediate DISP and APRA CPS 230 data-sovereignty blocker without touching custom External-Odoo XML views. Just as importantly, keeping P1/P2 incidents free of billing friction while giving my SDMs internal clause-cited QBR credit logging and Goodwill Packs gives me the evidence I need to defend a 7-10% annual AYCE uplift without surprising VIP clients mid-contract.",
+  "objection": "Because paper QBR credits are excluded from the 90-day 3x hard-recovery hurdle unless an annual renewal signs inside that 90-day window, my biggest worry is an SDM feeling nudged—or accidentally clicking Approve Variation Draft—to push mid-quarter variation bills onto VIP AYCE clients I intentionally shield from nickel-and-diming, alongside confirming whether our setup needs the +A$1,500/mo Sydney OVHcloud GPU enclave to hit <150ms latency under DISP.",
+  "would_change_my_mind": "If we cannot lock designated VIP AYCE tenants strictly into internal QBR-credit-only mode so an SDM can never trigger a mid-contract variation quote to a protected client, I would walk away.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 10000
+}

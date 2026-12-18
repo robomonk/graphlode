@@ -1,0 +1,13 @@
+{
+  "id": "P084",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "At A$5,000 a month—less than half a loaded L2 engineer on payroll—intercepting even part of the 15-25% senior L2/L3 hours we lose to out-of-scope Odoo tickets and cutting days of manual SDM pre-bill audits is an easy trade, especially since an air-gapped container in our own in-country VPC satisfies UAE NESA, ADHICS, and KSA NCA ECC/PDPL. Starting with a fee-at-risk 7-day historical PoV, a sub-90-minute SDM sign-off on our top 10–15 burn contracts, and 90 days month-to-month backed by a 3x hard-recovery guarantee gives me hard proof before any annual lock-in.",
+  "objection": "I still worry that once we move past the top 10–15 contracts to all 80+ client agreements, messy PDF SOWs and historical chatter waivers will trigger false positives and pull my SDM into weeks of manual cleanup—plus your turnkey OVHcloud GPU enclave is only in Sydney and the EU, meaning we have to stand up and manage our own GPU compute inside our in-country GCC VPC.",
+  "would_change_my_mind": "I would walk away immediately if the 7-day PoV required my SDM to spend days cleaning contract PDFs upfront or failed to hold under a 5% false-positive rate on our real Odoo chatter history.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9500
+}

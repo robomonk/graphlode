@@ -1,0 +1,13 @@
+{
+  "id": "P016",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "An air-gapped, CREST-pentested container with a signed <25-dependency SBOM inside our own in-country VPC—with zero US AI subprocessors, zero custom Odoo XML, and zero technician browser extensions—is the rare External-Odoo governance and clearance-check tool I don't have to veto on DISP, CPS 230, NCA, or NIS2 client questionnaires. At A$5,000/month software-only BYO-VPC (roughly half an L2 engineer's loaded cost), having an unconditional $0-owed CISO veto on the 7-day in-VPC diagnostic and a 90-day 3x refund guarantee that excludes soft MTTR and paper QBR credits makes the hard-dollar case credible enough to approve.",
+  "objection": "The offer doesn't specify the warm-GPU VM specs I have to fund inside my own VPCs for <150ms inference or whether one A$5,000/month tenant license covers separate air-gapped deployments across ANZ, GCC, and UK/EU so ticket text never crosses sovereign borders; I also don't consider 'SDM audit labor saved' hard cash inside the 3x hurdle and will verify during the 7-day PoV how a container labeled `network: none` safely bridges to live External-Odoo tickets.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 8000
+}

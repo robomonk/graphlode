@@ -1,0 +1,13 @@
+{
+  "id": "P086",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every Monday I am reviewing P1/P2 SLA breaches and 30+ unbilled L3 engineering hours logged in Odoo Helpdesk on out-of-scope client changes, and a CREST-tested, air-gapped container running natively in Odoo chatter with zero custom XML views addresses that without NIS2 or DORA data-leakage risk. With 90-day month-to-month terms and a 7-day in-VPC historical diagnostic where we owe nothing unless our CISO approves and our own SDM confirms at least 3x hard-dollar recovery below a 5% false-positive rate, it meets my proof-first standard before committing budget.",
+  "objection": "Even though P3/P4 scope flags stay internal to the SDM in Odoo chatter with a QBR credit option, I still worry an SDM pushing too many variation drafts will annoy our flagship AYCE clients and hurt annual renewal retention—and pricing in AUD without explicit UK FCA compliance mapping gives me pause for our FCA-regulated tenants.",
+  "would_change_my_mind": "If any out-of-scope flag ever reached a client automatically without SDM sign-off, if false positives on chatter waivers exceeded 5% in the historical diagnostic, or if an annual lock-in were required upfront, I would pass immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

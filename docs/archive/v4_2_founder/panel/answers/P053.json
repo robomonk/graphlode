@@ -1,0 +1,13 @@
+{
+  "id": "P053",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "We lose 15-25% of senior L2/L3 engineering hours to unbilled out-of-scope requests in External-Odoo, so A$5,000/month on 90-day month-to-month terms easily beats loaded L2 payroll if the 3x hard-recovery math holds. You cleared my non-SOC 2 security gate upfront with a network:none air-gapped container, an independent CREST pen-test, a signed sub-25-dependency SBOM, zero technician endpoint extensions, and a $0-on-CISO-veto read-only PoV inside our own VPC.",
+  "objection": "Even inside an air-gapped network:none VPC, giving one container access to engineer security clearances, commercial MSAs/SOWs, and live Odoo chatter creates a high-value blast radius without a SOC 2 Type II, and running separate BYO GPU instances to keep ANZ, GCC, and UK/EU tenant data strictly in-country will add hidden infrastructure overhead since the turnkey enclave only covers Sydney and EU.",
+  "would_change_my_mind": "If the CREST pen-test report had unresolved high or critical findings, the Odoo integration demanded broad admin credentials instead of least-privilege API scoping, or separate sovereign VPC containers across ANZ, GCC, and UK/EU were billed as multiple base subscriptions, I would veto it.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

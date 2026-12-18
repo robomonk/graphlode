@@ -1,0 +1,13 @@
+{
+  "id": "P099",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "It runs strictly inside Odoo mail.message chatter with zero custom XML views to break our next Odoo upgrade and zero RPA coding tax to maintain. Backing an air-gapped VPC container with an independent CREST pen-test, a signed <25-dependency SBOM, and $0 owed if our CISO vetoes or the 7-day read-only PoV misses 3x hard recovery clears every gate I have.",
+  "objection": "Keeping the container inside our own air-gapped VPC avoids adding an external hosting subprocessor under APRA CPS 230 and DISP, but it still leaves us funding and patching BYO GPU compute on top of the A$5,000/month software fee—and without a SOC 2 Type II certificate today, our CISO will scrutinize every line of that CREST report and SBOM.",
+  "would_change_my_mind": "If our CISO flags an unresolved issue in the CREST pen-test or SBOM review, or if the 7-day historical PoV exceeds the 5% false-positive rate in Odoo chatter, I would walk away immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

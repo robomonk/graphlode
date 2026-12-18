@@ -1,0 +1,13 @@
+{
+  "id": "P003",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every quarter I sit in QBRs trying to defend a 7-10% AYCE uplift without clause-cited proof of the free out-of-scope work we absorbed, while UK FCA, NIS2, and DORA rules force me to block US cloud AI tools and browser extensions. An air-gapped network-none container with a CREST report, zero custom Odoo XML views, and a CISO-contingent 7-day historical PoV that costs nothing unless our SDM confirms 3x recovery under a 5% false-positive rate solves both my margin leak and my compliance gate.",
+  "objection": "I still worry whether uncleaned PDF MSAs, legacy SOWs, and informal mail.message chatter waivers will actually hold below a 5% false-positive rate without dragging my Service Delivery Manager into weeks of contract cleanup once we expand beyond the initial 10-15 highest-burn contracts, and we still have to run our own UK/EU VPC GPU compute on top of the A$5,000/month software fee.",
+  "would_change_my_mind": "If our CISO flagged gaps in the CREST report or container isolation, or if the 7-day historical PoV took days of SDM documentation cleanup instead of a 90-minute sign-off to stay under a 5% false-positive rate, I would walk away.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7000,
+  "price_too_expensive": 9500
+}

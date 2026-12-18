@@ -1,0 +1,13 @@
+{
+  "id": "P012",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "timing",
+  "reason": "Sovereign APRA CPS 230 and DISP isolation plus stopping our 15-25% senior L2/L3 AYCE scope bleed solves a real operational headache, but native HaloPSA onboarding isn't live until Q2 2027. I'm not committing A$5,000 at risk or A$8,000 a month—nearly an A$110K L2 engineer's salary—before the HaloPSA connector is actually in production.",
+  "objection": "Paying or committing before the Q2 2027 HaloPSA connector is live feels premature for our stack, especially when A$8,000/month adds up to A$96,000/year—almost another L2 engineer—and the ROI guarantee pads recovery with soft MTTR capacity hours and QBR renewal credits rather than banked variation cash.",
+  "would_change_my_mind": "A production-live native HaloPSA connector proved in the 7-day sovereign PoV where the A$100,000/yr hurdle counts only hard billable variation revenue and verified SDM QBR prep hours saved.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6000,
+  "price_too_expensive": 8500
+}

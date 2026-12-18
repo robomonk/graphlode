@@ -1,0 +1,13 @@
+{
+  "id": "P080",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose 15-25% of our senior L2/L3 engineering hours to unbilled out-of-scope AYCE tickets in Odoo and burn days on manual SDM pre-bill spreadsheet audits, while APRA CPS 230, DISP, and Essential Eight client questionnaires rule out US cloud AI tools or technician browser extensions. Because Graphlode runs air-gapped in-country inside Odoo chatter with a CREST pen-test and puts the A$5,000 diagnostic fee at risk against >=3x hard variation and intercepted payroll recovery—excluding soft MTTR fluff—I would approve the 7-day PoV into Month 1.",
+  "objection": "A$5,000 a month alongside our existing Odoo subscriptions—plus either our own VPC GPU compute or +A$1,500/month for the Sydney OVHcloud enclave—is hard to defend long term if 'intercepted out-of-scope hours' and 'SDM audit labor saved' carry most of the 3x ROI hurdle rather than actual collected client variation cash.",
+  "would_change_my_mind": "I would pull out if our CISO found connecting the air-gapped container to our Odoo environment introduced subprocessor or network-boundary exceptions, or if the 7-day historical PoV relied on theoretical time savings instead of enforceable billable variations.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 7500
+}

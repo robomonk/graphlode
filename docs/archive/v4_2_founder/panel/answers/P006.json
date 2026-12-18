@@ -1,0 +1,13 @@
+{
+  "id": "P006",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We are losing 15-25% of our senior L2/L3 engineering hours to unbilled out-of-scope AYCE tickets in External-Odoo plus days of manual SDM pre-bill spreadsheet audits, so A$5,000 a month—under half a loaded L2 engineer—is easy to justify. Running air-gapped in our own VPC with zero custom Odoo XML views, 90 days month-to-month flexibility, and the PoV fee at risk on a <5% false-positive hurdle removes the lock-in I usually reject.",
+  "objection": "I still doubt an air-gapped local model can cleanly reconcile our tangled PDF MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate once we expand past the first 10-15 highest-burn contracts.",
+  "would_change_my_mind": "If the 7-day historical PoV exceeds a 5% false-positive rate on our informal mail.message chatter waivers or requires an annual commitment upfront, I would walk away before Month 1.",
+  "price_too_cheap": 1800,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10500
+}

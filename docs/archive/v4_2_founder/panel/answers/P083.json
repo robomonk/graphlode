@@ -1,0 +1,13 @@
+{
+  "id": "P083",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "Because my techs and SDMs stay 100% inside Odoo mail.message chatter and the 7-day air-gapped historical PoV costs $0 unless my CISO approves and my own SDM confirms 3x annualized recovery under a 5% false-positive rate, there is enough hard proof upfront to test it. Crediting that A$5,000 fee into Month 1 with 90 days month-to-month and a 100% hard-recovery refund guarantee lets me verify real variation cash and intercepted out-of-scope payroll without an annual lock-in.",
+  "objection": "A$5,000 a month software-only already rivals our core Odoo subscription bill before adding BYO GPU compute or the A$1,500/month Sydney OVHcloud enclave, and counting 'SDM pre-bill/QBR audit labor saved' inside the 3x ROI hurdle bothers me because saved admin hours don't put hard cash in the bank like signed client variations do.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5000,
+  "price_too_expensive": 7000
+}

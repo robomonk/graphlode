@@ -1,0 +1,13 @@
+{
+  "id": "P065",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "A network: none container inside our own in-country VPC—backed by an independent CREST pen-test, a signed <25-dependency SBOM mapped to DISP, KSA NCA, CPS 230, and NIS2, and zero Odoo XML views or endpoint extensions—clears the sovereign security gate that kills every cloud AI tool I review. At A$5,000/month software-only (roughly half an A$110K-A$140K/yr L2 engineer with zero cloud-hosting markup), the CISO-contingent 7-day read-only PoV lets us test it against our 30+ weekly unbilled L3 hours while owing $0 if I veto or if false positives hit 5%.",
+  "objection": "I still doubt an air-gapped local model can reconcile messy PDF MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate, and I dislike seeing SDM audit labor saved or intercepted payroll hours counted alongside real billed variations in the 3x ROI hurdle.",
+  "would_change_my_mind": "If the 7-day in-VPC historical PoV exceeds a 5% false-positive rate when parsing informal account-manager waivers buried in Odoo mail.message chatter against our SOW riders, I pull my CISO sign-off immediately.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

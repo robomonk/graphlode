@@ -1,0 +1,13 @@
+{
+  "id": "P076",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We leak serious L2/L3 margin on AYCE scope drift across our Odoo tenants, yet APRA CPS 230 and DISP client questionnaires block cloud AI tools while past Odoo custom XML breaks and Rewst/n8n maintenance burned us off building it internally. Keeping it air-gapped in-VPC and 100% mail.message chatter-native—with $0 owed on the 7-day historical PoV unless our CISO signs off and our SDM verifies under 5% false positives and 3x hard recovery—makes it safe enough to pull the trigger.",
+  "objection": "I still struggle to believe any local AI model can parse our tangled stack of PDF MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate in live production—or survive major Odoo version upgrades alongside our existing x_studio_* fields—without turning my SDM into a full-time rule babysitter.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9500
+}

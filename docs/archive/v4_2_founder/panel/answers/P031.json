@@ -1,0 +1,13 @@
+{
+  "id": "P031",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We lose real L2 and L3 margin every month to unbilled P3/P4 scope drift inside Odoo, and until now I've had to block every AI tool and Odoo IAP integration because of our DISP, APRA CPS 230, and Essential Eight controls. An air-gapped in-country container that posts straight into mail.message chatter without browser extensions—and proves 3x hard recovery on just our Top 10–15 highest-burn contracts in a CISO-contingent 7-day PoV—clears both my security gate and my SDM's time constraint.",
+  "objection": "Our client MSAs, SOW amendments, and legacy chatter waivers are messy across dozens of tenants, and running air-gapped inference still requires either provisioning local VPC GPU compute or putting the Sydney OVHcloud enclave through CPS 230 and DISP review, so I doubt Week-1 SDM sign-off truly stays under 90 minutes at a sub-5% false-positive rate.",
+  "would_change_my_mind": "I would pull the plug if CISO review of the container and CREST report uncovered any outbound network dependency, or if the 7-day historical PoV required my SDM to spend days manually cleaning SOW PDFs to get false positives below 5%.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

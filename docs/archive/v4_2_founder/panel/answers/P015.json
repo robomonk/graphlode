@@ -1,0 +1,13 @@
+{
+  "id": "P015",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every quarter I sit in QBRs struggling to defend a 7-10% AYCE renewal uplift without clause-cited proof of the out-of-scope work my engineers absorbed, and losing even a few of those uplifts across our client base costs far more than A$5,000 a month. Because the 7-day read-only diagnostic runs air-gapped inside our own in-country VPC with zero custom Odoo XML views to break upgrades—and costs $0 if my CISO vetoes it or false positives reach 5%—it clears the exact compliance and upgrade barriers that usually kill tools like this.",
+  "objection": "Even with zero custom Odoo XML views, scaling beyond the first 10-15 contracts across up to 150 bespoke client MSAs could still turn Teach Permanent Rule into a weekly maintenance tax for my Service Delivery Manager, and running sub-150ms air-gapped inference means either managing our own warm-GPU VM in-country for UK FCA tenants (since the turnkey OVHcloud enclave only lists Sydney and EU) or trusting their external connector survives major Odoo Helpdesk and Subscriptions schema upgrades.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

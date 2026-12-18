@@ -1,0 +1,13 @@
+{
+  "id": "P046",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "We are bleeding 15-25% of our senior L2/L3 engineering hours on out-of-scope firewall, project, and expired-waiver tickets in External-Odoo, plus losing days of SDM time to manual pre-bill spreadsheet audits. Because both the 7-day read-only PoV and the ongoing chatter-native container run inside our own ANZ VPC with zero outbound internet, zero endpoint extensions, a CREST pentest, and a $0 CISO-veto contingency, we can actually test and deploy this under DISP and APRA CPS 230 rules.",
+  "objection": "Under ANZ DISP and APRA CPS 230 client mandates we cannot let a single unredacted MSA clause or ticket chatter thread leave our boundary even for a 7-day diagnostic, so my biggest doubt is verifying with our CISO how a `network: none` container bridges cleanly to our Odoo environment and how Graphlode audits the PoV ROI without external telemetry—on top of carrying our own sovereign Sydney GPU compute cost alongside the A$5,000/month software license.",
+  "would_change_my_mind": "If our CISO finds that PoV validation, container licensing, or Odoo connectivity requires any cross-border egress or vendor visibility into unredacted client MSAs and ticket chatter outside our in-country VPC.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10500
+}

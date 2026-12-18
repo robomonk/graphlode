@@ -1,0 +1,13 @@
+{
+  "id": "P005",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "Losing 30+ unbilled L3 hours a week to scope drift is my Monday headache and I like the zero-customization overlay, but we are a pure-play HaloPSA MSP and your native HaloPSA integration isn't even live until Q2 2027. Even for a read-only diagnostic on our contracts and tickets, an early vendor with no published SOC 2 Type II or independent security attestation won't get past our CISO's APRA CPS 230 and FCA third-party risk gate.",
+  "objection": "A single-tenant OVHcloud enclave or air-gapped VPC solves data residency, not vendor code assurance—without a SOC 2 Type II report and a production-proven HaloPSA connector, I risk failing our CISO's compliance audit or babysitting another fragile pre-release PSA integration.",
+  "would_change_my_mind": "A live, production-proven native HaloPSA integration backed by a published SOC 2 Type II report (or ISO 27001 plus an independent pen-test pack mapped to APRA CPS 230 and FCA controls) that our CISO can approve.",
+  "price_too_cheap": 3000,
+  "price_cheap": 5500,
+  "price_expensive": 9000,
+  "price_too_expensive": 12500
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P017",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "The VPC-only container, minimal pinned packages, and deterministic SAVEPOINT write guardrails are the right architecture, but I cannot sign off on a pre-revenue vendor whose SOC 2 and CREST pen-test are still only planned. Paying A$7,500 upfront while my team absorbs the IT and security effort to wire third-party sidecars into staging ERP, finance, and email stores—before proving it handles our messy records—fails both my security review and our 90-day payback bar.",
+  "objection": "All the upfront spend, integration lift, and risk land on my team to connect uncertified, pre-revenue sidecars to sensitive staging systems with no reference customers, backed only by 29% accuracy on synthetic retail and airline benchmarks rather than messy regulated ERP data, emails, and PDFs.",
+  "would_change_my_mind": "Finish an independent CREST pen-test and at least SOC 2 Type I, provide two regulated enterprise reference customers, and prove rule extraction offline on a sanitized export of our own tickets, emails, and PDFs before charging upfront or asking for live staging sidecars.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 12000
+}

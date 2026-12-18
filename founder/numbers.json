@@ -1,44 +1,44 @@
 {
-  "business": "Graphlode v4.2 (Huginn Pty Ltd — Sovereign Air-Gapped MSP SLA, Runbook & AYCE Margin Brain)",
-  "unit": "active MSP subscription-month",
-  "price": 5700.00,
+  "business": "Graphlode v5.0 (Huginn Pty Ltd — Sovereign Executable Company Brain Platform)",
+  "unit": "active enterprise subscription-month",
+  "price": 6525.00,
   "variable": [
     {
-      "label": "Weighted sovereign infra COGS (35% OVH warm-L4 GPU + VPS enclave @ A$600/mo; 65% BYO-VPC artifact registry @ A$18/mo)",
-      "cost": 221.70
+      "label": "Weighted sovereign infra COGS (30% OVH warm-L4 GPU + VPS enclave @ A$600/mo; 70% BYO-VPC artifact registry @ A$18/mo)",
+      "cost": 192.60
     },
     {
-      "label": "Burst PoV 90-day replay & quarterly Stage-B QLoRA distillation GPU compute (OVH L40S amortized)",
-      "cost": 28.30
+      "label": "Quarterly Model Evolution replay compute & engineer sign-off (25% attach @ A$360/mo) + core replay CI amortization (A$175/mo)",
+      "cost": 265.00
     },
     {
-      "label": "Stressed dirty-MSA / x_studio_* onboarding (18 hrs x 1.35 PoV ratio @ A$145/hr over 18m) + 3 hrs/mo support",
-      "cost": 630.75
+      "label": "Stressed 14-day diagnostic & onboarding labor (24 hrs x 1.50 ratio @ A$150/hr over 18m) + 3.5 hrs/mo connector/rule support",
+      "cost": 825.00
     },
     {
-      "label": "90-Day 3x Hard-Recovery Guarantee reserve (stressed 15% claim rate across 60-day extension / 100% pilot refund)",
-      "cost": 85.00
+      "label": "Risk-reversed diagnostic & 90-day guarantee reserve (stressed 15% claim rate amortized over 18m)",
+      "cost": 162.50
     },
     {
-      "label": "Odoo / Halo partner co-sell referral share (15% on 40% partner-sourced deals) + B2B payment/FX fees",
-      "cost": 376.25
+      "label": "ERP/SI co-sell referral commission (15% on 30% partner-sourced deals) + B2B payment/FX fees",
+      "cost": 331.40
     }
   ],
   "fixed_monthly": [
     {
-      "label": "Founder living draw (A$9.5K/mo) + fractional implementation/adapter engineering capacity (A$5.0K/mo)",
-      "cost": 14500.00
+      "label": "Founder living draw (A$8.5K/mo) + H2-averaged fractional ingestion/connector engineering (A$3.0K/mo)",
+      "cost": 11500.00
     },
     {
-      "label": "Cold Customer #3-#100 outbound GTM, ABM datasets & regional MSP/Odoo partner events (ANZ, GCC, UK/EU)",
-      "cost": 6500.00
+      "label": "Cold regulated enterprise outbound GTM, ABM data, CISO/COO briefings & benchmark distribution",
+      "cost": 5500.00
     },
     {
       "label": "SOC 2 Type II continuous audit observation, annual CREST re-test amortization & A$10M Cyber/Tech PI insurance",
       "cost": 3400.00
     },
     {
-      "label": "Central Stage-A OVHcloud R&D Foundry (private vRack core + synthetic chaos / CI regression GPUs)",
+      "label": "Central R&D Foundry OVHcloud infrastructure (L4/H100 burst evals, CI/CD, SBOM signing)",
       "cost": 1600.00
     },
     {
@@ -48,28 +48,28 @@
   ],
   "startup": [
     {
-      "label": "Independent third-party CREST penetration test (air-gapped container, local Workbench & signed chatter links)",
+      "label": "Independent third-party CREST penetration test (core container, first-party connectors & Operations Control Room)",
       "cost": 18500.00
     },
     {
-      "label": "SOC 2 Type I/II readiness platform (Vanta/Drata) & auditor kickoff deposit",
+      "label": "SOC 2 Type I readiness platform (Vanta/Drata) & AICPA/ASAE 3150 auditor kickoff deposit",
       "cost": 16000.00
     },
     {
-      "label": "Legal B2B MSA, 12-month liability-cap schedules, ANZ/GCC/EU DPAs & Graphlode IP/ASIC filings",
-      "cost": 5200.00
+      "label": "B2B enterprise MSA, liability-cap schedules, ANZ/GCC/EU DPAs & ASIC/trademark filings",
+      "cost": 6000.00
     },
     {
-      "label": "Phase-1A External-Odoo MSP outbound dataset, ABM tooling setup & demo collateral",
+      "label": "Regulated mid-market ABM account list, outbound tooling & live diagnostic demo environment",
+      "cost": 4500.00
+    },
+    {
+      "label": "Phase 1B ingestion & v2 core OVHcloud GPU/compute build budget",
       "cost": 3500.00
-    },
-    {
-      "label": "6-week (630-hr) Sprint 1-3 OVHcloud R&D Foundry & DFSDT QLoRA benchmark GPU compute",
-      "cost": 2800.00
     }
   ],
   "days_per_month": 1,
-  "capacity_per_day": 30,
+  "capacity_per_day": 25,
   "plan_per_day": 14,
-  "ramp_per_day": [2, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 14]
+  "ramp_per_day": [0, 0, 1, 2, 3, 4, 6, 7, 9, 10, 12, 14]
 }

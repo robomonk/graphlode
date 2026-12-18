@@ -1,0 +1,13 @@
+{
+  "id": "P001",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Running inside a single-tenant Sydney or air-gapped VPC enclave with zero outbound internet, zero US AI subprocessors, and no custom Odoo XML views directly answers our banking, defense, and healthcare subprocessor questionnaires without risking our Odoo upgrades. Just as importantly, keeping P1/P2 incidents free of billing friction while routing P3/P4 scope drift privately to SDM chatter—respecting chatter waivers and letting us log QBR Renewal Credits instead of firing off surprise invoices—protects our VIP AYCE renewals, and the local-scrubber fee-at-risk PoV makes starting safe.",
+  "objection": "At A$8,000 a month in hard cash, if we rely mostly on QBR Renewal Credits rather than mid-contract variation quotes to keep VIP clients happy, there is a real cash-flow lag until annual renewals close—and I still have to make sure an overeager SDM doesn't use the scope flags to push variations that sour a key relationship.",
+  "would_change_my_mind": "If any scope note or billing prompt ever touched client-facing Odoo chatter automatically, or if enclave deployment required any outbound internet telemetry or non-sovereign subprocessor, I would walk away immediately.",
+  "price_too_cheap": 2000,
+  "price_cheap": 4500,
+  "price_expensive": 8500,
+  "price_too_expensive": 12000
+}

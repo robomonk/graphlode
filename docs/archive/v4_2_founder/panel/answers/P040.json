@@ -1,0 +1,13 @@
+{
+  "id": "P040",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "We are losing 15-25% of senior L2/L3 hours to out-of-scope firewall work and expired chatter waivers in External-Odoo, and this is the rare tool I won't veto on sovereign compliance because it runs network: none inside our own in-country VPC with a CREST pentest, a <25-dependency SBOM mapped to DISP/CPS 230/NCA/NIS2, and zero custom Odoo XML or endpoint extensions. Keeping P3/P4 flags strictly inside internal SDM mail.message chatter with zero P1/P2 billing friction-backed by a $0-if-I-veto 7-day read-only PoV-makes it safe to approve.",
+  "objection": "Even with internal-only SDM chatter notes instead of automatic client messages, I still worry that excluding paper QBR credits from the 3x ROI hurdle will pressure SDMs to push upfront variation quotes onto flagship AYCE accounts rather than logging goodwill credits, annoying key clients ahead of annual renewal.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 11000
+}

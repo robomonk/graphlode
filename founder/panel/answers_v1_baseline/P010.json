@@ -1,0 +1,13 @@
+{
+  "id": "P010",
+  "buys": false,
+  "purchases_first_month": 0,
+  "reason_code": "trust",
+  "reason": "The flat A$5,000/month pricing beats the per-seat AI bloat I have been burned by, but I cannot get a pre-revenue vendor with zero reference customers and only planned SOC 2 and CREST pen-tests past our CISO and CPS 230 vendor risk review. Even if security cleared a staging test, a 29% completion rate on unseen workflows does not convince me we will hit our 90-day payback bar instead of burying ops in manual exception queues.",
+  "objection": "Stopping 100% of illegal writes is great for compliance, but if Qwen3 still only completes ~29% of complex unseen workflows autonomously—tested on retail and airline benchmarks rather than regulated claims or credit exceptions—my ops team risks drowning in manual approval-queue handoffs and 60-second undo reviews for an uncertified, pre-revenue vendor.",
+  "would_change_my_mind": "A completed independent CREST pen-test and SOC 2 report, at least one regulated financial services or insurance reference customer, and proof on our own historical exception logs that straight-through resolution clears 65%+ with a documented 90-day payback.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 8000,
+  "price_too_expensive": 12000
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P088",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "trust",
+  "reason": "We have had to block Odoo IAP AI, US cloud LLMs, and browser extensions across our NIS2, DORA, and UK FCA client base, so an air-gapped container with a CREST pen-test report and signed <25-dependency SBOM posting straight into Odoo mail.message chatter is the first margin governance tool our CISO gate can actually clear. Starting with a CISO-contingent 7-day read-only historical diagnostic inside our own VPC and capping Week-1 go-live at 90 minutes of SDM review on our top 10-15 highest-burn contracts lets us prove hard recovery before committing SDM weeks.",
+  "objection": "Even if our top 10-15 contracts perform cleanly in the diagnostic, I worry that messy legacy PDF SOWs, informal chatter waivers, and uneven runbooks across all 80+ tenants will eventually break the <5% false-positive bar and drag my SDM into weeks of cleanup anyway—plus the turnkey OVHcloud GPU enclave only covers Sydney and EU, so for strict UK FCA residency accounts we still have to run and fund our own UK GPU VM on top of AUD-billed software fees.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

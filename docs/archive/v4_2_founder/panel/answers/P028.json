@@ -1,0 +1,13 @@
+{
+  "id": "P028",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Staying 100% inside mail.message chatter with zero custom Odoo XML views and zero workflow coding inside an air-gapped in-country VPC avoids both the Odoo upgrade breakage and the Rewst/n8n programmer tax that burned us before. Putting the A$5,000 PoV fee entirely at risk on my SDM confirming >=A$180,000/yr in hard OOS and payroll recovery at under a 5% false-positive rate—with 90 days month-to-month before any annual commitment—clears my L2 payroll benchmark.",
+  "objection": "I still struggle to believe a local air-gapped model can parse our messy client MSAs, SOW riders, and informal account-manager waivers buried in Odoo mail.message chatter at under a 5% false-positive rate, and since your turnkey OVHcloud GPU enclave is only in Sydney/EU, my team still has to fund and maintain in-country UAE/KSA warm-GPU VMs and verify ADHICS alignment ourselves.",
+  "would_change_my_mind": "If the 7-day historical PoV exceeds a 5% false-positive rate on informal mail.message waivers and SOW riders—or demands ongoing developer maintenance and in-country GPU compute that pushes all-in cost past a loaded L2 engineer without hitting 3x hard recovery—I walk away before Month 1.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3000,
+  "price_expensive": 5500,
+  "price_too_expensive": 7500
+}

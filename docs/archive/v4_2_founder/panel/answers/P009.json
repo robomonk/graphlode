@@ -1,0 +1,13 @@
+{
+  "id": "P009",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Running air-gapped inside our own VPC with network: none, zero technician browser extensions, and a CREST pen-test report means we can satisfy banking, defense, and healthcare subprocessor questionnaires without exposing Odoo ticket text or PDF MSAs externally. Crucially, keeping P1/P2 incidents completely free of billing friction while routing P3/P4 scope drift as internal SDM chatter notes—with a one-click QBR credit option and a 7-day read-only historical PoV before touching all 80+ contracts—lets us govern margin without ambushing VIP AYCE clients.",
+  "objection": "Because paper QBR credits are excluded from the 90-day 3x hard-recovery hurdle, I worry our SDM could feel nudged toward pushing variation invoices on sensitive VIP AYCE accounts where logging renewal goodwill is wiser, and I remain skeptical that years of bespoke MSA amendments will stay under a 5% false-positive rate with just a 90-minute Week-1 sign-off.",
+  "would_change_my_mind": "If the 7-day PoV required days of upfront SDM contract cleanup, exceeded a 5% false-positive rate on our historical tickets and MSAs, or lacked UK FCA operational-resilience alignment for our CISO alongside NIS2/DORA, I would flip to a pass.",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 6500,
+  "price_too_expensive": 9000
+}

@@ -1,0 +1,13 @@
+{
+  "id": "P081",
+  "buys": true,
+  "purchases_first_month": 1,
+  "reason_code": "need",
+  "reason": "Every quarter I sit in QBRs trying to defend a 7-10% AYCE uplift without clause-cited proof of the out-of-scope hours my engineers absorbed, because APRA CPS 230, DISP, and Essential Eight force me to block every cloud AI tool and browser extension. Running both the 7-day read-only diagnostic and the container inside our own Australian VPC with zero outbound internet, a CREST pen-test, a <25-dependency SBOM, and a $0 CISO-veto exit finally lets us capture that leakage without exporting client MSAs or ticket chatter.",
+  "objection": "Because our DISP and APRA CPS 230 clients would push back on a third-party OVHcloud enclave, we still have to fund and patch dedicated in-country GPU compute inside our own VPC on top of the A$5,000 monthly fee, and my CISO review will scrutinize whether an offline model genuinely holds a <5% false-positive rate across messy PDF MSAs and chatter waivers.",
+  "would_change_my_mind": "",
+  "price_too_cheap": 1500,
+  "price_cheap": 3500,
+  "price_expensive": 7500,
+  "price_too_expensive": 10000
+}
