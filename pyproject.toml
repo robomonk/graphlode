@@ -70,7 +70,14 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["graphlode.db", "graphlode.sandbox", "graphlode.adapters", "graphlode.runtime", "graphlode.workbench"]
+source = [
+    "graphlode.db",
+    "graphlode.sandbox",
+    "graphlode.adapters",
+    "graphlode.runtime",
+    "graphlode.workbench",
+    "graphlode.brain",
+]
 data_file = "artifacts/.coverage"
 
 [tool.coverage.report]

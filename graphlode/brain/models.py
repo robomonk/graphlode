@@ -1,0 +1,489 @@
+"""Strict Pydantic v2 contracts for Graphlode v2.0.0 Sovereign Company Brain (`graphlode_brain`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from graphlode.db.tx import validate_access_scopes
+from graphlode.sandbox.outbox import validate_tenant_slug
+
+BrainRuleKind = Literal["MUTATION_GUARD", "ACCESS_GUARD", "WORKFLOW_GUARD"]
+BrainRuleSeverity = Literal["BLOCK", "WARN", "WAIVER"]
+BrainSourceKind = Literal["DOCUMENT_MINED", "EMPIRICAL_MINED", "HYBRID_RECONCILED"]
+BrainApprovalStatus = Literal["DRAFT", "CUSTOMER_APPROVED", "CUSTOMER_REJECTED"]
+BrainProcessType = Literal["STAGE_WORKFLOW", "HANDOFF_ROUTING", "APPROVAL_CHAIN"]
+BrainClassificationStatus = Literal["AUTO_INFERRED", "CUSTOMER_CONFIRMED"]
+BrainAccessTargetKind = Literal["NODE", "EVIDENCE_DOC"]
+BrainConflictResolution = Literal["ENFORCE_PROSE", "ADOPT_EMPIRICAL", "CUSTOM_OVERRIDE"]
+
+MAX_BRAIN_INGEST_BYTES = 5 * 1024 * 1024
+MAX_BRAIN_NODES_PER_BATCH = 1000
+MAX_BRAIN_EDGES_PER_BATCH = 2500
+MAX_BRAIN_DOCS_PER_BATCH = 500
+MAX_EVIDENCE_TITLE_BYTES = 2048
+MAX_EVIDENCE_BODY_BYTES = 131072
+
+_SOURCE_SYSTEM_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_RULE_OR_PROC_ID_RE = re.compile(r"^[a-z0-9_]{3,96}$")
+_RULE_TAG_RE = re.compile(r"^[a-z0-9_]{2,48}$")
+
+
+def _normalize_optional_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("Datetime value must be timezone-aware")
+    return dt.astimezone(UTC)
+
+
+def _validate_single_scope(scope: str) -> str:
+    return validate_access_scopes((scope,))[0]
+
+
+def compute_canonical_payload_sha256(payload: dict[str, Any]) -> str:
+    """Compute canonical UTF-8 SHA-256 hex digest matching SQL audit_trail.payload_sha256."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_policy_fingerprint(
+    rules: Sequence[tuple[str, str, str, str, Any]],
+) -> str:
+    """Compute deterministic SHA-256 fingerprint over active (rule_id, kind, tag, severity, ast)."""
+    normalized = [
+        {
+            "rule_id": rid,
+            "rule_kind": rkind,
+            "rule_tag": rtag,
+            "severity": sev,
+            "ast_predicate": ast,
+        }
+        for rid, rkind, rtag, sev, ast in sorted(rules, key=lambda item: item[0])
+    ]
+    encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class _StrictBrainModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class ScrubAttestation(_StrictBrainModel):
+    """Sidecar / offline PII-scrubber attestation metadata attached to ingestion bundles."""
+
+    scrubber_version: str = Field(min_length=1, max_length=64)
+    scrubbed_at: datetime
+    pii_fields_redacted: int = Field(default=0, ge=0)
+    attestation_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("scrubbed_at")
+    @classmethod
+    def _check_scrubbed_at(cls, value: datetime) -> datetime:
+        normalized = _normalize_optional_utc(value)
+        assert normalized is not None
+        return normalized
+
+
+class BrainNodeIn(_StrictBrainModel):
+    """Canonical Tier-1 graph node for `graphlode_brain.nodes`."""
+
+    node_id: str = Field(min_length=1, max_length=256)
+    node_type: str = Field(min_length=1, max_length=64)
+    external_id: str = Field(min_length=1, max_length=256)
+    display_name: str = Field(default="", max_length=512)
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    source_system: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    access_scope: str = "org:default"
+
+    @field_validator("node_id", "node_type", "external_id")
+    @classmethod
+    def _strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Identifier field must be non-empty")
+        return cleaned
+
+    @field_validator("access_scope")
+    @classmethod
+    def _check_scope(cls, value: str) -> str:
+        return _validate_single_scope(value)
+
+
+class BrainEdgeIn(_StrictBrainModel):
+    """Canonical Tier-1 graph edge for `graphlode_brain.edges`."""
+
+    edge_id: str = Field(min_length=1, max_length=256)
+    src_node_id: str = Field(min_length=1, max_length=256)
+    dst_node_id: str = Field(min_length=1, max_length=256)
+    edge_type: str = Field(min_length=1, max_length=64)
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    event_ts: datetime | None = None
+    source_system: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    access_scope: str = "org:default"
+
+    @field_validator("edge_id", "src_node_id", "dst_node_id", "edge_type")
+    @classmethod
+    def _strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Edge identifier field must be non-empty")
+        return cleaned
+
+    @field_validator("event_ts")
+    @classmethod
+    def _check_event_ts(cls, value: datetime | None) -> datetime | None:
+        return _normalize_optional_utc(value)
+
+    @field_validator("access_scope")
+    @classmethod
+    def _check_scope(cls, value: str) -> str:
+        return _validate_single_scope(value)
+
+
+class BrainEvidenceDocIn(_StrictBrainModel):
+    """Canonical Tier-2 evidence document for `graphlode_brain.evidence_docs` (fail-closed)."""
+
+    evidence_id: str = Field(min_length=1, max_length=256)
+    source_system: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    doc_type: str = Field(min_length=1, max_length=64)
+    external_id: str = Field(min_length=1, max_length=256)
+    title: str = ""
+    body_text: str = ""
+    linked_node_id: str | None = Field(default=None, max_length=256)
+    author: str | None = Field(default=None, max_length=256)
+    doc_ts: datetime | None = None
+    is_internal_only: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    access_scope: str = "org:default"
+
+    @field_validator("evidence_id", "doc_type", "external_id")
+    @classmethod
+    def _strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Evidence document identifier must be non-empty")
+        return cleaned
+
+    @field_validator("linked_node_id", "author")
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("title")
+    @classmethod
+    def _check_title_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_EVIDENCE_TITLE_BYTES:
+            raise ValueError(f"title exceeds {MAX_EVIDENCE_TITLE_BYTES} UTF-8 bytes")
+        return value
+
+    @field_validator("body_text")
+    @classmethod
+    def _check_body_bytes(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_EVIDENCE_BODY_BYTES:
+            raise ValueError(f"body_text exceeds {MAX_EVIDENCE_BODY_BYTES} UTF-8 bytes")
+        return value
+
+    @field_validator("doc_ts")
+    @classmethod
+    def _check_doc_ts(cls, value: datetime | None) -> datetime | None:
+        return _normalize_optional_utc(value)
+
+    @field_validator("access_scope")
+    @classmethod
+    def _check_scope(cls, value: str) -> str:
+        return _validate_single_scope(value)
+
+
+class CanonicalBrainIngestionBundle(_StrictBrainModel):
+    """Normalized Two-Tier Hybrid Graph ingestion batch accepted by `/rpc/v1/brain/ingest`."""
+
+    tenant_id: str
+    source_system: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    scrub_attestation: ScrubAttestation | None = None
+    nodes: list[BrainNodeIn] = Field(default_factory=list, max_length=MAX_BRAIN_NODES_PER_BATCH)
+    edges: list[BrainEdgeIn] = Field(default_factory=list, max_length=MAX_BRAIN_EDGES_PER_BATCH)
+    evidence_docs: list[BrainEvidenceDocIn] = Field(
+        default_factory=list, max_length=MAX_BRAIN_DOCS_PER_BATCH
+    )
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+    @model_validator(mode="after")
+    def _validate_non_empty_source(self) -> CanonicalBrainIngestionBundle:
+        if not _SOURCE_SYSTEM_RE.fullmatch(self.source_system):
+            raise ValueError(f"Invalid source_system: {self.source_system!r}")
+        return self
+
+
+class BrainIngestResponse(_StrictBrainModel):
+    """Response from `POST /rpc/v1/brain/ingest`."""
+
+    tenant_id: str
+    nodes_upserted: int
+    edges_upserted: int
+    docs_upserted: int
+    audit_seq: int
+    entry_hash: str
+
+
+class BrainViolationItem(_StrictBrainModel):
+    """Single deterministic rule violation or warning emitted by `sp_verify_*`."""
+
+    rule_id: str
+    rule_kind: str
+    rule_tag: str
+    source_doc_id: str | None = None
+    severity: str
+    violation_code: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
+class BrainVerifyRequest(_StrictBrainModel):
+    """Request for `POST /rpc/v1/brain/verify` (pre-flight SAVEPOINT payload firewall)."""
+
+    tenant_id: str
+    payload: dict[str, Any]
+    waiver_evidence_id: str | None = Field(default=None, max_length=256)
+    rule_tags: list[str] | None = None
+    include_draft: bool = False
+    access_scopes: list[str] = Field(default_factory=lambda: ["org:default"])
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+    @field_validator("rule_tags")
+    @classmethod
+    def _check_rule_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for tag in value:
+            t = tag.strip()
+            if not _RULE_TAG_RE.fullmatch(t):
+                raise ValueError(f"Invalid rule_tag: {tag!r}")
+            cleaned.append(t)
+        return cleaned
+
+    @field_validator("access_scopes")
+    @classmethod
+    def _check_scopes(cls, value: list[str]) -> list[str]:
+        return list(validate_access_scopes(value))
+
+
+class BrainVerifyResponse(_StrictBrainModel):
+    """Response from `POST /rpc/v1/brain/verify`."""
+
+    allowed: bool
+    violations: list[BrainViolationItem] = Field(default_factory=list)
+    warnings: list[BrainViolationItem] = Field(default_factory=list)
+    policy_fingerprint_sha256: str
+    latency_ms: float
+
+
+class BrainAccessCheckRequest(_StrictBrainModel):
+    """Request for `POST /rpc/v1/brain/access_check`."""
+
+    tenant_id: str
+    requester_role: str = Field(min_length=1, max_length=64)
+    requester_contact: str = Field(default="", max_length=256)
+    target_kind: BrainAccessTargetKind
+    target_id: str = Field(min_length=1, max_length=256)
+    include_draft: bool = False
+    access_scopes: list[str] = Field(default_factory=lambda: ["org:default"])
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+    @field_validator("requester_role", "target_id")
+    @classmethod
+    def _strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must be non-empty")
+        return cleaned
+
+    @field_validator("access_scopes")
+    @classmethod
+    def _check_scopes(cls, value: list[str]) -> list[str]:
+        return list(validate_access_scopes(value))
+
+
+class BrainAccessCheckResponse(_StrictBrainModel):
+    """Response from `POST /rpc/v1/brain/access_check`."""
+
+    allowed: bool
+    violations: list[BrainViolationItem] = Field(default_factory=list)
+    policy_fingerprint_sha256: str
+    latency_ms: float
+
+
+class BrainRetrieveRequest(_StrictBrainModel):
+    """Request for `POST /rpc/v1/brain/retrieve` (fail-closed GIN FTS evidence lookup)."""
+
+    tenant_id: str
+    query: str = Field(min_length=1, max_length=512)
+    requester_role: str = Field(default="INTERNAL_STAFF", min_length=1, max_length=64)
+    doc_types: list[str] | None = None
+    limit: int = Field(default=10, ge=1, le=50)
+    access_scopes: list[str] = Field(default_factory=lambda: ["org:default"])
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+    @field_validator("query", "requester_role")
+    @classmethod
+    def _strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must be non-empty")
+        return cleaned
+
+    @field_validator("access_scopes")
+    @classmethod
+    def _check_scopes(cls, value: list[str]) -> list[str]:
+        return list(validate_access_scopes(value))
+
+
+class BrainEvidenceHit(_StrictBrainModel):
+    """Prompt-injection-escaped evidence search hit returned by `/rpc/v1/brain/retrieve`."""
+
+    evidence_id: str
+    doc_type: str
+    external_id: str
+    title: str
+    excerpt: str
+    linked_node_id: str | None = None
+    is_internal_only: bool
+    classification_status: BrainClassificationStatus
+    rank: float
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class BrainRetrieveResponse(_StrictBrainModel):
+    """Response from `POST /rpc/v1/brain/retrieve`."""
+
+    tenant_id: str
+    requester_role: str
+    hits: list[BrainEvidenceHit] = Field(default_factory=list)
+    latency_ms: float
+
+
+class BrainBacktestSummary(_StrictBrainModel):
+    """Rolled-back historical SAVEPOINT backtest statistics for a single mined rule."""
+
+    records_probed: int = 0
+    violations_flagged: int = 0
+    violation_rate_pct: float = 0.0
+    approved_or_accepted_flagged: int = 0
+    waiver_linked_count: int = 0
+    drift_warning: bool = False
+    savepoint_p50_ms: float = 0.0
+    savepoint_p95_ms: float = 0.0
+    sample_violations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class BrainRuleRecord(_StrictBrainModel):
+    """Hydrated `graphlode_brain.mined_rules` row."""
+
+    tenant_id: str
+    rule_id: str
+    rule_kind: BrainRuleKind
+    rule_tag: str
+    rule_title: str
+    plain_english: str
+    severity: BrainRuleSeverity
+    ast_predicate: dict[str, Any]
+    source_kind: BrainSourceKind
+    source_doc_id: str | None = None
+    evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
+    prose_vs_data_conflict: dict[str, Any] | None = None
+    backtest_summary: dict[str, Any] = Field(default_factory=dict)
+    access_scope: str = "org:default"
+    status: BrainApprovalStatus
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+
+
+class BrainProcessMapRecord(_StrictBrainModel):
+    """Hydrated `graphlode_brain.process_maps` row."""
+
+    tenant_id: str
+    process_id: str
+    process_name: str
+    process_type: BrainProcessType
+    plain_english: str
+    stages: list[dict[str, Any]] = Field(default_factory=list)
+    transitions: list[dict[str, Any]] = Field(default_factory=list)
+    model_config_data: dict[str, Any] = Field(default_factory=dict)
+    anomalies: list[dict[str, Any]] = Field(default_factory=list)
+    empirical_support: int = 0
+    anomalies_detected: int = 0
+    access_scope: str = "org:default"
+    status: BrainApprovalStatus
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+
+
+class BrainAuditVerifyResult(_StrictBrainModel):
+    """Result of `verify_brain_audit_chain` / `verify_brain_audit_chain_tail`."""
+
+    valid: bool
+    checked_rows: int
+    first_broken_seq: int | None = None
+    expected_hash: str | None = None
+    actual_hash: str | None = None
+
+
+class BrainMineAndBacktestResult(_StrictBrainModel):
+    """Summary returned after mining Two-Tier Hybrid Graph + historical SAVEPOINT backtest."""
+
+    tenant_id: str
+    rules_upserted: int
+    rules_preserved_reviewed: int
+    processes_upserted: int
+    processes_preserved_reviewed: int
+    prose_vs_data_conflicts: int
+    field_contradictions_detected: int
+    records_backtested: int
+    savepoint_p50_ms: float
+    savepoint_p95_ms: float
+    audit_seq: int
+    entry_hash: str
+    wall_ms: float
+
+
+def validate_rule_or_process_id(identifier: str) -> str:
+    """Validate SQL regex `^[a-z0-9_]{3,96}$` for rule_id / process_id."""
+    cleaned = identifier.strip()
+    if not _RULE_OR_PROC_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid rule/process identifier: {identifier!r}")
+    return cleaned
+
+
+def is_valid_sha256_hex(value: str) -> bool:
+    """Check whether value is a 64-character lowercase hex SHA-256 string."""
+    return bool(_SHA256_HEX_RE.fullmatch(value))

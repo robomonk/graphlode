@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,7 +50,7 @@ def validate_tenant_slug(tenant_id: str) -> str:
     return cleaned
 
 
-def validate_access_scopes(access_scopes: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+def validate_access_scopes(access_scopes: Sequence[str]) -> tuple[str, ...]:
     """Validate non-empty `graphlode.access_scopes` values (`domain:slug` regex)."""
     cleaned: list[str] = []
     for raw in access_scopes:
@@ -171,7 +171,7 @@ def tenant_transaction(
     pool: _PoolProtocol,
     tenant_id: str,
     *,
-    access_scopes: tuple[str, ...] | list[str] = ("org:default",),
+    access_scopes: Sequence[str] = ("org:default",),
     advisory_lock_domain: int | None = None,
     lock_timeout: str = "250ms",
     statement_timeout: str = "2s",

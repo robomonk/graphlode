@@ -498,6 +498,8 @@ def create_sandbox_app(
     vllm_client: Any | None = None,
     embedding_provider: Any | None = None,
     internal_rpc_token: str | None = None,
+    ingest_sidecar_token: str | None = None,
+    require_brain_scrub_attestation: bool | None = None,
     allow_unauthenticated_uds_dev: bool | None = None,
     trust_forwarded_proto: bool | None = None,
     session_max_age_seconds: int | None = None,
@@ -510,6 +512,7 @@ def create_sandbox_app(
         OdooRpcClient,
         OdooRpcConfig,
     )
+    from graphlode.brain.api import create_brain_router
     from graphlode.runtime.api import create_context_router, create_runtime_router
     from graphlode.runtime.vllm_client import (
         VllmConfig,
@@ -553,6 +556,19 @@ def create_sandbox_app(
         (internal_rpc_token.strip() or None)
         if internal_rpc_token is not None
         else (read_env_or_file("GRAPHLODE_INTERNAL_RPC_TOKEN", "") or None)
+    )
+    resolved_ingest_sidecar_token = (
+        (ingest_sidecar_token.strip() or None)
+        if ingest_sidecar_token is not None
+        else (read_env_or_file("GRAPHLODE_INGEST_SIDECAR_TOKEN", "") or None)
+    )
+    resolved_require_scrub = (
+        require_brain_scrub_attestation
+        if require_brain_scrub_attestation is not None
+        else (
+            resolved_ingest_sidecar_token is not None
+            or os.environ.get("GRAPHLODE_NETWORK_PROFILE", "").strip().lower() == "archive-pov"
+        )
     )
     resolved_allow_unauth = (
         allow_unauthenticated_uds_dev
@@ -692,6 +708,12 @@ def create_sandbox_app(
     )
     app.add_middleware(_RequestIdMiddleware)
 
+    @app.exception_handler(GraphlodeConstraintError)
+    async def _gl_constraint_error_handler(
+        _request: Request, exc: GraphlodeConstraintError
+    ) -> JSONResponse:
+        return constraint_error_json(exc)
+
     @app.exception_handler(psycopg.Error)
     async def _pg_error_handler(request: Request, exc: psycopg.Error) -> JSONResponse:
         req_id = getattr(request.state, "request_id", uuid4().hex)
@@ -821,6 +843,15 @@ def create_sandbox_app(
         create_context_router(
             pool=container.get_pool,
             internal_rpc_token=resolved_token,
+            allow_unauthenticated=resolved_allow_unauth,
+        )
+    )
+    app.include_router(
+        create_brain_router(
+            pool=container.get_pool,
+            internal_rpc_token=resolved_token,
+            ingest_sidecar_token=resolved_ingest_sidecar_token,
+            require_scrub_attestation=resolved_require_scrub,
             allow_unauthenticated=resolved_allow_unauth,
         )
     )
