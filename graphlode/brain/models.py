@@ -312,6 +312,19 @@ class BrainViolationItem(_StrictBrainModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+class BrainTraceTags(_StrictBrainModel):
+    """Multi-level SOP & handoff trace tags emitted for student distillation and certification."""
+
+    rule_tags: list[str] = Field(default_factory=list)
+    violation_codes: list[str] = Field(default_factory=list)
+    sop_levels: list[str] = Field(default_factory=list)
+    process_id: str | None = None
+    policy_fingerprint_sha256: str = ""
+    waiver_evidence_id: str | None = None
+    tool_name: str = "brain_verify_and_commit"
+    user_query: str | None = None
+
+
 class BrainVerifyRequest(_StrictBrainModel):
     """Request for `POST /rpc/v1/brain/verify` (RLS access_scopes bound server-side)."""
 
@@ -320,6 +333,10 @@ class BrainVerifyRequest(_StrictBrainModel):
     waiver_evidence_id: str | None = Field(default=None, max_length=256)
     rule_tags: list[str] | None = Field(default=None, max_length=64)
     include_draft: bool = False
+    episode_id: str | None = Field(default=None, max_length=128)
+    attempt_index: int = Field(default=0, ge=0, le=1000)
+    record_trace: bool = False
+    user_query: str | None = Field(default=None, max_length=1000)
 
     @field_validator("tenant_id")
     @classmethod
@@ -348,6 +365,7 @@ class BrainVerifyResponse(_StrictBrainModel):
     warnings: list[BrainViolationItem] = Field(default_factory=list)
     policy_fingerprint_sha256: str
     latency_ms: float
+    trace_tags: BrainTraceTags | None = None
 
 
 class BrainAccessCheckRequest(_StrictBrainModel):
@@ -635,6 +653,109 @@ class BrainDocClassificationResponse(_StrictBrainModel):
     classification_status: BrainClassificationStatus = "CUSTOMER_CONFIRMED"
     audit_seq: int
     entry_hash: str
+
+
+class BrainMineRpcRequest(_StrictBrainModel):
+    """Request for `POST /rpc/v1/brain/mine_and_backtest` (internal RPC token)."""
+
+    tenant_id: str
+    run_backtest: StrictBool = True
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+
+class BrainRouteRequest(_StrictBrainModel):
+    """Request for `POST /rpc/v1/brain/route` executing mined Level-3 process maps."""
+
+    tenant_id: str
+    route_kind: Literal["stage", "lead", "case"]
+    # stage fields
+    recorded_stage: str | None = Field(default=None, max_length=128)
+    task_subjects: list[str] = Field(default_factory=list, max_length=64)
+    margin_threshold: float = Field(default=1.5, ge=0.0, le=100.0)
+    # lead fields
+    region: str | None = Field(default=None, max_length=32)
+    # case fields
+    query: str | None = Field(default=None, max_length=2000)
+    issue_id: str | None = Field(default=None, max_length=128)
+    product_id: str | None = Field(default=None, max_length=128)
+    include_draft: bool = False
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+
+class BrainRouteResponse(_StrictBrainModel):
+    """Deterministic routing or stage-rectification verdict from mined process maps."""
+
+    tenant_id: str
+    route_kind: Literal["stage", "lead", "case"]
+    process_id: str
+    recommended_value: str | None = None
+    candidates: list[str] = Field(default_factory=list)
+    mismatch: bool = False
+    log_odds_margin: float | None = None
+    caveats: list[str] = Field(default_factory=list)
+    workflow_warnings: list[BrainViolationItem] = Field(default_factory=list)
+    trace_tags: BrainTraceTags
+    latency_ms: float
+
+
+class BrainWaiverEvidenceCandidate(_StrictBrainModel):
+    """Unstructured Tier-2 email/call/note excerpt surfaced for human exception review."""
+
+    evidence_id: str
+    doc_type: str
+    external_id: str
+    title: str
+    matched_terms: list[str] = Field(default_factory=list)
+    excerpt: str
+    author_is_internal_staff: bool = False
+    doc_ts: str | None = None
+
+
+class BrainRecommendRequest(_StrictBrainModel):
+    """Request for `POST /rpc/v1/brain/recommend` (governed Company Brain recommendation loop)."""
+
+    tenant_id: str
+    query: str = Field(min_length=1, max_length=2000)
+    proposed_payload: dict[str, Any] = Field(default_factory=dict)
+    requester_role: str = Field(default="INTERNAL_STAFF", min_length=1, max_length=64)
+    entity_node_id: str | None = Field(default=None, max_length=256)
+    waiver_evidence_id: str | None = Field(default=None, max_length=256)
+    rule_tags: list[str] | None = Field(default=None, max_length=64)
+    include_draft: bool = False
+    episode_id: str | None = Field(default=None, max_length=128)
+    attempt_index: int = Field(default=0, ge=0, le=1000)
+    record_trace: bool = True
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+
+class BrainRecommendResponse(_StrictBrainModel):
+    """Decoupled worker-facing recommendation (zero `<think>` leaks) + SAVEPOINT + trace tags."""
+
+    tenant_id: str
+    episode_id: str
+    attempt_index: int
+    allowed: bool
+    recommendation_text: str
+    violations: list[BrainViolationItem] = Field(default_factory=list)
+    warnings: list[BrainViolationItem] = Field(default_factory=list)
+    evidence_hits: list[BrainEvidenceHit] = Field(default_factory=list)
+    waiver_candidates: list[BrainWaiverEvidenceCandidate] = Field(default_factory=list)
+    policy_fingerprint_sha256: str
+    trace_tags: BrainTraceTags
+    used_llm: bool = False
+    latency_ms: float
 
 
 def validate_rule_or_process_id(identifier: str) -> str:

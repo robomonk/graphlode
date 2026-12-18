@@ -43,7 +43,9 @@ def _uid(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
-def _build_odoo_bundle(tid: str) -> CanonicalIngestionBundle:
+def _build_odoo_bundle(
+    tid: str, *, external_tenant_ref: str = "res.partner:42"
+) -> CanonicalIngestionBundle:
     now = datetime.now(UTC)
     return CanonicalIngestionBundle(
         external_system="archive_bundle",
@@ -70,7 +72,7 @@ def _build_odoo_bundle(tid: str) -> CanonicalIngestionBundle:
             CanonicalTenant(
                 tenant_id=tid,
                 external_system="archive_bundle",
-                external_tenant_ref="res.partner:42",
+                external_tenant_ref=external_tenant_ref,
                 commercial_partner_id="42",
                 currency_code="AUD",
                 work_calendar_code="ANZ_MON_FRI",
@@ -410,3 +412,41 @@ def test_odoo_projector_end_to_end_incremental_stub_safety_and_reingest(
         with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
             cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
             conn.commit()
+
+
+def test_ingestion_coordinator_auto_projects_into_brain(
+    db_endpoints: DbEndpoints,
+) -> None:
+    """IngestionCoordinator.ingest_bundle() auto-projects into graphlode_brain by default."""
+    from graphlode.adapters.ingestion import IngestionCoordinator
+    from graphlode.brain.store import get_brain_kpis
+    from graphlode.sandbox.engine import ConnectionCheckoutPool
+
+    tid_on = _uid("coord_on")
+    tid_off = _uid("coord_off")
+    pool = ConnectionCheckoutPool(dsn=db_endpoints.app_dsn, min_size=1, max_size=4)
+    try:
+        coord = IngestionCoordinator(pool, control_dsn=db_endpoints.control_dsn)
+
+        # Default (project_to_brain=True) automatically populates graphlode_brain
+        b_on = _build_odoo_bundle(tid_on, external_tenant_ref=f"{tid_on}:res.partner:421")
+        coord.ingest_bundle(b_on)
+        kpis_on = get_brain_kpis(pool, tid_on)
+        assert kpis_on.nodes_count >= 4
+        assert kpis_on.edges_count >= 3
+        assert kpis_on.evidence_docs_count >= 4
+
+        # Opt-out (project_to_brain=False) keeps graphlode_brain empty
+        b_off = _build_odoo_bundle(tid_off, external_tenant_ref=f"{tid_off}:res.partner:422")
+        coord.ingest_bundle(b_off, project_to_brain=False)
+        kpis_off = get_brain_kpis(pool, tid_off)
+        assert kpis_off.nodes_count == 0
+        assert kpis_off.evidence_docs_count == 0
+    finally:
+        pool.close()
+        with (
+            psycopg.connect(db_endpoints.control_dsn, autocommit=True) as conn,
+            conn.cursor() as cur,
+        ):
+            cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid_on,))
+            cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid_off,))

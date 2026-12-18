@@ -714,7 +714,7 @@ def create_sandbox_app(
 
     app = FastAPI(
         title="Graphlode Sovereign Company Brain & Savepoint Sandbox RPC",
-        version="2.0.0",
+        version="2.1.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -868,6 +868,8 @@ def create_sandbox_app(
             allow_internal_ingest_fallback=allow_internal_ingest_fallback,
             require_scrub_attestation=resolved_require_scrub,
             allow_unauthenticated=resolved_allow_unauth,
+            trajectory_sink=trajectory_sink,
+            vllm_client=resolved_vllm_client,
         )
     )
     app.include_router(

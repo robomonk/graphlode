@@ -2452,7 +2452,7 @@ def test_v0_1_2_defect_2026_005_set_constraints_immediate_cannot_bypass_trigger(
                 pcur.execute("ROLLBACK TO SAVEPOINT sp_probe_imm; RELEASE SAVEPOINT sp_probe_imm;")
 
         _ = probe
-        assert graphlode.__version__ == "2.0.0"
+        assert graphlode.__version__ == "2.1.0"
     finally:
         pool.close()
         _cleanup_tenant(db_endpoints.control_dsn, tid)

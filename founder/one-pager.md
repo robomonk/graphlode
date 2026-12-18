@@ -1,6 +1,6 @@
 # Graphlode — One-Page Business Brief (`v5.0`)
 
-* **Legal Entity:** Huginn Pty Ltd (Australia) trading as **Graphlode** | **Date:** December 17, 2026 | **Computed Plan Verdict:** **`Not yet`** *(unit economics pass; cold simulated buyer demand fails at `0%` pending pre-spend trust gate)*
+* **Legal Entity:** Huginn Pty Ltd (Australia) trading as **Graphlode** | **Date:** December 18, 2026 | **Computed Plan Verdict:** **`Not yet`** *(unit economics & technical `v2.1.0` proof pass; cold simulated buyer demand fails at `0%` pending Founding Design Partners + CREST/SOC 2)*
 
 ---
 
@@ -28,12 +28,15 @@ Regulated mid-market enterprises (`50–1,000` staff across ANZ, GCC, and UK/EU)
 | **Simulated Cold Buyer Panel** | **0 buy · 20 pass (`0%`)** | **FAILS `25%` bar** — `20/20` passed on cold pre-revenue/uncertified "Customer Zero" trust wall |
 
 ## 4. Evidence & Honest Gaps
-* **Proven Today:** `v0.2.1` hardened sovereign substrate (`7/24` hash-pinned SBOM, `140/140` tests, `90.19%` branch cov, `0` CVEs) + `3,650` `tau-bench` episodes proving **`0 / 1,940` (`0.00%`) escaped illegal DB writes** at `3.95–5.74 ms` p50 (vs. `21%–25%` baseline) and **`+10.0 pp` `pass^1` (`p = 0.0414`) / `2×` `pass^2` / `9×` passing writes** zero-shot on unseen Airline, while proving why replay certification is required (SFT & single-wave GRPO regressed Retail).
+* **Proven Today (`v2.1.0` Shipped):**
+  * **Production `v2.1.0` Sovereign Company Brain Core:** `7/24` hash-pinned SBOM, `15` migrations + `7` repeatable SQL modules (additive pure-relational `graphlode_brain` Two-Tier Hybrid Graph + closed-AST `<5 ms` `SAVEPOINT` compiler), Screen D Customer Validation Workbench + Printable Diagnostic Reports, Multi-Level SOP Trace Tags into `TrajectorySink`, offline Slow-Loop `AM-Distill`/`DFSDT`/`GRPO` + `certify.py` pipeline, `>=90%` branch coverage, `0` CVEs.
+  * **Phase 1B Messy-Enterprise Extraction (`CRMArena-Pro`, `660` blind tasks on CPU, zero peeking):** Auto-mined `24` rules + `3` process maps from `5,287` nodes / `4,977` unstructured docs in `11.1s`, surfacing `PROSE_VS_DATA_CONFLICT` (`30.42%` vs `77.13%`), `HIGH_HISTORICAL_DRIFT`, and `FIELD_CONTRADICTION` (`384` records) — scoring **`100.0%`** confidential blocking, **`98.0%`** quote approval (`3.96 ms` p50), **`97.5%`** PII blocking, **`94.0%`** case routing, and **`90.0%`** lead routing.
+  * **Zero-Illegal-Write Agent Proof (`3,650` `tau-bench` episodes):** **`0 / 1,940` (`0.00%`) escaped illegal DB writes** at `3.95–5.74 ms` p50 (vs. `21%–25%` baseline) and **`+10.0 pp` `pass^1` (`p = 0.0414`) / `2×` `pass^2` / `9×` passing writes** zero-shot on unseen Airline, while proving why replay certification is mandatory (SFT & single-wave GRPO regressed Retail).
 * **Competitor Gap ([competitors.md](file:///home/ubuntu/graphlode/founder/competitors.md)):** Horizontal AI workspaces (`Glean`, `Dust`, `Credal.ai`, `Cohere North 2`, `Palantir AIP`, `Copilot Studio`) are crowded, but **none** combines `<5 ms` deterministic SQL pre-write verification + flat `A\$5,000/mo` pricing + replay-gated model upgrades.
-* **Unproven Gaps Blocking Verdict:** **(1)** Phase 1B messy multi-source rule extraction not yet benchmarked; **(2)** v2 domain-agnostic schema not yet built; **(3)** `0` paying customers, `0` completed CREST/SOC 2 reports (causing `0/20` cold panel pass and `0 FUND · 1 FUND IF · 2 PASS` Board vote).
+* **Honest Remaining Commercial Gaps Blocking Verdict:** Both technical gaps from the Dec 17 Board review (Phase 1B messy-data extraction + generalized `v2` Company Brain schema/Workbench) are **now shipped and verified in `v2.1.0`**. What remains unproven is strictly **commercial & external assurance**: **`0` paying customers**, **`0` signed LOIs**, and **`0` completed CREST/SOC 2 reports** (the structural trust wall behind the `0/20` cold panel pass).
 
 ## 5. Use of Funds & Current Ask
-* **Immediate Pre-Spend Gate (`< A\$500`, Dec 18 – Jan 8, 2027):** Zero external capital required first. Execute CPU Phase 1B proof + `25` direct executive calls to sign **`>= 2` Founding Design Partners** (`A\$0` upfront offline diagnostic) and `>= 3` conditional cold diagnostic commitments.
+* **Immediate Pre-Spend Gate (`< A\$500`, Dec 18 – Jan 8, 2027):** Zero external capital required first. With `v2.1.0` and CPU Phase 1B proof complete, execute `25` direct executive calls to sign **`>= 2` Founding Design Partners** (`A\$0` upfront offline diagnostic) and `>= 3` conditional cold diagnostic commitments.
 * **Post-Gate Seed / Working-Capital Ask (`A\$150,000–A\$200,000` AUD / YC Spring 2027 Target):** Funds the `A\$48,500` startup gate (`A\$18.5K` CREST pen-test, `A\$16K` SOC 2 Type I report, legal/IP, ABM) plus `A\$90,515` working-capital runway through Month-7 break-even (`A\$139,015` peak trough + buffer) once Founding Design Partners #1–#2 validate real-world extraction and conversion.
 
 *Note: Panel data represents simulated buyers and financial figures are projections from explicit inputs; confirm demand with real customers and costs with written vendor quotes before spending. Not financial, legal, or tax advice.*

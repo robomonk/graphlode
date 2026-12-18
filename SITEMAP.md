@@ -2,7 +2,7 @@
 
 Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and drift reviews.
 
-## 1. Active Engineering, Operations & Scope Governance (`v5.0` / `v2.0` Company Brain + Frozen `v0.2.1`)
+## 1. Active Engineering, Operations & Scope Governance (`v5.0` / `v2.1` Company Brain + Frozen `v0.2.1`)
 - [README.md](./README.md) — Day-1 Quickstart (`archive-pov` & `private-vlan`), architecture overview, `GL001`–`GL010` constraint matrix, domain glossary, and dual-versioning guide.
 - [AGENTS.md](./AGENTS.md) — Immutable repository engineering laws (`v5.0`): `<25` (`7 / 24`) hash-pinned permissive SBOM with codified narrow `psycopg*` (`LGPL-3.0-only`) carve-out, additive `graphlode_brain` Two-Tier Hybrid Graph (`ESC-08`), Customer Validation Sign-Off Gate (`ESC-09`), Two-Speed Learning & Quarterly Certification Gate (`ESC-10`), Opt-In Connector Sidecars (`ESC-11`), `FORCE RLS`, parameterized AGE isolation, `private-vlan`/`archive-pov` profiles, and `mail.mt_note` non-leakage.
 - [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md) — Active `v5.0` Elephant scope, YAGNI freeze, Two-Loop commercial invariants, and ratified Module `01`–`11` lineage.
@@ -11,7 +11,7 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
 - [docs/milestone_report_master_memory_v0_1_3.md](./docs/milestone_report_master_memory_v0_1_3.md) — Historical `v0.1.3` Master Handoff Memory (`219d500`, `12` SQL migrations, `107/107` tests @ `90.08%`).
 - [docs/milestone_report_master_memory_v0_1_0.md](./docs/milestone_report_master_memory_v0_1_0.md) — Historical `v0.1.0` Milestone Report (`69d4b81`, Modules `01–05`).
 - [docs/multi_enclave_foundry_proving_ground.md](./docs/multi_enclave_foundry_proving_ground.md) — Active Four-Enclave Clean-Room Operational Architecture (`Enclaves A/B/C/D`), Double-Blind Buyer PoV Protocol, Open-Weight Distillation & 5-Arm Ablation Proving Ground.
-- [docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) — EGM technical design specifications (`01`–`10`):
+- [docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) — EGM technical design specifications (`01`–`12`):
   - [docs/designs/01_substrate_and_ledger.md](./docs/designs/01_substrate_and_ledger.md) (+ [concepts brief](./docs/designs/01_substrate_and_ledger_concepts_brief.md)) — Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger (amended in `v0.2.1` by Spec `10`).
   - [docs/designs/02_savepoint_sandbox_and_undo.md](./docs/designs/02_savepoint_sandbox_and_undo.md) (+ [concepts brief](./docs/designs/02_savepoint_sandbox_and_undo_concepts_brief.md)) — Speculative Savepoint Sandbox, Cumulative 50-Ticket Probe, 60-Second Undo & `mail.mt_note` Outbox (amended in `v0.2.1` by Spec `10`).
   - [docs/designs/03_odoo_adapter_and_scrubber.md](./docs/designs/03_odoo_adapter_and_scrubber.md) (+ [concepts brief](./docs/designs/03_odoo_adapter_and_scrubber_concepts_brief.md)) — External-Odoo & Archive Adapters, Bilingual MSA Parser, `graphlode_scrub.py` & 300-Ticket Planted-Oracle Parity (amended in `v0.2.1` by Spec `10`).
@@ -23,6 +23,7 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - [docs/designs/09_v0_1_4_enclave_c_parser_waiver_scrubber_hardening.md](./docs/designs/09_v0_1_4_enclave_c_parser_waiver_scrubber_hardening.md) — `v0.1.4` Enclave C Parser, Waiver, Scrubber & Manifest Hardening (`DEFECT-2026-012`..`015`).
   - [docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md](./docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md) — `v0.2.0` Declarative SOP-SAVEPOINT (`tenant_sop_predicates`, `GL010`) & Commercial Engine (`DEFECT-2026-016`..`017`) + `v0.2.1` Security, Concurrency, SQL Modularization (`sql/functions/`), RBAC, `worker-vlan`, and `private-vlan` TLS Hardening.
   - [docs/designs/11_v2_0_company_brain_platform.md](./docs/designs/11_v2_0_company_brain_platform.md) — `v2.0` Sovereign Company Brain Platform (`v5.0` / `ESC-08`–`ESC-11`): additive `graphlode_brain` Two-Tier Hybrid Graph, Front-Door Process & Policy Miner (4 conflict/quality detectors), Customer Validation Workbench (`Screen D`), Connector #1 (Odoo 19), `strip_thinking_for_user()`, and Quarterly Model Certification Harness.
+  - [docs/designs/12_v2_1_company_brain_runtime_and_trace_pipeline.md](./docs/designs/12_v2_1_company_brain_runtime_and_trace_pipeline.md) — `v2.1` Company Brain Runtime (`/route`, `/recommend`, `/mine_and_backtest`), Multi-Level SOP Trace Tags (`LEVEL_1`/`LEVEL_2`/`LEVEL_3`) into `TrajectorySink`, auto-wired Odoo projection, Company-Brain-first Workbench + Printable Diagnostic Reports, and offline Slow-Loop training/ablation pipeline (`scripts/training/`, `scripts/evals/`).
 
 ## 2. Canonical Empirical Validation Artifacts & Strategic Roadmap (`founder/` — `v5.0` Company Brain Pivot)
 - [founder/CONTEXT.md](./founder/CONTEXT.md) — `v5.0` Sovereign Executable Company Brain strategy, Two-Loop Fast/Slow model, `tau-bench` (`3,650` eps) + `CRMArena-Pro` (`660` blind tasks) empirical evidence.

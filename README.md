@@ -1,9 +1,9 @@
 # Graphlode
 
-**Sovereign Executable Company Brain Platform & Double-Entry Conservation Ledger (`v2.0.0`)**
+**Sovereign Executable Company Brain Platform & Double-Entry Conservation Ledger (`v2.1.0`)**
 
 * **Legal Entity:** Huginn Pty Ltd (Australia) trading as **Graphlode**
-* **Current Software Release:** `v2.0.0` (`tag: v2.0.0`, see [Dual-Versioning Guide](#dual-versioning-guide))
+* **Current Software Release:** `v2.1.0` (`tag: v2.1.0`, see [Dual-Versioning Guide](#dual-versioning-guide))
 * **Governing Laws:** [AGENTS.md](./AGENTS.md) (`v5.0`) & [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md) (`v5.0`)
 
 Graphlode installs inside a regulated enterprise's own VPC or air-gapped environment as a single-engine **PostgreSQL 17** (`Apache AGE v1.7.0` + `pgvector v0.8.0` + `btree_gist`) appliance. It ingests operational records, ERP handoffs, tickets, and policy documents into an additive **Two-Tier Hybrid Company Brain** (`graphlode_brain`), mines executable closed-AST `SAVEPOINT` policy predicates and operational process maps, surfaces prose-vs-data conflicts, historical drift, and field contradictions for explicit human sign-off in the **Customer Validation Workbench (`Screen D`)**, and enforces every AI agent or worker action through `<5 ms` rolled-back PostgreSQL `SAVEPOINT` checks (`0%` escaped illegal writes) with decoupled deterministic audit trails. Legacy `v0.2.1` External-Odoo commercial ledger, bilingual MSA/SOW reconciliation, internal-only `mail.mt_note` outbox, and 60-second undo remain preserved backward-compatibly in full.
@@ -18,10 +18,10 @@ Graphlode installs inside a regulated enterprise's own VPC or air-gapped environ
   - **`graphlode_ops` (`7` operational tables):** `outbox_queue`, `sync_cursors`, `triage_queue`, `chain_checkpoints`, `wb_revoked_sessions`, `wb_session_watermark`, `schema_functions`.
 - **Company Brain Platform Services (`graphlode-app`):**
   - **Front-Door Miner & Backtester (`graphlode/brain/miner.py`, `savepoint.py`):** Mines `tiered_cap`, `collection_requires`, `collection_forbids_pair`, `collection_qty_cap`, `approval_gate`, `waiver_policy`, `access_scope_check`, and `workflow_stage_check` rules + empirical `STAGE_WORKFLOW` / `HANDOFF_ROUTING` / `APPROVAL_CHAIN` process maps strictly into `DRAFT`. Automatically flags `PROSE_VS_DATA_CONFLICT` (requiring explicit human resolution), hybrid `HIGH_HISTORICAL_DRIFT`, and `FIELD_CONTRADICTION` before live activation.
-  - **Pre-Flight Policy Firewall API (`graphlode/brain/api.py`):** `POST /rpc/v1/brain/ingest` (authenticated exclusively via dedicated `GRAPHLODE_INGEST_SIDECAR_TOKEN`, isolated from `GRAPHLODE_INTERNAL_RPC_TOKEN`), `POST /rpc/v1/brain/mine_and_backtest`, `POST /rpc/v1/brain/verify`, `POST /rpc/v1/brain/access_check`, `POST /rpc/v1/brain/retrieve`, and zero-I/O `odoo_projector.py` (`CanonicalIngestionBundle -> CanonicalBrainIngestionBundle`).
-  - **Local Workbench (`Screens A / B / C / D`):** Adds **Screen D** (`/workbench/tenants/{tid}/brain`) for `SDM_ADMIN` sign-off (`DRAFT -> CUSTOMER_APPROVED | CUSTOMER_REJECTED`), mandatory conflict resolution, per-document Public vs. Internal-Only access toggles (`POST .../brain/docs/classification`), and DB-backed `company_brain_skill.md` export (`GET .../brain/skill.md`, sandboxed CSP), alongside Screens A/B/C and read-only `AUDITOR` RBAC.
+  - **Pre-Flight Policy Firewall & Runtime API (`graphlode/brain/api.py`, `runtime.py`):** `POST /rpc/v1/brain/ingest` (authenticated exclusively via dedicated `GRAPHLODE_INGEST_SIDECAR_TOKEN`, isolated from `GRAPHLODE_INTERNAL_RPC_TOKEN`), `POST /rpc/v1/brain/mine_and_backtest`, `POST /rpc/v1/brain/verify` (emitting Multi-Level SOP Trace Tags `LEVEL_1_POLICY_DOC` / `LEVEL_2_EMPIRICAL_RECONCILED` / `LEVEL_3_PROCESS_HANDOFF` into `TrajectorySink`), `POST /rpc/v1/brain/access_check`, `POST /rpc/v1/brain/retrieve`, `POST /rpc/v1/brain/route` (executing mined `process_maps`), `POST /rpc/v1/brain/recommend` (governed recommendation loop with parent-opportunity waiver evidence lookup), and auto-wired zero-I/O `odoo_projector.py` inside `IngestionCoordinator.ingest_bundle()`.
+  - **Company-Brain-First Local Workbench (`Screen D` Primary + Legacy `Screens A / B / C`):** Primary **Screen D** (`/workbench/tenants/{tid}/brain`) for `SDM_ADMIN` sign-off (`DRAFT -> CUSTOMER_APPROVED | CUSTOMER_REJECTED`), mandatory conflict resolution, per-document Public vs. Internal-Only access toggles (`POST .../brain/docs/classification`), DB-backed `company_brain_skill.md` export (`GET .../brain/skill.md`), and standalone printable **Sovereign Process Diagnostic Reports** (`GET .../brain/diagnostic_report.{html,md}` under zero-JS `QBR_EXPORT_HTML_CSP` / sandboxed CSP), alongside read-only `AUDITOR` RBAC and legacy `v0.2.1` Screens A/B/C under `Legacy:` navigation links.
   - **Decoupled Reasoning Runtime (`graphlode/runtime/vllm_client.py`):** Default `Qwen/Qwen3-8B` with fail-closed `strip_thinking_for_user()` / `split_thinking_and_output()` stripping private `<think>` / `reasoning_content` (including nested/unclosed tags and JSON `\u003cthink\u003e` escapes) before any employee-facing output or external write.
-  - **Offline Quarterly Model Certification (`scripts/evals/certify.py`):** Executed strictly outside the shipped Core wheel and Docker images (`ESC-10`) against a frozen PG17 snapshot, enforcing `escaped_illegal_writes == 0`, `think_leaks == 0`, exact per-tag non-inferiority, and SHA-256 scorecard binding before promoting any new model or fine-tuned checkpoint.
+  - **Offline Slow-Loop Training, Ablations & Quarterly Certification (`scripts/training/`, `scripts/evals/`):** Executed strictly outside the shipped Core wheel and Docker images (`ESC-10`): `AM-Distill` 3-gate trace hygiene (`hygiene_filter.py` consuming `TrajectorySink` JSONL + `rule_tags`), failed-`<TRY>` `-100` SFT masking (`sft_masking.py`), disjoint Arm 3a/3b `DFSDT` dataset builder (`build_datasets.py`), `GRPO` sequential milestone trainer (`grpo_core.py`, `train_grpo.py`, `train_qlora.py`), reproducible CPU & 16-arm GPU ablation runners (`run_cpu_ablations.py`, `run_gpu_spike_ablations.py`), and zero-regression certification gate (`certify.py`).
 - **Role-Isolated Services & Zero-Trust Network Profiles:**
   - `sandbox-vlan` (`graphlode_app` only), `worker-vlan` (`graphlode-worker` + `graphlode-offboard`, `graphlode_control`), `sandbox-archive` (`network_mode: "none"` over `0770` `AF_UNIX` sockets for offline CPU diagnostics), and `migrator-archive` / `migrator-vlan` (`graphlode-migrate`).
   - Core [docker-compose.yml](./docker-compose.yml) enforces `internal: true` with zero host port bindings; [docker-compose.private-vlan.override.yml.example](./docker-compose.private-vlan.override.yml.example) layers customer-CA `sslmode=verify-full`, Caddy LAN TLS reverse proxy, and allowlisted VLAN egress.
@@ -65,18 +65,25 @@ docker compose -f docker-compose.yml -f docker-compose.override.yml --profile pr
 ### 4. Local Developer & Verification Commands
 
 ```bash
-# Lint, format, strict type-check, and full branch-coverage test suite (159 passed, >=90% branch cov)
+# Lint, format, strict type-check, and full branch-coverage test suite (>=90% branch cov)
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
-.venv/bin/mypy graphlode scripts/_backup_verify_runtime.py scripts/graphlode_scrub.py scripts/evals/certify.py
+.venv/bin/mypy graphlode scripts/_backup_verify_runtime.py scripts/graphlode_scrub.py scripts/evals/ scripts/training/
 .venv/bin/pytest --cov=graphlode --cov-branch
 
-# Optional external CRMArena-Pro regression (third-party cc-by-nc-4.0 dataset kept strictly outside repo/Docker)
+# Optional external CRMArena-Pro regression & full CPU Company Brain ablation suite
+# (third-party cc-by-nc-4.0 dataset kept strictly outside repo/Docker)
 GRAPHLODE_CRMARENA_DB_PATH=/path/to/crmarenapro_b2b_data.db \
   .venv/bin/pytest -v --no-cov tests/brain/test_crmarena_regression_optional.py
+.venv/bin/python scripts/evals/run_cpu_ablations.py \
+  --crmarena-db /path/to/crmarenapro_b2b_data.db \
+  --crmarena-tasks /path/to/tasks_b2b.json
+
+# Stage/inspect all 16 prior GPU tau-bench spike ablation arms (3,650 episodes; --plan-only default)
+.venv/bin/python scripts/evals/run_gpu_spike_ablations.py
 
 # Container SBOM, CVE, toolchain, fail-closed auth (including sidecar token isolation) & network-profile gates
-GRAPHLODE_VERSION=2.0.0 ./scripts/verify_sbom.sh
+GRAPHLODE_VERSION=2.1.0 ./scripts/verify_sbom.sh
 
 # Backup + Apache AGE OID-remap + graphlode_brain restore/offboard round-trip verification
 ./scripts/backup_restore_verify.sh --verify-roundtrip
@@ -129,7 +136,7 @@ Every financial, graph, and policy invariant is enforced inside PostgreSQL trigg
 
 This repository uses two distinct version tracks on purpose:
 
-1. **Software Release Version (`v2.0.0`):** Tracked in [pyproject.toml](./pyproject.toml), [graphlode/\_\_init\_\_.py](./graphlode/__init__.py), Docker image tags (`graphlode-db:2.0.0`, `graphlode-app:2.0.0`), and git tags (`v0.2.1` frozen baseline -> `v2.0.0` Sovereign Company Brain release).
+1. **Software Release Version (`v2.1.0`):** Tracked in [pyproject.toml](./pyproject.toml), [graphlode/\_\_init\_\_.py](./graphlode/__init__.py), Docker image tags (`graphlode-db:2.1.0`, `graphlode-app:2.1.0`), and git tags (`v0.2.1` frozen baseline -> `v2.0.0` Sovereign Company Brain -> `v2.1.0` Runtime, Trace Tags & Offline Slow-Loop Pipeline).
 2. **Governance & Founder Architecture Generation (`v5.0`):** Tracked in [AGENTS.md](./AGENTS.md), [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md), and [founder/](./founder/). Archived snapshots under `docs/archive/v4_0/` and `docs/archive/v4_2_founder/` are historical only and MUST NOT be used for active engineering or commercial decisions.
 
 ---
@@ -137,7 +144,8 @@ This repository uses two distinct version tracks on purpose:
 ## Key Documentation Index
 
 - [docs/OPERATIONS.md](./docs/OPERATIONS.md) — Production install, `private-vlan` TLS/egress override, `GRAPHLODE_INGEST_SIDECAR_TOKEN`, Screen D RBAC, upgrades, backup/restore DR runbook, secret rotation, offline certification (`certify.py`), offboarding, and CUEC matrix.
-- [SITEMAP.md](./SITEMAP.md) & [docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) — Full repository & EGM design specification registry (`01`–`11`).
+- [SITEMAP.md](./SITEMAP.md) & [docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) — Full repository & EGM design specification registry (`01`–`12`).
+- [docs/designs/12_v2_1_company_brain_runtime_and_trace_pipeline.md](./docs/designs/12_v2_1_company_brain_runtime_and_trace_pipeline.md) — Formal specification for `v2.1.0` Company Brain Runtime (`/route`, `/recommend`, `/mine_and_backtest`), Multi-Level SOP Trace Tags, auto-wired Odoo projection, Company-Brain-first Workbench & Diagnostic Reports, and offline Slow-Loop training/ablation pipeline (`scripts/training/`, `scripts/evals/`).
 - [docs/designs/11_v2_0_company_brain_platform.md](./docs/designs/11_v2_0_company_brain_platform.md) — Formal specification for `v2.0.0` Sovereign Company Brain Platform (`ESC-08`–`ESC-11`).
 - [docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md](./docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md) — Formal specification for frozen `v0.2.1` SOP-SAVEPOINT, commercial engine, RBAC, and operational hardening.
 - [founder/CONTEXT.md](./founder/CONTEXT.md) & [founder/roadmap.md](./founder/roadmap.md) — Active `v5.0` Two-Loop commercial strategy, `tau-bench` + `CRMArena-Pro` empirical proof, and execution roadmap.

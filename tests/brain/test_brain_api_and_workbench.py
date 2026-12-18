@@ -237,7 +237,7 @@ def test_screen_d_workbench_rbac_csrf_csp_xss_signoff_and_skill_projection(
             r_unauth_ssr = client.get(f"/workbench/tenants/{tid}/brain")
             assert r_unauth_ssr.status_code == 200
             assert r_unauth_ssr.headers["content-security-policy"] == WORKBENCH_HTML_CSP
-            assert "Internal SDM Authentication" in r_unauth_ssr.text
+            assert "Graphlode Operator Authentication" in r_unauth_ssr.text
             assert client.get(f"/workbench/tenants/{tid}/brain/skill.md").status_code == 401
 
         # 2. Authenticate as AUDITOR (read-only)
@@ -262,7 +262,20 @@ def test_screen_d_workbench_rbac_csrf_csp_xss_signoff_and_skill_projection(
             r_aud_ssr = audit_client.get(f"/workbench/tenants/{tid}/brain")
             assert r_aud_ssr.status_code == 200
             assert r_aud_ssr.headers["content-security-policy"] == WORKBENCH_HTML_CSP
-            assert "Screen D: Company Brain Validation Workbench" in r_aud_ssr.text
+            assert "Company Brain Validation Workbench" in r_aud_ssr.text
+            assert "Diagnostic Report (HTML)" in r_aud_ssr.text
+
+            # Standalone printable HTML + Markdown Diagnostic Reports (zero-JS strict CSP)
+            r_diag_html = audit_client.get(f"/workbench/tenants/{tid}/brain/diagnostic_report.html")
+            assert r_diag_html.status_code == 200
+            assert "script-src 'none'" in r_diag_html.headers["content-security-policy"]
+            assert "Graphlode Sovereign Process Diagnostic Report" in r_diag_html.text
+            assert "<script>" not in r_diag_html.text
+
+            r_diag_md = audit_client.get(f"/workbench/tenants/{tid}/brain/diagnostic_report.md")
+            assert r_diag_md.status_code == 200
+            assert "sandbox" in r_diag_md.headers["content-security-policy"]
+            assert f"# Graphlode Sovereign Process Diagnostic Report — `{tid}`" in r_diag_md.text
             assert "brain-mine-backtest-btn" not in r_aud_ssr.text
             assert "<script>alert(" not in r_aud_ssr.text
             assert "&lt;script&gt;alert(" in r_aud_ssr.text

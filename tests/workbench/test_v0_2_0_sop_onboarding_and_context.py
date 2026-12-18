@@ -742,6 +742,11 @@ def test_v0_2_0_archive_ingestion_and_egm_step_a_snapshot_grounding(
         assert snap.clauses[0].payload.get("clause_role") == "BILLABLE_VARIATION"
     finally:
         pool.close()
+        with (
+            psycopg.connect(db_endpoints.control_dsn, autocommit=True) as conn,
+            conn.cursor() as cur,
+        ):
+            cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
 
 
 def test_v0_2_0_validation_errors_workbench_sop_routes_and_context_edges(

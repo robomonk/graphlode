@@ -15,6 +15,7 @@ from graphlode.workbench.models import (
     TenantDirectoryResponse,
     TriageWorkbenchStateResponse,
 )
+from graphlode.workbench.scorecard import QBR_REPORT_STYLE_CSS
 
 
 def _safe_next_path(raw_path: str) -> str:
@@ -78,21 +79,21 @@ _SHELL_HEAD = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ title }} — Graphlode SDM Workbench</title>
+  <title>{{ title }} — Graphlode Company Brain</title>
   <link rel="stylesheet" href="/workbench/static/workbench.css">
   <script src="/workbench/static/htmx.min.js" defer></script>
   <script src="/workbench/static/workbench.js" defer></script>
 </head>
 <body>
   <header class="topbar">
-    <div><span class="brand">Graphlode SDM Workbench</span></div>
+    <div><span class="brand">Graphlode Company Brain</span></div>
     <nav>
       <a href="/workbench" class="{{ 'active' if active_tab == 'directory' else '' }}">Directory</a>
       {% if tenant_id is not none %}
-      <a href="/workbench/tenants/{{ tenant_id | urlq }}/scorecard" class="{{ 'active' if active_tab == 'scorecard' else '' }}">Screen A: Scorecard ({{ tenant_id }})</a>
-      <a href="/workbench/tenants/{{ tenant_id | urlq }}/onboarding" class="{{ 'active' if active_tab == 'onboarding' else '' }}">Screen B: Onboarding &amp; Sign-Off</a>
-      <a href="/workbench/tenants/{{ tenant_id | urlq }}/triage" class="{{ 'active' if active_tab == 'triage' else '' }}">Screen C: Batch Triage &amp; 60s Undo</a>
-      <a href="/workbench/tenants/{{ tenant_id | urlq }}/brain" class="{{ 'active' if active_tab == 'brain' else '' }}">Screen D: Company Brain Validation</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/brain" class="{{ 'active' if active_tab == 'brain' else '' }}">Company Brain ({{ tenant_id }})</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/scorecard" class="{{ 'active' if active_tab == 'scorecard' else '' }}">Legacy: Scorecard</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/onboarding" class="{{ 'active' if active_tab == 'onboarding' else '' }}">Legacy: Onboarding</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/triage" class="{{ 'active' if active_tab == 'triage' else '' }}">Legacy: Triage &amp; Undo</a>
       {% endif %}
     </nav>
     <div>
@@ -116,7 +117,7 @@ _SHELL_FOOT = """  </main>
 _LOGIN_TEMPLATE = _JINJA_ENV.from_string(
     _SHELL_HEAD
     + """    <section class="card login-box">
-      <h1>Internal SDM Authentication</h1>
+      <h1>Graphlode Operator Authentication</h1>
       <p class="muted">Sign in with your operator credentials or internal RPC token to establish an HttpOnly SameSite=Strict session cookie (zero URL query tokens).</p>
       <form data-action="login-form" data-next-path="{{ safe_next }}">
         <div class="form-row">
@@ -141,14 +142,14 @@ _LOGIN_TEMPLATE = _JINJA_ENV.from_string(
 _DIRECTORY_TEMPLATE = _JINJA_ENV.from_string(
     _SHELL_HEAD
     + """    <section class="card">
-      <h1>Tenant Directory</h1>
-      <p class="muted">Isolated per-tenant PostgreSQL RLS + Apache AGE workbenches.</p>
+      <h1>Company Brain Workspace Directory</h1>
+      <p class="muted">Isolated per-tenant PostgreSQL 17 FORCE RLS Two-Tier Hybrid Graphs, Policy Firewalls &amp; Legacy Commercial Ledgers.</p>
       <table>
         <thead><tr>
           <th>Tenant</th><th>Source</th><th>Locale</th>
           <th class="num">Unsigned (GL002)</th><th class="num">Open Triage</th>
           <th class="num">Pending Outbox</th><th class="num">Diagnostics</th>
-          <th>Screens</th>
+          <th>Workspaces</th>
         </tr></thead>
         <tbody>
           {% if directory.tenants %}
@@ -162,10 +163,10 @@ _DIRECTORY_TEMPLATE = _JINJA_ENV.from_string(
             <td class="num"><span class="badge">{{ item.pending_outbox_count }}</span></td>
             <td class="num"><span class="badge {{ 'badge-danger' if item.active_diagnostics_count > 0 else 'badge-ok' }}">{{ item.active_diagnostics_count }}</span></td>
             <td>
+              <a class="btn btn-primary" href="/workbench/tenants/{{ item.tenant_id | urlq }}/brain">Company Brain</a>
               <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/scorecard">Scorecard</a>
               <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/onboarding">Onboarding</a>
-              <a class="btn btn-primary" href="/workbench/tenants/{{ item.tenant_id | urlq }}/triage">Triage</a>
-              <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/brain">Brain</a>
+              <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/triage">Triage</a>
             </td>
           </tr>
           {% endfor %}
@@ -546,8 +547,10 @@ _BRAIN_TEMPLATE = _JINJA_ENV.from_string(
     _SHELL_HEAD
     + """    <section class="card">
       <div class="toolbar">
-        <h1>Screen D: Company Brain Validation Workbench ({{ state.tenant_id }})</h1>
+        <h1>Company Brain Validation Workbench ({{ state.tenant_id }})</h1>
         <a class="btn no-print" href="/workbench/tenants/{{ state.tenant_id | urlq }}/brain/skill.md">Download Approved SKILL.md</a>
+        <a class="btn no-print" href="/workbench/tenants/{{ state.tenant_id | urlq }}/brain/diagnostic_report.html">Diagnostic Report (HTML)</a>
+        <a class="btn no-print" href="/workbench/tenants/{{ state.tenant_id | urlq }}/brain/diagnostic_report.md">Diagnostic Report (MD)</a>
         {% if is_admin %}
         <button type="button" class="btn btn-primary" data-action="brain-mine-backtest-btn" data-tenant-id="{{ state.tenant_id }}">Run Miner &amp; Historical SAVEPOINT Backtest</button>
         {% endif %}
@@ -972,6 +975,156 @@ def render_triage_page(
             triage_rows=triage_rows,
         )
     )
+
+
+_BRAIN_DIAGNOSTIC_HTML_TEMPLATE = _JINJA_ENV.from_string(
+    """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Graphlode Sovereign Process Diagnostic — {{ state.tenant_id }}</title>
+  <style>{{ style_css }}</style>
+</head>
+<body>
+  <h1>Graphlode Sovereign Process Diagnostic Report</h1>
+  <p><strong>Tenant:</strong> <code>{{ state.tenant_id }}</code> · <strong>Audit Chain:</strong> {{ 'VERIFIED' if state.kpis.audit_chain_valid else 'BROKEN' }} ({{ state.kpis.audit_tail_checked_rows }} tail rows)</p>
+  <h2>1. Two-Tier Hybrid Graph &amp; SAVEPOINT Summary</h2>
+  <table>
+    <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>Tier-1 Structured Graph</td><td>{{ state.kpis.nodes_count }} nodes · {{ state.kpis.edges_count }} edges</td></tr>
+      <tr><td>Tier-2 Evidence Docs</td><td>{{ state.kpis.evidence_docs_count }} total ({{ state.kpis.public_confirmed_docs_count }} Public confirmed · {{ internal_docs_count }} Internal-Only fail-closed)</td></tr>
+      <tr><td>Mined SAVEPOINT Rules</td><td>{{ state.kpis.approved_rules_count }} approved · {{ state.kpis.draft_rules_count }} draft · {{ state.kpis.unresolved_conflicts_count }} unresolved conflicts</td></tr>
+      <tr><td>SAVEPOINT Latency</td><td>p50 {{ p50_label }} · p95 {{ p95_label }}</td></tr>
+    </tbody>
+  </table>
+  <h2>2. Candidate &amp; Approved Policy Rules</h2>
+  {% if state.rules %}
+  <table>
+    <thead><tr><th>Rule</th><th>Kind / Tag</th><th>Status</th><th>Alerts &amp; Backtest Impact</th></tr></thead>
+    <tbody>
+      {% for rule in state.rules %}
+      <tr>
+        <td><strong>{{ rule.rule_title }}</strong><br><code>{{ rule.rule_id }}</code><br>{{ rule.plain_english }}</td>
+        <td>{{ rule.rule_kind }} · {{ rule.severity }} · <code>{{ rule.rule_tag }}</code></td>
+        <td>{{ rule.status }}</td>
+        <td>
+          {% if rule.prose_vs_data_conflict %}PROSE_VS_DATA_CONFLICT ({{ rule.prose_vs_data_conflict.get('resolution_status', 'UNRESOLVED') }}): prose {{ rule.prose_vs_data_conflict.get('prose_fit_pct', 0) }}% vs data {{ rule.prose_vs_data_conflict.get('empirical_fit_pct', 0) }}%. {% endif %}
+          {% if rule.backtest_summary %}Flagged {{ rule.backtest_summary.get('violations_flagged', 0) }}/{{ rule.backtest_summary.get('records_probed', 0) }} ({{ rule.backtest_summary.get('approved_or_accepted_flagged', 0) }} historically approved; drift={{ rule.backtest_summary.get('drift_warning', False) }}).{% else %}Not backtested.{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No mined rules yet.</p>
+  {% endif %}
+  <h2>3. Mined Operational Process Maps &amp; Field Contradictions</h2>
+  {% if state.processes %}
+  <table>
+    <thead><tr><th>Process</th><th>Type / Status</th><th>Support &amp; Anomalies</th></tr></thead>
+    <tbody>
+      {% for pm in state.processes %}
+      <tr>
+        <td><strong>{{ pm.process_name }}</strong> (<code>{{ pm.process_id }}</code>)<br>{{ pm.plain_english }}</td>
+        <td>{{ pm.process_type }} · {{ pm.status }}</td>
+        <td>Support: {{ pm.empirical_support }} · Anomalies: {{ pm.anomalies_detected }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No mined process maps yet.</p>
+  {% endif %}
+</body>
+</html>
+"""
+)
+
+
+def render_brain_diagnostic_html(state: BrainWorkbenchStateResponse) -> str:
+    """Render standalone printable zero-JS HTML Diagnostic Pack (strict QBR_EXPORT_HTML_CSP)."""
+    p50_label = (
+        f"{state.kpis.savepoint_p50_ms:.2f} ms"
+        if state.kpis.savepoint_p50_ms is not None
+        else "N/A"
+    )
+    p95_label = (
+        f"{state.kpis.savepoint_p95_ms:.2f} ms"
+        if state.kpis.savepoint_p95_ms is not None
+        else "N/A"
+    )
+    internal_docs_count = max(
+        0, state.kpis.evidence_docs_count - state.kpis.public_confirmed_docs_count
+    )
+    return str(
+        _BRAIN_DIAGNOSTIC_HTML_TEMPLATE.render(
+            state=state,
+            style_css=QBR_REPORT_STYLE_CSS,
+            p50_label=p50_label,
+            p95_label=p95_label,
+            internal_docs_count=internal_docs_count,
+        )
+    )
+
+
+def render_brain_diagnostic_markdown(state: BrainWorkbenchStateResponse) -> str:
+    """Render standalone Markdown Sovereign Process Diagnostic Report for buyer handoff."""
+    p50_label = (
+        f"{state.kpis.savepoint_p50_ms:.2f} ms"
+        if state.kpis.savepoint_p50_ms is not None
+        else "N/A"
+    )
+    p95_label = (
+        f"{state.kpis.savepoint_p95_ms:.2f} ms"
+        if state.kpis.savepoint_p95_ms is not None
+        else "N/A"
+    )
+    internal_docs_count = max(
+        0, state.kpis.evidence_docs_count - state.kpis.public_confirmed_docs_count
+    )
+    lines = [
+        f"# Graphlode Sovereign Process Diagnostic Report — `{state.tenant_id}`",
+        "",
+        "## 1. Executive Summary",
+        f"- **Tier-1 Structured Graph:** {state.kpis.nodes_count} nodes · {state.kpis.edges_count} edges",
+        f"- **Tier-2 Evidence Docs:** {state.kpis.evidence_docs_count} total ({state.kpis.public_confirmed_docs_count} Public confirmed · {internal_docs_count} Internal-Only fail-closed)",
+        f"- **Mined SAVEPOINT Rules:** {state.kpis.approved_rules_count} approved · {state.kpis.draft_rules_count} draft · {state.kpis.unresolved_conflicts_count} unresolved conflicts",
+        f"- **SAVEPOINT Latency:** p50 `{p50_label}` · p95 `{p95_label}`",
+        f"- **SHA-256 Audit Chain:** {'VERIFIED' if state.kpis.audit_chain_valid else 'BROKEN'} ({state.kpis.audit_tail_checked_rows} tail rows)",
+        "",
+        "## 2. Mined & Approved SAVEPOINT Rules",
+    ]
+    if not state.rules:
+        lines.append("_No mined rules yet._")
+    for rule in state.rules:
+        lines.append(
+            f"- **`{rule.rule_id}`** ({rule.rule_kind} / {rule.severity} / `{rule.rule_tag}` / **{rule.status}**): {rule.plain_english}"
+        )
+        if rule.prose_vs_data_conflict:
+            c = rule.prose_vs_data_conflict
+            lines.append(
+                f"  - **PROSE_VS_DATA_CONFLICT ({c.get('resolution_status', 'UNRESOLVED')}):** "
+                f"prose fit {c.get('prose_fit_pct', 0)}% vs empirical fit {c.get('empirical_fit_pct', 0)}%."
+            )
+        if rule.backtest_summary:
+            bt = rule.backtest_summary
+            lines.append(
+                f"  - **Backtest:** {bt.get('violations_flagged', 0)}/{bt.get('records_probed', 0)} flagged "
+                f"({bt.get('approved_or_accepted_flagged', 0)} approved; drift={bt.get('drift_warning', False)})."
+            )
+    lines.extend(["", "## 3. Mined Operational Process Maps & Contradictions"])
+    if not state.processes:
+        lines.append("_No mined process maps yet._")
+    for pm in state.processes:
+        lines.append(
+            f"- **`{pm.process_id}`** ({pm.process_type} / **{pm.status}**): {pm.plain_english} "
+            f"(support={pm.empirical_support}, anomalies={pm.anomalies_detected})"
+        )
+        for anom in pm.anomalies[:5]:
+            if anom.get("anomaly_kind") == "FIELD_CONTRADICTION":
+                lines.append(f"  - **FIELD_CONTRADICTION:** {anom.get('prompt_for_customer', '')}")
+    return "\n".join(lines) + "\n"
 
 
 def render_brain_page(

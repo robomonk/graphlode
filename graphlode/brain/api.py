@@ -13,13 +13,23 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from graphlode.brain.miner import mine_and_backtest_company_brain
 from graphlode.brain.models import (
     MAX_BRAIN_INGEST_BYTES,
     MAX_BRAIN_RPC_BYTES,
     BrainAccessCheckRequest,
+    BrainMineRpcRequest,
+    BrainRecommendRequest,
     BrainRetrieveRequest,
+    BrainRouteRequest,
     BrainVerifyRequest,
     CanonicalBrainIngestionBundle,
+)
+from graphlode.brain.runtime import (
+    build_verify_trace_tags,
+    recommend_brain_action,
+    record_brain_trajectory,
+    route_from_process_map,
 )
 from graphlode.brain.savepoint import (
     verify_data_access_savepoint,
@@ -28,8 +38,10 @@ from graphlode.brain.savepoint import (
 from graphlode.brain.store import retrieve_evidence_docs, upsert_brain_bundle
 from graphlode.db.errors import GraphlodeConstraintError
 from graphlode.db.tx import validate_access_scopes
+from graphlode.runtime.vllm_client import VllmInferenceClient
 from graphlode.sandbox.api import build_internal_token_guard, constraint_error_json
 from graphlode.sandbox.engine import ConnectionCheckoutPool
+from graphlode.sandbox.trajectory import TrajectorySink
 
 PoolProvider = ConnectionCheckoutPool | Callable[[], ConnectionCheckoutPool]
 
@@ -158,8 +170,10 @@ def create_brain_router(
     allowed_ingest_scopes: Sequence[str] = ("org:default",),
     allowed_rpc_scopes: Sequence[str] = ("org:default",),
     allow_unauthenticated: bool = False,
+    trajectory_sink: TrajectorySink | None = None,
+    vllm_client: VllmInferenceClient | None = None,
 ) -> APIRouter:
-    """Create FastAPI router exposing `/rpc/v1/brain/{ingest,verify,access_check,retrieve}`."""
+    """Create FastAPI router exposing `/rpc/v1/brain/{ingest,mine_and_backtest,verify,...}`."""
     router = APIRouter(prefix="/rpc/v1/brain", tags=["brain"])
     norm_sidecar = ingest_sidecar_token.strip() if ingest_sidecar_token else None
     server_ingest_scopes = validate_access_scopes(allowed_ingest_scopes)
@@ -248,6 +262,96 @@ def create_brain_router(
                 _resolve_pool(pool),
                 req,
                 access_scopes=server_rpc_scopes,
+            )
+            tags = build_verify_trace_tags(req, resp)
+            resp = resp.model_copy(update={"trace_tags": tags})
+            if trajectory_sink is not None and (req.record_trace or req.episode_id is not None):
+                ep_id = req.episode_id or f"verify_{req.tenant_id}_{req.attempt_index}"
+                await run_in_threadpool(
+                    record_brain_trajectory,
+                    trajectory_sink,
+                    tenant_id=req.tenant_id,
+                    episode_id=ep_id,
+                    attempt_index=req.attempt_index,
+                    passed=resp.allowed,
+                    action_payload=req.payload,
+                    trace_tags=tags,
+                    latency_ms=resp.latency_ms,
+                    remediation_hint=(
+                        "; ".join(f"{v.violation_code} ({v.rule_tag})" for v in resp.violations)
+                        if resp.violations
+                        else None
+                    ),
+                )
+        except ValidationError as exc:
+            return _validation_error_response(exc)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/mine_and_backtest", dependencies=[Depends(internal_token_dep)])
+    async def post_brain_mine_and_backtest(request: Request) -> JSONResponse:
+        decoded, err_resp = await _read_bounded_json_object(request, max_bytes=MAX_BRAIN_RPC_BYTES)
+        if err_resp is not None:
+            return err_resp
+        assert decoded is not None
+        try:
+            req = BrainMineRpcRequest.model_validate(decoded)
+            resp = await run_in_threadpool(
+                mine_and_backtest_company_brain,
+                _resolve_pool(pool),
+                req.tenant_id,
+                actor="rpc:brain_miner",
+                access_scopes=server_rpc_scopes,
+                run_backtest=bool(req.run_backtest),
+            )
+        except ValidationError as exc:
+            return _validation_error_response(exc)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/route", dependencies=[Depends(internal_token_dep)])
+    async def post_brain_route(request: Request) -> JSONResponse:
+        decoded, err_resp = await _read_bounded_json_object(request, max_bytes=MAX_BRAIN_RPC_BYTES)
+        if err_resp is not None:
+            return err_resp
+        assert decoded is not None
+        try:
+            req = BrainRouteRequest.model_validate(decoded)
+            resp = await run_in_threadpool(
+                route_from_process_map,
+                _resolve_pool(pool),
+                req,
+                access_scopes=server_rpc_scopes,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(exc)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/recommend", dependencies=[Depends(internal_token_dep)])
+    async def post_brain_recommend(request: Request) -> JSONResponse:
+        decoded, err_resp = await _read_bounded_json_object(request, max_bytes=MAX_BRAIN_RPC_BYTES)
+        if err_resp is not None:
+            return err_resp
+        assert decoded is not None
+        try:
+            req = BrainRecommendRequest.model_validate(decoded)
+            resp = await run_in_threadpool(
+                recommend_brain_action,
+                _resolve_pool(pool),
+                req,
+                access_scopes=server_rpc_scopes,
+                vllm_client=vllm_client,
+                trajectory_sink=trajectory_sink,
             )
         except ValidationError as exc:
             return _validation_error_response(exc)

@@ -64,6 +64,8 @@ from graphlode.workbench.models import (
 from graphlode.workbench.scorecard import QBR_REPORT_STYLE_SHA256_B64, ScorecardService
 from graphlode.workbench.service import WorkbenchService
 from graphlode.workbench.templates import (
+    render_brain_diagnostic_html,
+    render_brain_diagnostic_markdown,
     render_brain_page,
     render_directory_page,
     render_login_page,
@@ -1505,6 +1507,53 @@ def create_workbench_router(
                 headers={
                     "Content-Security-Policy": "default-src 'none'; sandbox",
                     "Content-Disposition": f'attachment; filename="company_brain_{clean_tid}.md"',
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Cross-Origin-Opener-Policy": "same-origin",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        return await _exec_rpc(request, mutating=False, work=_work)
+
+    @router.get("/workbench/tenants/{tenant_id}/brain/diagnostic_report.html")
+    async def get_brain_diagnostic_html(tenant_id: str, request: Request) -> Response:
+        async def _work(_id: _OperatorIdentity) -> Response:
+            state = await run_in_threadpool(wb_service.get_brain_workbench_state, tenant_id)
+            html_doc = render_brain_diagnostic_html(state)
+            return HTMLResponse(
+                content=html_doc,
+                status_code=200,
+                headers={
+                    "Content-Security-Policy": QBR_EXPORT_HTML_CSP,
+                    "Content-Disposition": (
+                        f'attachment; filename="company_brain_diagnostic_{state.tenant_id}.html"'
+                    ),
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Cross-Origin-Opener-Policy": "same-origin",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        return await _exec_rpc(request, mutating=False, work=_work)
+
+    @router.get("/workbench/tenants/{tenant_id}/brain/diagnostic_report.md")
+    async def get_brain_diagnostic_markdown(tenant_id: str, request: Request) -> Response:
+        async def _work(_id: _OperatorIdentity) -> Response:
+            state = await run_in_threadpool(wb_service.get_brain_workbench_state, tenant_id)
+            md_doc = render_brain_diagnostic_markdown(state)
+            return Response(
+                content=md_doc,
+                status_code=200,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Content-Disposition": (
+                        f'attachment; filename="company_brain_diagnostic_{state.tenant_id}.md"'
+                    ),
                     "X-Content-Type-Options": "nosniff",
                     "X-Frame-Options": "DENY",
                     "Cross-Origin-Opener-Policy": "same-origin",

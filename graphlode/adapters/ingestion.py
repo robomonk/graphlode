@@ -1258,6 +1258,7 @@ class IngestionCoordinator:
         refresh_hourly_costs: bool = False,
         persist_diagnostics: bool = True,
         prune_absent_upstream_clauses: bool = True,
+        project_to_brain: bool = True,
     ) -> ArchiveIngestResponse:
         # Stage 1 pre-compute embeddings outside any database transaction (with brownout fallback)
         clause_vecs, clause_model_id = (
@@ -1719,6 +1720,28 @@ class IngestionCoordinator:
             if mapped is not None:
                 raise mapped from exc
             raise
+
+        if project_to_brain:
+            from graphlode.brain.connectors.odoo_projector import ingest_odoo_bundle_into_brain
+
+            brain_tids = sorted(
+                {
+                    *(t.tenant_id for t in bundle.tenants),
+                    *(a.tenant_id for a in bundle.agreements),
+                    *(w.tenant_id for w in bundle.work_events),
+                    *(ts.tenant_id for ts in bundle.timesheets),
+                    *(cl.tenant_id for cl in bundle.clauses),
+                    *(ch.tenant_id for ch in bundle.chatter_notes),
+                }
+            )
+            pool_inst = self._get_pool()
+            for btid in brain_tids:
+                ingest_odoo_bundle_into_brain(
+                    pool_inst,
+                    bundle,
+                    tenant_id=btid,
+                    actor="ingest:odoo_projector",
+                )
 
         return ArchiveIngestResponse(
             archive_relpath=archive_relpath,

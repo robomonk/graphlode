@@ -1,4 +1,4 @@
-# Graphlode Operations & Deployment Runbook (`v2.0.0`)
+# Graphlode Operations & Deployment Runbook (`v2.1.0`)
 
 This runbook covers Day-1 installation, `private-vlan` TLS/proxy deployment, sidecar ingestion token isolation, Screen A–D RBAC, schema & function upgrades (`0001`–`0015`), backup/restore disaster recovery (`DR`), secret rotation, background worker management, dead-letter triage, offline Quarterly Model Certification (`scripts/evals/certify.py`), tenant offboarding, and the Customer Shared-Responsibility (`CUEC`) matrix.
 
@@ -69,7 +69,7 @@ Workbench authentication (`ESC-05`, `ESC-09`) is decoupled from both inter-servi
 
 - **Named Operators (`GRAPHLODE_WORKBENCH_OPERATORS_JSON` / `*_FILE`):** JSON array of `{"username": "alice@corp.local", "password_sha256": "<64-hex>", "role": "SDM_ADMIN" | "AUDITOR"}`.
   - `SDM_ADMIN`: Full read + mutating Workbench access across **Screens A–C** (agreements, riders, SOP predicates, triage resolution, undo, outbox drain) and **Screen D — Company Brain Customer Validation Workbench** (`/workbench/tenants/{tid}/brain`: triggering mining/backtests, resolving `PROSE_VS_DATA_CONFLICT`, transitioning mined rules/process maps `DRAFT -> CUSTOMER_APPROVED | CUSTOMER_REJECTED`, and toggling per-document Public vs. Internal-Only visibility via `POST /rpc/v1/workbench/tenants/{tid}/brain/docs/classification`). Server enforces `actor = identity.actor` on every mutation and every `graphlode_brain.audit_trail` entry.
-  - `AUDITOR`: Strictly read-only access to Scorecards, QBR exports, Onboarding/Triage views, Screen D read-only state (`GET /rpc/v1/workbench/tenants/{tid}/brain`), and `company_brain_skill.md` preview (`GET /workbench/tenants/{tid}/brain/skill.md`) — receives `403 Forbidden` on every mutating route.
+  - `AUDITOR`: Strictly read-only access to Scorecards, QBR exports, Onboarding/Triage views, Screen D read-only state (`GET /rpc/v1/workbench/tenants/{tid}/brain`), `company_brain_skill.md` preview (`GET /workbench/tenants/{tid}/brain/skill.md`), and standalone printable **Sovereign Process Diagnostic Reports** (`GET /workbench/tenants/{tid}/brain/diagnostic_report.{html,md}`) — receives `403 Forbidden` on every mutating route.
 - **Dedicated Session Signing Key:** Set `GRAPHLODE_WORKBENCH_SESSION_SECRET` (`>= 32` bytes) so Workbench cookie HMAC keys are independent of `GRAPHLODE_INTERNAL_RPC_TOKEN`. Set `GRAPHLODE_WORKBENCH_DISABLE_RPC_TOKEN_LOGIN=1` in production to reject legacy raw RPC-token browser logins.
 - **Brute-Force Protection, CSRF & DB-Backed Revocation:** `POST /rpc/v1/workbench/session` enforces per-IP sliding-window rate limiting (`429 Too Many Requests` + `Retry-After`). Mutating Workbench requests require `X-Graphlode-Request: 1` CSRF protection; session logouts write `jti` entries to `graphlode_ops.wb_revoked_sessions` and advance `graphlode_ops.wb_session_watermark`; session validation fails closed (`401`) if PostgreSQL is unreachable.
 - **Fail-Closed Document Visibility (`ESC-09`):** All ingested `graphlode_brain.evidence_docs` rows default to `is_internal_only = TRUE` (`visibility_status = 'UNREVIEWED'`) and are blocked from external callers until an authenticated `SDM_ADMIN` explicitly confirms a document as Public on Screen D.
@@ -81,7 +81,7 @@ Workbench authentication (`ESC-05`, `ESC-09`) is decoupled from both inter-servi
 Migrations (`0001`–`0015`) and repeatable function modules (`10`–`70`, including `70_company_brain_savepoint.sql`) are packaged directly inside the `graphlode` wheel (`graphlode/_sql/migrations` and `graphlode/_sql/functions` — no host bind-mounts required).
 
 1. **Take a verified pre-upgrade snapshot** (Section 5).
-2. **Pin the target release tag:** Set `GRAPHLODE_VERSION=2.0.0` (or target tag) in `.env` and build/load the new images.
+2. **Pin the target release tag:** Set `GRAPHLODE_VERSION=2.1.0` (or target tag) in `.env` and build/load the new images.
 3. **Run the migrator:**
    ```bash
    docker compose --profile private-vlan up --abort-on-container-exit migrator-vlan
