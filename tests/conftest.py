@@ -105,9 +105,7 @@ def db_endpoints() -> Iterator[DbEndpoints]:
         text=True,
     )
 
-    migrator_dsn = (
-        f"postgresql://{MIGRATOR_USER}:{MIGRATOR_PASSWORD}@/{DB_NAME}?host={sock_dir}"
-    )
+    migrator_dsn = f"postgresql://{MIGRATOR_USER}:{MIGRATOR_PASSWORD}@/{DB_NAME}?host={sock_dir}"
     control_dsn = f"postgresql://graphlode_control:{CONTROL_PASSWORD}@/{DB_NAME}?host={sock_dir}"
     app_dsn = f"postgresql://graphlode_app:{APP_PASSWORD}@/{DB_NAME}?host={sock_dir}"
 

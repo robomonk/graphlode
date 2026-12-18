@@ -1,27 +1,31 @@
 # Graphlode
 
-**Sovereign PostgreSQL 17 Commercial & Operational Control Plane for External-Odoo MSPs/MSSPs**
+**Sovereign Executable Company Brain Platform & Double-Entry Conservation Ledger (`v2.0.0`)**
 
 * **Legal Entity:** Huginn Pty Ltd (Australia) trading as **Graphlode**
-* **Current Software Release:** `v0.2.1` (see [Dual-Versioning Guide](#dual-versioning-guide))
-* **Governing Laws:** [AGENTS.md](./AGENTS.md) (`v4.4`) & [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md) (`v4.4`)
+* **Current Software Release:** `v2.0.0` (`tag: v2.0.0`, see [Dual-Versioning Guide](#dual-versioning-guide))
+* **Governing Laws:** [AGENTS.md](./AGENTS.md) (`v5.0`) & [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md) (`v5.0`)
 
-Graphlode sits beside an MSP/MSSP's existing **External-Odoo** (`16–19+`) Helpdesk/Project/Timesheet stack as a self-hosted, single-engine **PostgreSQL 17** (`Apache AGE v1.7.0` + `pgvector v0.8.0` + `btree_gist`) appliance. It reconciles timesheets against signed bilingual (English/Arabic) MSAs/SOWs, dated internal waivers, and declarative tenant SOP predicates inside sub-millisecond rolled-back `SAVEPOINT` branches, recovers out-of-scope variation leakage via internal-only `mail.mt_note` notes (zero customer Odoo modules, zero browser extensions), and proves auditable ROI in the local **SDM Workbench**.
+Graphlode installs inside a regulated enterprise's own VPC or air-gapped environment as a single-engine **PostgreSQL 17** (`Apache AGE v1.7.0` + `pgvector v0.8.0` + `btree_gist`) appliance. It ingests operational records, ERP handoffs, tickets, and policy documents into an additive **Two-Tier Hybrid Company Brain** (`graphlode_brain`), mines executable closed-AST `SAVEPOINT` policy predicates and operational process maps, surfaces prose-vs-data conflicts, historical drift, and field contradictions for explicit human sign-off in the **Customer Validation Workbench (`Screen D`)**, and enforces every AI agent or worker action through `<5 ms` rolled-back PostgreSQL `SAVEPOINT` checks (`0%` escaped illegal writes) with decoupled deterministic audit trails. Legacy `v0.2.1` External-Odoo commercial ledger, bilingual MSA/SOW reconciliation, internal-only `mail.mt_note` outbox, and 60-second undo remain preserved backward-compatibly in full.
 
 ---
 
 ## Architecture at a Glance
 
-- **Single-Engine Database (`db-vlan` / `db-archive`):** One PostgreSQL 17 process co-locating `7` `FORCE ROW LEVEL SECURITY` (`FORCE RLS`) core tables in schema `graphlode` (`tenants`, `agreements`, `work_events`, `capacity_allocations`, `domain_entities`, `conservation_ledger`, `tenant_sop_predicates`), `7` operational tables in `graphlode_ops` (`outbox_queue`, `sync_cursors`, `triage_queue`, `chain_checkpoints`, `wb_revoked_sessions`, `wb_session_watermark`, `schema_functions`), and per-tenant Apache AGE graphs (`ag_<tenant_id>`) accessed exclusively through parameterized stored procedures owned by `graphlode_graph_writer`.
-- **Role-Isolated Application Services (`graphlode-app`):**
-  - `sandbox-vlan`: Production FastAPI runtime + SDM Workbench (holds `GRAPHLODE_APP_DSN` / `graphlode_app` only — never `GRAPHLODE_CONTROL_DSN`).
-  - `sandbox-archive`: Offline `archive-pov` FastAPI runtime + SDM Workbench (`network_mode: "none"` over `AF_UNIX` sockets; holds `graphlode_app` + `graphlode_control` for offline archive ingestion).
-  - `worker-vlan`: Background outbox drain daemon (`graphlode-worker`) and control-plane admin worker (`graphlode-offboard`, holds `graphlode_control`).
-  - `migrator-archive` / `migrator-vlan`: Two-stage schema & function migrator (`graphlode-migrate`) applying immutable `sql/migrations/` DDL and checksummed `sql/functions/` modules under a session advisory lock.
-- **Zero-Trust Network Profiles:**
-  - `archive-pov`: Literal Docker `network_mode: "none"` over `0770` Unix domain sockets (`AF_UNIX`) for offline 90-day retrospective archive diagnostics (`python3 -I scripts/graphlode_scrub.py` jump-box PII scrubber).
-  - `private-vlan`: Core `docker-compose.yml` keeps `db-vlan`, `sandbox-vlan`, and `worker-vlan` on `internal: true` with zero host ports; [docker-compose.private-vlan.override.yml.example](./docker-compose.private-vlan.override.yml.example) adds customer-CA `sslmode=verify-full` (`SAN=DNS:db-vlan`), an Apache-2.0 Caddy LAN TLS reverse-proxy for `/workbench`, and an allowlisted VLAN egress bridge for External-Odoo & Node 2 `vLLM`.
-- **Lean, Auditable SBOM:** `7 / 24` top-level `==`-pinned runtime packages (`requirements.lock` installed with `--require-hashes --no-deps`), zero compilers or `git` in the final runtime stage, zero Odoo/GPLv3/AGPLv3/SSPL/fair-code packages, and a single codified `psycopg*` (`LGPL-3.0-only` dynamic client driver) carve-out verified by [scripts/verify_sbom.sh](./scripts/verify_sbom.sh).
+- **Single-Engine Database (`db-vlan` / `db-archive`):** One PostgreSQL 17 process co-locating three strictly isolated schemas (`15` DDL migrations + `7` checksummed repeatable `sql/functions/` modules):
+  - **`graphlode_brain` (`v2.0.0`, `ESC-08` — `7` pure-relational `FORCE RLS` + `access_scope`-GUC tables):** Tier-1 deterministic graph & rules (`nodes`, `edges`, `process_maps`, `mined_rules`), Tier-2 unstructured evidence (`evidence_docs` with bounded GIN `tsvector`, fail-closed `is_internal_only BOOLEAN NOT NULL DEFAULT TRUE`), and server-sealed append-only per-tenant SHA-256 hash-chained `audit_trail` + `audit_checkpoints` (`ERRCODE = '55000'` immutability). Evaluated by closed-AST `70_company_brain_savepoint.sql` (`sp_verify_payload`, `sp_verify_data_access`, `sp_verify_workflow_transition`) with DB-verified internal-staff waivers and zero dynamic `EXECUTE`.
+  - **`graphlode` (`v0.2.1` preserved — `7` `FORCE RLS` commercial core tables):** `tenants`, `agreements`, `work_events`, `capacity_allocations`, `domain_entities`, `conservation_ledger`, `tenant_sop_predicates` enforcing frozen `GL001`–`GL010` invariants, plus per-tenant Apache AGE graphs (`ag_<tenant_id>`) accessed exclusively through parameterized stored procedures owned by `graphlode_graph_writer`.
+  - **`graphlode_ops` (`7` operational tables):** `outbox_queue`, `sync_cursors`, `triage_queue`, `chain_checkpoints`, `wb_revoked_sessions`, `wb_session_watermark`, `schema_functions`.
+- **Company Brain Platform Services (`graphlode-app`):**
+  - **Front-Door Miner & Backtester (`graphlode/brain/miner.py`, `savepoint.py`):** Mines `tiered_cap`, `collection_requires`, `collection_forbids_pair`, `collection_qty_cap`, `approval_gate`, `waiver_policy`, `access_scope_check`, and `workflow_stage_check` rules + empirical `STAGE_WORKFLOW` / `HANDOFF_ROUTING` / `APPROVAL_CHAIN` process maps strictly into `DRAFT`. Automatically flags `PROSE_VS_DATA_CONFLICT` (requiring explicit human resolution), hybrid `HIGH_HISTORICAL_DRIFT`, and `FIELD_CONTRADICTION` before live activation.
+  - **Pre-Flight Policy Firewall API (`graphlode/brain/api.py`):** `POST /rpc/v1/brain/ingest` (authenticated exclusively via dedicated `GRAPHLODE_INGEST_SIDECAR_TOKEN`, isolated from `GRAPHLODE_INTERNAL_RPC_TOKEN`), `POST /rpc/v1/brain/mine_and_backtest`, `POST /rpc/v1/brain/verify`, `POST /rpc/v1/brain/access_check`, `POST /rpc/v1/brain/retrieve`, and zero-I/O `odoo_projector.py` (`CanonicalIngestionBundle -> CanonicalBrainIngestionBundle`).
+  - **Local Workbench (`Screens A / B / C / D`):** Adds **Screen D** (`/workbench/tenants/{tid}/brain`) for `SDM_ADMIN` sign-off (`DRAFT -> CUSTOMER_APPROVED | CUSTOMER_REJECTED`), mandatory conflict resolution, per-document Public vs. Internal-Only access toggles (`POST .../brain/docs/classification`), and DB-backed `company_brain_skill.md` export (`GET .../brain/skill.md`, sandboxed CSP), alongside Screens A/B/C and read-only `AUDITOR` RBAC.
+  - **Decoupled Reasoning Runtime (`graphlode/runtime/vllm_client.py`):** Default `Qwen/Qwen3-8B` with fail-closed `strip_thinking_for_user()` / `split_thinking_and_output()` stripping private `<think>` / `reasoning_content` (including nested/unclosed tags and JSON `\u003cthink\u003e` escapes) before any employee-facing output or external write.
+  - **Offline Quarterly Model Certification (`scripts/evals/certify.py`):** Executed strictly outside the shipped Core wheel and Docker images (`ESC-10`) against a frozen PG17 snapshot, enforcing `escaped_illegal_writes == 0`, `think_leaks == 0`, exact per-tag non-inferiority, and SHA-256 scorecard binding before promoting any new model or fine-tuned checkpoint.
+- **Role-Isolated Services & Zero-Trust Network Profiles:**
+  - `sandbox-vlan` (`graphlode_app` only), `worker-vlan` (`graphlode-worker` + `graphlode-offboard`, `graphlode_control`), `sandbox-archive` (`network_mode: "none"` over `0770` `AF_UNIX` sockets for offline CPU diagnostics), and `migrator-archive` / `migrator-vlan` (`graphlode-migrate`).
+  - Core [docker-compose.yml](./docker-compose.yml) enforces `internal: true` with zero host port bindings; [docker-compose.private-vlan.override.yml.example](./docker-compose.private-vlan.override.yml.example) layers customer-CA `sslmode=verify-full`, Caddy LAN TLS reverse proxy, and allowlisted VLAN egress.
+- **Lean, Auditable SBOM (`7 / 24` Runtime Ceiling):** `7 / 24` top-level `==`-pinned runtime packages (`requirements.lock` installed with `--require-hashes --no-deps`), zero compilers or `git` in the final runtime stage, zero Odoo/GPLv3/AGPLv3/SSPL/fair-code packages, and a single codified `psycopg*` (`LGPL-3.0-only`) carve-out verified by [scripts/verify_sbom.sh](./scripts/verify_sbom.sh) (`0` fixable HIGH/CRITICAL CVEs).
 
 ---
 
@@ -32,13 +36,13 @@ Graphlode sits beside an MSP/MSSP's existing **External-Odoo** (`16–19+`) Help
 ```bash
 cp .env.example .env
 chmod 600 .env
-# Generate >= 32-byte CSPRNG values for every secret (or mount *_FILE secrets):
+# Generate distinct >= 32-byte CSPRNG values for every secret (or mount *_FILE secrets):
 openssl rand -hex 32
 ```
 
-Populate `POSTGRES_PASSWORD`, `GRAPHLODE_CONTROL_PASSWORD`, `GRAPHLODE_APP_PASSWORD`, `GRAPHLODE_INTERNAL_RPC_TOKEN`, `GRAPHLODE_WORKBENCH_SESSION_SECRET`, and either `GRAPHLODE_WORKBENCH_OPERATORS_JSON` (named `SDM_ADMIN`/`AUDITOR` accounts) or `GRAPHLODE_WORKBENCH_ADMIN_PASSWORD`.
+Populate `POSTGRES_PASSWORD`, `GRAPHLODE_CONTROL_PASSWORD`, `GRAPHLODE_APP_PASSWORD`, `GRAPHLODE_INTERNAL_RPC_TOKEN`, `GRAPHLODE_INGEST_SIDECAR_TOKEN` (must be distinct from `GRAPHLODE_INTERNAL_RPC_TOKEN`), `GRAPHLODE_WORKBENCH_SESSION_SECRET`, and either `GRAPHLODE_WORKBENCH_OPERATORS_JSON` (named `SDM_ADMIN`/`AUDITOR` accounts) or `GRAPHLODE_WORKBENCH_ADMIN_PASSWORD`.
 
-### 2. Build & Start (`archive-pov` — Offline Diagnostic Mode)
+### 2. Build & Start (`archive-pov` — Offline CPU Diagnostic Mode)
 
 ```bash
 docker compose --profile archive-pov build
@@ -46,11 +50,11 @@ docker compose --profile archive-pov up -d
 docker compose --profile archive-pov ps
 ```
 
-In `archive-pov`, `sandbox-archive` listens on Unix domain socket `/var/lib/graphlode/sandbox.sock` with zero network interfaces (`network_mode: "none"`). Drop scrubbed archive bundles (produced on your jump-box via `python3 -I scripts/graphlode_scrub.py`) into the staging archive volume under `staging_archives/<tenant_id>/`.
+In `archive-pov`, `sandbox-archive` listens on Unix domain socket `/var/lib/graphlode/sandbox.sock` with zero network interfaces (`network_mode: "none"`) and runs 100% on CPU. Drop scrubbed archive bundles (produced on your jump-box via `python3 -I scripts/graphlode_scrub.py`) into `staging_archives/<tenant_id>/` or push normalized `CanonicalBrainIngestionBundle` batches via local sidecar ingest, then inspect mined rules, conflicts, and process maps on **Screen D** (`/workbench/tenants/<tenant_id>/brain`).
 
 ### 3. Build & Start (`private-vlan` — Production LAN Mode)
 
-For live External-Odoo sync, Node 2 `vLLM`, and LAN HTTPS Workbench access, copy the official override template and follow [docs/OPERATIONS.md](./docs/OPERATIONS.md):
+For live External-Odoo sync, opt-in sidecar ingestion, Node 2 `vLLM` (`Qwen/Qwen3-8B` / `Qwen3-32B`), and LAN HTTPS Workbench access, copy the official override template and follow [docs/OPERATIONS.md](./docs/OPERATIONS.md):
 
 ```bash
 cp docker-compose.private-vlan.override.yml.example docker-compose.override.yml
@@ -61,16 +65,20 @@ docker compose -f docker-compose.yml -f docker-compose.override.yml --profile pr
 ### 4. Local Developer & Verification Commands
 
 ```bash
-# Lint, format, strict type-check, and full branch-coverage test suite
+# Lint, format, strict type-check, and full branch-coverage test suite (159 passed, >=90% branch cov)
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
-.venv/bin/mypy graphlode tests scripts/_backup_verify_runtime.py scripts/graphlode_scrub.py
+.venv/bin/mypy graphlode scripts/_backup_verify_runtime.py scripts/graphlode_scrub.py scripts/evals/certify.py
 .venv/bin/pytest --cov=graphlode --cov-branch
 
-# Container SBOM, CVE, toolchain, fail-closed auth & network-profile gates
-./scripts/verify_sbom.sh
+# Optional external CRMArena-Pro regression (third-party cc-by-nc-4.0 dataset kept strictly outside repo/Docker)
+GRAPHLODE_CRMARENA_DB_PATH=/path/to/crmarenapro_b2b_data.db \
+  .venv/bin/pytest -v --no-cov tests/brain/test_crmarena_regression_optional.py
 
-# Backup + Apache AGE OID-remap restore round-trip verification
+# Container SBOM, CVE, toolchain, fail-closed auth (including sidecar token isolation) & network-profile gates
+GRAPHLODE_VERSION=2.0.0 ./scripts/verify_sbom.sh
+
+# Backup + Apache AGE OID-remap + graphlode_brain restore/offboard round-trip verification
 ./scripts/backup_restore_verify.sh --verify-roundtrip
 ```
 
@@ -78,7 +86,7 @@ docker compose -f docker-compose.yml -f docker-compose.override.yml --profile pr
 
 ## Constraint Error Matrix (`GL001`–`GL010`)
 
-Every financial and safety invariant is enforced inside PostgreSQL triggers/functions and translated by [graphlode/db/errors.py](./graphlode/db/errors.py) into structured HTTP `400` responses:
+Every financial, graph, and policy invariant is enforced inside PostgreSQL triggers/functions and translated by [graphlode/db/errors.py](./graphlode/db/errors.py) into structured HTTP `400` responses:
 
 | SQLSTATE | Python Exception | Enforced Invariant |
 | :--- | :--- | :--- |
@@ -88,10 +96,10 @@ Every financial and safety invariant is enforced inside PostgreSQL triggers/func
 | `GL004` | `WaiverExpiredError` | Cited waiver or `chatter_promise` is superseded, outside `valid_window`, missing verified internal staff/commercial-approver provenance, or mismatched to `waived_clause_ref`. |
 | `GL005` | `EntitlementMismatchError` | Event outside agreement validity window, non-positive/mismatched server-authoritative `economic_value`, cumulative settled hours exceeding `recorded_timesheet_hours`, or invalid `clause_role`/rate tier. |
 | `GL006` | `BlockHoursExhaustedError` | Net `PREPAID_BLOCK_BURNDOWN` hours exceed `agreements.prepaid_hours_cap` (evaluated chronologically per `MONTHLY` or `AGREEMENT_TERM` cadence). |
-| `GL007` | `TenantContextError` | Missing, malformed, or mismatched `graphlode.tenant_id` GUC / invalid tenant slug or IANA timezone under `FORCE RLS`. |
+| `GL007` | `TenantContextError` | Missing, malformed, or mismatched `graphlode.tenant_id` / `graphlode.access_scopes` GUC or invalid tenant slug / IANA timezone under `FORCE RLS`. |
 | `GL008` | `CypherInjectionError` | Unsafe OpenCypher parameter, invalid graph label/edge allowlist, or unauthorized graph procedure invocation. |
 | `GL009` | `PublicChatterLeakError` | Outbound Odoo `mail.message` attempted non-`mail.mt_note` subtype, `is_internal != true`, or any external/portal `partner_ids`. |
-| `GL010` | `SopPolicyViolationError` | Ledger settlement violated an active `SDM_SIGNED_OFF` declarative SOP predicate in `graphlode.tenant_sop_predicates` (evaluated via closed PL/pgSQL AST with zero dynamic `EXECUTE`). |
+| `GL010` | `SopPolicyViolationError` | Violation of a closed-AST predicate (`tenant_sop_predicates` or `graphlode_brain.mined_rules`), direct insertion of `CUSTOMER_APPROVED` rules/processes bypassing sign-off, unresolved `PROSE_VS_DATA_CONFLICT` approval, or invalid closed-AST JSONB. |
 
 ---
 
@@ -99,20 +107,20 @@ Every financial and safety invariant is enforced inside PostgreSQL triggers/func
 
 | Term | Definition |
 | :--- | :--- |
+| **`access_scope`** | Regex-validated scope tag (`org:default`, `dept:<slug>`, etc.) stamped on every `graphlode_brain` row and enforced via `graphlode.access_scopes` GUC in `FORCE RLS`, with global `org:default` safety rules always unioned into `sp_verify_*`. |
 | **AYCE** | *All-You-Can-Eat* fixed-fee monthly managed services contract (`archetype = 'AYCE'`). |
-| **Column A / B1 / B2** | Dual-Column ROI Scorecard buckets: **Column A** (`HARD_EXTERNAL_CASH`, billable subcontractor/variation cash), **Column B1** (`INTERCEPTED_SALARIED_HOURS`, out-of-scope salaried hours prevented from unbilled leakage; counts toward `3x` guarantee — covered routine AYCE/block delivery is reported separately in `covered_delivery_salaried_memo_*`), **Column B2** (`QBR_GOODWILL_MEMO`, contractual renewal goodwill excluded from `3x` guarantee). |
-| **CUEC** | *Complementary User Entity Controls* — host/network/key-management responsibilities owned by the customer MSP/MSSP (see [docs/OPERATIONS.md](./docs/OPERATIONS.md)). |
-| **DFSDT** | *Depth-First Search Decision Tree* — bounded speculative search + `<BACKTRACK>` trajectory executed over rolled-back PostgreSQL `SAVEPOINT`s and persisted to bounded `.jsonl` files. |
-| **DISP / NCA ECC / NESA / CPS 230** | Regional sovereign security frameworks targeted by Graphlode deployments (Australia Defence Industry Security Program & APRA CPS 230; Saudi NCA Essential Cybersecurity Controls; UAE NESA/SIA). |
+| **Column A / B1 / B2** | Dual-Column ROI Scorecard buckets: **Column A** (`HARD_EXTERNAL_CASH`), **Column B1** (`INTERCEPTED_SALARIED_HOURS`; covered routine delivery reported separately in `covered_delivery_salaried_memo_*`), **Column B2** (`QBR_GOODWILL_MEMO`). |
+| **CUEC** | *Complementary User Entity Controls* — host/network/key-management responsibilities owned by the customer organization (see [docs/OPERATIONS.md](./docs/OPERATIONS.md)). |
+| **DFSDT** | *Depth-First Search Decision Tree* — bounded speculative search + `<BACKTRACK>` trajectory executed over rolled-back PostgreSQL `SAVEPOINT`s and persisted to bounded `.jsonl` files via `TrajectorySink`. |
+| **DISP / NCA ECC / NESA / CPS 230** | Regional sovereign security frameworks targeted by Graphlode deployments (Australia DISP & APRA CPS 230; Saudi NCA ECC / PDPL; UAE NESA / PDPL; UK FCA / EU DORA / NIS2). |
 | **EGM** | *Elephant-Goldfish Model* — dual-role specification & runtime discipline separating context-heavy planners/authors (*Elephant*) from stateless, zero-history adversarial critics (*Goldfish*). |
-| **EHR** | *Effective Hourly Rate* (`prorated_mrr / net_covered_and_goodwill_hours`) tracked per agreement against `target_ehr_floor`. |
-| **Enclave A / B / C / D** | Four-Enclave Clean-Room Proving Ground defined in [docs/multi_enclave_foundry_proving_ground.md](./docs/multi_enclave_foundry_proving_ground.md): **A** (Headless Odoo Foundry), **B** (`lode-dev` engineering repo), **C** (Double-Blind Black-Box Certification & Buyer PoV), **D** (Open-Weight Distillation & Ablation). |
+| **Fast Loop / Slow Loop** | Two-speed architecture (`ESC-10`): **Fast Loop** (Day-1 zero-training open-weight reasoning + Two-Tier Hybrid Graph + `<5 ms` PostgreSQL `SAVEPOINT` firewall); **Slow Loop** (offline Quarterly Model Evolution & Certified Upgrade via `scripts/evals/certify.py`). |
+| **`graphlode_brain`** | Pure-relational PG17 Two-Tier Hybrid Graph schema (`0015`) storing Tier-1 `nodes`/`edges`/`process_maps`/`mined_rules`, Tier-2 `evidence_docs`, and append-only SHA-256 `audit_trail` + `audit_checkpoints`. |
 | **Harness²** | Two-layer deterministic rule compiler (Layer 1 `.md` skill projection + Layer 2 `DeclarativeRuleGuards` gated by `<50 ms` 50-ticket rolled-back SAVEPOINT probe). |
 | **Planted-Oracle** | Deterministic 10-tenant / 300-ticket synthetic world ([tests/simulation/](./tests/simulation/)) verifying exact semantic, financial, and trajectory parity between live External-Odoo RPC and offline Archive Bundle pipelines. |
-| **PoV** | *Proof of Value* — offline 90-day retrospective archive diagnostic (`archive-pov`) proving auditable margin recovery before live deployment. |
-| **QBR** | *Quarterly Business Review* — standalone printable HTML + SHA-256-manifested JSON audit pack exported from Screen A. |
-| **Screen A / B / C** | The three local SDM Workbench views: **Screen A** (Dual-Column ROI & QBR Scorecard), **Screen B** (Zero-SSH Onboarding, MSA/Rider/SOP Approval & `x_studio_*` Mapper), **Screen C** (`<10-min` Daily Batch Triage Queue & `[60-Second Undo Last Rule]` bar). |
-| **SDM** | *Service Delivery Manager* — primary MSP/MSSP operator approving agreements, SOP predicates, and triaged variations (`SDM_ADMIN` vs read-only `AUDITOR` roles). |
+| **PoV** | *Proof of Value* — offline CPU diagnostic (`archive-pov`) proving mined rules, contradictions, and policy-firewall impact before live deployment. |
+| **Screen A / B / C / D** | Local Workbench views: **Screen A** (Dual-Column ROI & QBR Scorecard), **Screen B** (Zero-SSH Onboarding, MSA/Rider/SOP Approval & `x_studio_*` Mapper), **Screen C** (Daily Batch Triage Queue & `[60-Second Undo Last Rule]`), **Screen D** (Company Brain Customer Validation Workbench: mined process maps, closed-AST rules, conflict/drift/contradiction alerts, Public vs. Internal-Only doc toggles, and `company_brain_skill.md` export). |
+| **SDM** | *Service Delivery Manager / Operations Admin* — operator role (`SDM_ADMIN` mutating vs. read-only `AUDITOR`) signing off on agreements, mined Company Brain rules, and document visibility. |
 | **vRack** | OVHcloud private Layer-2 VLAN isolating Node 1 (DB + App) and Node 2 (GPU `vLLM`) with zero public internet egress. |
 
 ---
@@ -121,14 +129,15 @@ Every financial and safety invariant is enforced inside PostgreSQL triggers/func
 
 This repository uses two distinct version tracks on purpose:
 
-1. **Software Release Version (`v0.2.1`):** Tracked in [pyproject.toml](./pyproject.toml), [graphlode/\_\_init\_\_.py](./graphlode/__init__.py), Docker image tags, and milestone handoff reports ([docs/milestone_report_master_memory_v0_2_0.md](./docs/milestone_report_master_memory_v0_2_0.md)).
-2. **Governance & Founder Architecture Generation (`v4.2` / `v4.4`):** Tracked in [AGENTS.md](./AGENTS.md), [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md), and [founder/](./founder/). Archived `v4.0` snapshots under `docs/archive/v4_0/` are historical only and MUST NOT be used for active engineering decisions.
+1. **Software Release Version (`v2.0.0`):** Tracked in [pyproject.toml](./pyproject.toml), [graphlode/\_\_init\_\_.py](./graphlode/__init__.py), Docker image tags (`graphlode-db:2.0.0`, `graphlode-app:2.0.0`), and git tags (`v0.2.1` frozen baseline -> `v2.0.0` Sovereign Company Brain release).
+2. **Governance & Founder Architecture Generation (`v5.0`):** Tracked in [AGENTS.md](./AGENTS.md), [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md), and [founder/](./founder/). Archived snapshots under `docs/archive/v4_0/` and `docs/archive/v4_2_founder/` are historical only and MUST NOT be used for active engineering or commercial decisions.
 
 ---
 
 ## Key Documentation Index
 
-- [docs/OPERATIONS.md](./docs/OPERATIONS.md) — Production install, `private-vlan` TLS/egress override, upgrades, backup/restore DR runbook, secret rotation, dead-letter recovery, offboarding, and CUEC matrix.
-- [SITEMAP.md](./SITEMAP.md) & [docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) — Full repository & EGM design specification registry (`01`–`10`).
-- [docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md](./docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md) — Formal specification for `v0.2.0` SOP-SAVEPOINT & commercial engine plus `v0.2.1` security, concurrency, RBAC, and operational hardening.
-- [docs/milestone_report_master_memory_v0_2_0.md](./docs/milestone_report_master_memory_v0_2_0.md) — Current Elephant Master Handoff Memory (`v0.1.4` -> `v0.2.0` -> `v0.2.1`).
+- [docs/OPERATIONS.md](./docs/OPERATIONS.md) — Production install, `private-vlan` TLS/egress override, `GRAPHLODE_INGEST_SIDECAR_TOKEN`, Screen D RBAC, upgrades, backup/restore DR runbook, secret rotation, offline certification (`certify.py`), offboarding, and CUEC matrix.
+- [SITEMAP.md](./SITEMAP.md) & [docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) — Full repository & EGM design specification registry (`01`–`11`).
+- [docs/designs/11_v2_0_company_brain_platform.md](./docs/designs/11_v2_0_company_brain_platform.md) — Formal specification for `v2.0.0` Sovereign Company Brain Platform (`ESC-08`–`ESC-11`).
+- [docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md](./docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md) — Formal specification for frozen `v0.2.1` SOP-SAVEPOINT, commercial engine, RBAC, and operational hardening.
+- [founder/CONTEXT.md](./founder/CONTEXT.md) & [founder/roadmap.md](./founder/roadmap.md) — Active `v5.0` Two-Loop commercial strategy, `tau-bench` + `CRMArena-Pro` empirical proof, and execution roadmap.
