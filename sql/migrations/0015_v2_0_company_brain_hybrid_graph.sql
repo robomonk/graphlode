@@ -221,6 +221,18 @@ CREATE TABLE IF NOT EXISTS graphlode_brain.audit_trail (
 CREATE INDEX IF NOT EXISTS idx_brain_audit_tenant_seq
     ON graphlode_brain.audit_trail (tenant_id, tenant_seq DESC);
 
+-- ----------------------------------------------------------------------------
+-- 2g. Table #7: `graphlode_brain.audit_checkpoints` (Owner-written Domain-3 checkpoints)
+-- ----------------------------------------------------------------------------
+-- Dedicated checkpoint table inside `graphlode_brain` (never pollutes `graphlode_ops.sync_cursors`,
+-- never crosses Domain 3 -> Domain 2 lock order, and `graphlode_app` has SELECT-only access).
+CREATE TABLE IF NOT EXISTS graphlode_brain.audit_checkpoints (
+    tenant_id  TEXT PRIMARY KEY REFERENCES graphlode.tenants(tenant_id),
+    last_seq   BIGINT NOT NULL CHECK (last_seq > 0),
+    head_hash  CHAR(64) NOT NULL CHECK (head_hash ~ '^[0-9a-f]{64}$'),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- ============================================================================
 -- 3. `FORCE ROW LEVEL SECURITY` + `trg_00_tenant_context` (`GL007`) on all 6 tables
 -- ============================================================================
@@ -465,6 +477,44 @@ CREATE TRIGGER trg_00_tenant_context
     FOR EACH ROW
     EXECUTE FUNCTION graphlode.trg_enforce_tenant_context();
 
+-- `audit_checkpoints`: owner-managed monotonic checkpoints; app SELECT within `org:default` only.
+ALTER TABLE graphlode_brain.audit_checkpoints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graphlode_brain.audit_checkpoints FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS audit_checkpoints_sel ON graphlode_brain.audit_checkpoints;
+CREATE POLICY audit_checkpoints_sel ON graphlode_brain.audit_checkpoints
+    FOR SELECT
+    USING (
+        tenant_id = NULLIF(pg_catalog.current_setting('graphlode.tenant_id', true), '')
+        AND (
+            CURRENT_USER = 'graphlode_owner'
+            OR 'org:default' = ANY(
+                pg_catalog.string_to_array(
+                    NULLIF(pg_catalog.current_setting('graphlode.access_scopes', true), ''),
+                    ','
+                )
+            )
+        )
+    );
+
+DROP POLICY IF EXISTS audit_checkpoints_owner_write ON graphlode_brain.audit_checkpoints;
+CREATE POLICY audit_checkpoints_owner_write ON graphlode_brain.audit_checkpoints
+    FOR ALL
+    USING (
+        CURRENT_USER = 'graphlode_owner'
+        AND tenant_id = NULLIF(pg_catalog.current_setting('graphlode.tenant_id', true), '')
+    )
+    WITH CHECK (
+        CURRENT_USER = 'graphlode_owner'
+        AND tenant_id = NULLIF(pg_catalog.current_setting('graphlode.tenant_id', true), '')
+    );
+
+DROP TRIGGER IF EXISTS trg_00_tenant_context ON graphlode_brain.audit_checkpoints;
+CREATE TRIGGER trg_00_tenant_context
+    BEFORE INSERT OR UPDATE ON graphlode_brain.audit_checkpoints
+    FOR EACH ROW
+    EXECUTE FUNCTION graphlode.trg_enforce_tenant_context();
+
 -- ============================================================================
 -- 4. Explicit Least-Privilege Grants (`graphlode_app` only; zero control/writer access)
 -- ============================================================================
@@ -483,6 +533,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE
 
 GRANT SELECT, INSERT
     ON graphlode_brain.audit_trail
+    TO graphlode_app;
+
+GRANT SELECT
+    ON graphlode_brain.audit_checkpoints
     TO graphlode_app;
 
 GRANT USAGE, SELECT

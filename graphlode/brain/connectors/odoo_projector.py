@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 
 from graphlode.adapters.models import CanonicalIngestionBundle
@@ -10,6 +11,7 @@ from graphlode.brain.models import (
     MAX_BRAIN_EDGES_PER_BATCH,
     MAX_BRAIN_NODES_PER_BATCH,
     MAX_EVIDENCE_BODY_BYTES,
+    MAX_EVIDENCE_TITLE_BYTES,
     BrainEdgeIn,
     BrainEvidenceDocIn,
     BrainIngestResponse,
@@ -22,12 +24,18 @@ from graphlode.db.tx import validate_access_scopes
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
+_SAFE_BATCH_JSON_BYTES = 4 * 1024 * 1024
+
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= max_bytes:
         return text
     return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _truncate_chars(text: str, max_chars: int) -> str:
+    return text[:max_chars]
 
 
 def _resolve_target_tenant(bundle: CanonicalIngestionBundle, tenant_id: str | None) -> str:
@@ -54,6 +62,32 @@ def _resolve_target_tenant(bundle: CanonicalIngestionBundle, tenant_id: str | No
     return validate_tenant_slug(next(iter(found)))
 
 
+def _estimate_model_json_bytes(item: BrainNodeIn | BrainEdgeIn | BrainEvidenceDocIn) -> int:
+    return len(json.dumps(item.model_dump(mode="json"), default=str).encode("utf-8")) + 4
+
+
+def _chunk_by_count_and_bytes(
+    items: Sequence[BrainNodeIn] | Sequence[BrainEdgeIn] | Sequence[BrainEvidenceDocIn],
+    *,
+    max_count: int,
+    max_bytes: int = _SAFE_BATCH_JSON_BYTES,
+) -> list[list[object]]:
+    chunks: list[list[object]] = []
+    cur_chunk: list[object] = []
+    cur_bytes = 256
+    for item in items:
+        item_bytes = _estimate_model_json_bytes(item)
+        if cur_chunk and (len(cur_chunk) >= max_count or (cur_bytes + item_bytes) > max_bytes):
+            chunks.append(cur_chunk)
+            cur_chunk = []
+            cur_bytes = 256
+        cur_chunk.append(item)
+        cur_bytes += item_bytes
+    if cur_chunk:
+        chunks.append(cur_chunk)
+    return chunks
+
+
 def project_odoo_bundle_to_brain(
     bundle: CanonicalIngestionBundle,
     *,
@@ -61,10 +95,11 @@ def project_odoo_bundle_to_brain(
     access_scope: str = "org:default",
     scrub_attestation: ScrubAttestation | None = None,
 ) -> list[CanonicalBrainIngestionBundle]:
-    """Deterministically project a scrubbed Odoo 19 bundle into chunked Brain ingestion batches.
+    """Deterministically project a scrubbed Odoo 19 bundle into byte- & count-bounded batches.
 
     Zero network or disk I/O; operates solely on the already-parsed/scrubbed Pydantic bundle.
     All projected Tier-2 evidence documents default fail-closed (`is_internal_only=True`).
+    Auto-created FK stub nodes carry `_stub=True` so incremental syncs never erase existing attrs.
     """
     tid = _resolve_target_tenant(bundle, tenant_id)
     scope = validate_access_scopes((access_scope,))[0]
@@ -77,7 +112,7 @@ def project_odoo_bundle_to_brain(
     def _put_node(node: BrainNodeIn) -> None:
         nodes_map[node.node_id] = node
 
-    # 1. Root Account node(s) from CanonicalTenant
+    # 1. Root Account node from CanonicalTenant
     account_node_id = f"account:{tid}"
     matching_tenants = [t for t in bundle.tenants if t.tenant_id == tid]
     if matching_tenants:
@@ -87,8 +122,9 @@ def project_odoo_bundle_to_brain(
                 node_id=account_node_id,
                 node_type="Account",
                 external_id=t0.external_tenant_ref,
-                display_name=t0.tenant_id,
+                display_name=_truncate_chars(t0.tenant_id, 512),
                 attributes={
+                    "tenant_id": tid,
                     "commercial_partner_id": t0.commercial_partner_id,
                     "currency_code": t0.currency_code,
                     "work_calendar_code": t0.work_calendar_code,
@@ -106,14 +142,14 @@ def project_odoo_bundle_to_brain(
                 node_id=account_node_id,
                 node_type="Account",
                 external_id=tid,
-                display_name=tid,
-                attributes={},
+                display_name=_truncate_chars(tid, 512),
+                attributes={"tenant_id": tid, "_stub": True},
                 source_system=src_sys,
                 access_scope=scope,
             )
         )
 
-    # 2. Engineer User nodes (scoped to tenant roster if allowed_tenant_ids matches or is None)
+    # 2. Engineer User nodes (scoped to tenant roster)
     for eng in bundle.engineers:
         if eng.allowed_tenant_ids is not None and tid not in eng.allowed_tenant_ids:
             continue
@@ -123,7 +159,7 @@ def project_odoo_bundle_to_brain(
                 node_id=uid,
                 node_type="User",
                 external_id=eng.engineer_id,
-                display_name=eng.engineer_id,
+                display_name=_truncate_chars(eng.engineer_id, 512),
                 attributes={
                     "external_engineer_ref": eng.external_engineer_ref,
                     "skill_tags": list(eng.skill_tags),
@@ -146,7 +182,9 @@ def project_odoo_bundle_to_brain(
                 node_id=ag_nid,
                 node_type="Agreement",
                 external_id=ag.external_agreement_ref,
-                display_name=f"{ag.archetype} Agreement ({ag.external_agreement_ref})",
+                display_name=_truncate_chars(
+                    f"{ag.archetype} Agreement ({ag.external_agreement_ref})", 512
+                ),
                 attributes={
                     "archetype": ag.archetype,
                     "monthly_mrr": str(ag.monthly_mrr),
@@ -174,12 +212,13 @@ def project_odoo_bundle_to_brain(
             access_scope=scope,
         )
 
-    # 4. WorkEvent nodes + UNDER_AGREEMENT edges
+    # 4. WorkEvent nodes + WORK_EVENT_FOR_AGREEMENT edges (custom_fields BEFORE canonical keys!)
     for we in bundle.work_events:
         if we.tenant_id != tid:
             continue
         we_nid = f"work_event:{we.external_event_ref}"
         we_attrs: dict[str, object] = {
+            **we.custom_fields,
             "source_model": we.external_source_model,
             "priority_level": we.priority_level,
             "escalation_tier": we.escalation_tier,
@@ -189,14 +228,15 @@ def project_odoo_bundle_to_brain(
             ),
             "ci_asset_refs": list(we.ci_asset_refs),
             "account_id": tid,
-            **we.custom_fields,
         }
         _put_node(
             BrainNodeIn(
                 node_id=we_nid,
                 node_type="WorkEvent",
                 external_id=we.external_event_ref,
-                display_name=f"{we.external_source_model} {we.external_event_ref}",
+                display_name=_truncate_chars(
+                    f"{we.external_source_model} {we.external_event_ref}", 512
+                ),
                 attributes=we_attrs,
                 source_system=we.external_system,
                 access_scope=scope,
@@ -204,20 +244,33 @@ def project_odoo_bundle_to_brain(
         )
         if we.external_agreement_ref:
             ag_nid = f"agreement:{we.external_agreement_ref}"
-            if ag_nid in nodes_map:
-                eid = f"edge:under_ag:{we.external_event_ref}"
-                edges_map[eid] = BrainEdgeIn(
-                    edge_id=eid,
-                    src_node_id=we_nid,
-                    dst_node_id=ag_nid,
-                    edge_type="UNDER_AGREEMENT",
-                    attributes={"priority_level": we.priority_level},
-                    event_ts=we.service_timestamp,
-                    source_system=we.external_system,
-                    access_scope=scope,
+            if ag_nid not in nodes_map:
+                _put_node(
+                    BrainNodeIn(
+                        node_id=ag_nid,
+                        node_type="Agreement",
+                        external_id=we.external_agreement_ref,
+                        display_name=_truncate_chars(
+                            f"Agreement ({we.external_agreement_ref})", 512
+                        ),
+                        attributes={"account_id": tid, "_stub": True},
+                        source_system=we.external_system,
+                        access_scope=scope,
+                    )
                 )
+            eid = f"edge:we_ag:{we.external_event_ref}"
+            edges_map[eid] = BrainEdgeIn(
+                edge_id=eid,
+                src_node_id=we_nid,
+                dst_node_id=ag_nid,
+                edge_type="WORK_EVENT_FOR_AGREEMENT",
+                attributes={"priority_level": we.priority_level},
+                event_ts=we.service_timestamp,
+                source_system=we.external_system,
+                access_scope=scope,
+            )
 
-    # 5. Timesheet LOGGED_TIME edges (auto-ensure stub User & WorkEvent nodes so FK never fails)
+    # 5. Timesheet LOGGED_TIME edges (non-destructive `_stub` anchors when incremental)
     for ts in bundle.timesheets:
         if ts.tenant_id != tid:
             continue
@@ -228,8 +281,8 @@ def project_odoo_bundle_to_brain(
                     node_id=user_nid,
                     node_type="User",
                     external_id=ts.engineer_id,
-                    display_name=ts.engineer_id,
-                    attributes={},
+                    display_name=_truncate_chars(ts.engineer_id, 512),
+                    attributes={"_stub": True},
                     source_system=ts.external_system,
                     access_scope=scope,
                 )
@@ -241,8 +294,14 @@ def project_odoo_bundle_to_brain(
                     node_id=we_nid,
                     node_type="WorkEvent",
                     external_id=ts.external_event_ref,
-                    display_name=f"{ts.external_source_model} {ts.external_event_ref}",
-                    attributes={"source_model": ts.external_source_model, "account_id": tid},
+                    display_name=_truncate_chars(
+                        f"{ts.external_source_model} {ts.external_event_ref}", 512
+                    ),
+                    attributes={
+                        "source_model": ts.external_source_model,
+                        "account_id": tid,
+                        "_stub": True,
+                    },
                     source_system=ts.external_system,
                     access_scope=scope,
                 )
@@ -264,6 +323,18 @@ def project_odoo_bundle_to_brain(
         if cl.tenant_id != tid:
             continue
         ag_nid = f"agreement:{cl.external_agreement_ref}"
+        if ag_nid not in nodes_map and cl.external_agreement_ref.strip():
+            _put_node(
+                BrainNodeIn(
+                    node_id=ag_nid,
+                    node_type="Agreement",
+                    external_id=cl.external_agreement_ref,
+                    display_name=_truncate_chars(f"Agreement ({cl.external_agreement_ref})", 512),
+                    attributes={"account_id": tid, "_stub": True},
+                    source_system=cl.external_system,
+                    access_scope=scope,
+                )
+            )
         linked_nid = ag_nid if ag_nid in nodes_map else None
         ev_id = f"ev:clause:{cl.external_clause_ref}"
         docs_map[ev_id] = BrainEvidenceDocIn(
@@ -271,7 +342,9 @@ def project_odoo_bundle_to_brain(
             source_system=cl.external_system,
             doc_type="ContractClause",
             external_id=cl.external_clause_ref,
-            title=f"{cl.clause_code} ({cl.clause_category})",
+            title=_truncate_utf8(
+                f"{cl.clause_code} ({cl.clause_category})", MAX_EVIDENCE_TITLE_BYTES
+            ),
             body_text=_truncate_utf8(cl.sanitized_text, MAX_EVIDENCE_BODY_BYTES),
             linked_node_id=linked_nid,
             author=None,
@@ -289,21 +362,49 @@ def project_odoo_bundle_to_brain(
             access_scope=scope,
         )
 
-    # 7. ChatterNote / WaiverNote Tier-2 evidence_docs (preserving author_is_internal_staff)
+    # 7. ChatterNote / WaiverNote Tier-2 evidence_docs (`waiver` & `chatter_promise` -> WaiverNote)
     for ch in bundle.chatter_notes:
         if ch.tenant_id != tid:
             continue
         ch_linked_nid: str | None = None
         if ch.external_event_ref:
             cand = f"work_event:{ch.external_event_ref}"
-            if cand in nodes_map:
-                ch_linked_nid = cand
-        if ch_linked_nid is None and ch.external_agreement_ref:
+            if cand not in nodes_map:
+                _put_node(
+                    BrainNodeIn(
+                        node_id=cand,
+                        node_type="WorkEvent",
+                        external_id=ch.external_event_ref,
+                        display_name=_truncate_chars(
+                            f"{ch.external_source_model} {ch.external_event_ref}", 512
+                        ),
+                        attributes={"account_id": tid, "_stub": True},
+                        source_system=ch.external_system,
+                        access_scope=scope,
+                    )
+                )
+            ch_linked_nid = cand
+        elif ch.external_agreement_ref:
             cand = f"agreement:{ch.external_agreement_ref}"
-            if cand in nodes_map:
-                ch_linked_nid = cand
+            if cand not in nodes_map:
+                _put_node(
+                    BrainNodeIn(
+                        node_id=cand,
+                        node_type="Agreement",
+                        external_id=ch.external_agreement_ref,
+                        display_name=_truncate_chars(
+                            f"Agreement ({ch.external_agreement_ref})", 512
+                        ),
+                        attributes={"account_id": tid, "_stub": True},
+                        source_system=ch.external_system,
+                        access_scope=scope,
+                    )
+                )
+            ch_linked_nid = cand
 
-        doc_type = "WaiverNote" if ch.entity_kind == "waiver" else "ChatterNote"
+        doc_type = (
+            "WaiverNote" if ch.entity_kind in {"waiver", "chatter_promise"} else "ChatterNote"
+        )
         ev_id = f"ev:chatter:{ch.external_message_ref}"
         meta: dict[str, object] = {
             "author_is_internal_staff": ch.author_is_internal_staff,
@@ -321,7 +422,9 @@ def project_odoo_bundle_to_brain(
             source_system=ch.external_system,
             doc_type=doc_type,
             external_id=ch.external_message_ref,
-            title=f"{doc_type} ({ch.external_message_ref})",
+            title=_truncate_utf8(
+                f"{doc_type} ({ch.external_message_ref})", MAX_EVIDENCE_TITLE_BYTES
+            ),
             body_text=_truncate_utf8(ch.sanitized_text, MAX_EVIDENCE_BODY_BYTES),
             linked_node_id=ch_linked_nid,
             author=ch.author_employee_ref,
@@ -331,18 +434,22 @@ def project_odoo_bundle_to_brain(
             access_scope=scope,
         )
 
-    # Chunk cleanly to honor per-RPC batch ceilings (nodes first, then edges & docs)
     all_nodes = [nodes_map[k] for k in sorted(nodes_map)]
     all_edges = [edges_map[k] for k in sorted(edges_map)]
     all_docs = [docs_map[k] for k in sorted(docs_map)]
 
-    batches: list[CanonicalBrainIngestionBundle] = []
+    total_est = (
+        sum(_estimate_model_json_bytes(x) for x in all_nodes)
+        + sum(_estimate_model_json_bytes(x) for x in all_edges)
+        + sum(_estimate_model_json_bytes(x) for x in all_docs)
+    )
     if (
         len(all_nodes) <= MAX_BRAIN_NODES_PER_BATCH
         and len(all_edges) <= MAX_BRAIN_EDGES_PER_BATCH
         and len(all_docs) <= MAX_BRAIN_DOCS_PER_BATCH
+        and total_est <= _SAFE_BATCH_JSON_BYTES
     ):
-        batches.append(
+        return [
             CanonicalBrainIngestionBundle(
                 tenant_id=tid,
                 source_system=src_sys,
@@ -351,37 +458,40 @@ def project_odoo_bundle_to_brain(
                 edges=all_edges,
                 evidence_docs=all_docs,
             )
-        )
-        return batches
+        ]
 
-    for i in range(0, len(all_nodes), MAX_BRAIN_NODES_PER_BATCH):
+    batches: list[CanonicalBrainIngestionBundle] = []
+    for n_chunk in _chunk_by_count_and_bytes(all_nodes, max_count=MAX_BRAIN_NODES_PER_BATCH):
         batches.append(
             CanonicalBrainIngestionBundle(
                 tenant_id=tid,
                 source_system=src_sys,
                 scrub_attestation=scrub_attestation,
-                nodes=all_nodes[i : i + MAX_BRAIN_NODES_PER_BATCH],
+                nodes=n_chunk,  # type: ignore[arg-type]
             )
         )
-    for i in range(0, len(all_edges), MAX_BRAIN_EDGES_PER_BATCH):
+    for e_chunk in _chunk_by_count_and_bytes(all_edges, max_count=MAX_BRAIN_EDGES_PER_BATCH):
         batches.append(
             CanonicalBrainIngestionBundle(
                 tenant_id=tid,
                 source_system=src_sys,
                 scrub_attestation=scrub_attestation,
-                edges=all_edges[i : i + MAX_BRAIN_EDGES_PER_BATCH],
+                edges=e_chunk,  # type: ignore[arg-type]
             )
         )
-    for i in range(0, len(all_docs), MAX_BRAIN_DOCS_PER_BATCH):
+    for d_chunk in _chunk_by_count_and_bytes(all_docs, max_count=MAX_BRAIN_DOCS_PER_BATCH):
         batches.append(
             CanonicalBrainIngestionBundle(
                 tenant_id=tid,
                 source_system=src_sys,
                 scrub_attestation=scrub_attestation,
-                evidence_docs=all_docs[i : i + MAX_BRAIN_DOCS_PER_BATCH],
+                evidence_docs=d_chunk,  # type: ignore[arg-type]
             )
         )
     return batches
+
+
+project_canonical_bundle_to_brain = project_odoo_bundle_to_brain
 
 
 def ingest_odoo_bundle_into_brain(
@@ -392,7 +502,7 @@ def ingest_odoo_bundle_into_brain(
     access_scope: str = "org:default",
     scrub_attestation: ScrubAttestation | None = None,
     actor: str = "connector:odoo_projector",
-    access_scopes: Sequence[str] | None = None,
+    access_scopes: Sequence[str] = ("org:default",),
 ) -> BrainIngestResponse:
     """Project an Odoo 19 bundle and upsert all batches into `graphlode_brain`."""
     batches = project_odoo_bundle_to_brain(

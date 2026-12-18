@@ -176,6 +176,7 @@ def tenant_transaction(
     lock_timeout: str = "250ms",
     statement_timeout: str = "2s",
     read_only: bool = False,
+    repeatable_read: bool = False,
     commit: bool = False,
 ) -> Iterator[tuple[psycopg.Connection[Any], psycopg.Cursor[Any]]]:
     """Unified fail-closed tenant DB transaction with RLS GUCs, timeouts, and error mapping."""
@@ -185,29 +186,41 @@ def tenant_transaction(
     with pool.connection() as conn:
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT pg_catalog.set_config('lock_timeout', %s, true);",
-                    (lock_timeout,),
-                )
-                cur.execute(
-                    "SELECT pg_catalog.set_config('statement_timeout', %s, true);",
-                    (statement_timeout,),
-                )
-                if read_only:
+                if repeatable_read and read_only:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
+                elif repeatable_read:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
+                elif read_only:
                     cur.execute("SET TRANSACTION READ ONLY;")
-                cur.execute(
-                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
-                    (tid,),
-                )
-                cur.execute(
-                    "SELECT pg_catalog.set_config('graphlode.access_scopes', %s, true);",
-                    (scopes_csv,),
-                )
                 if advisory_lock_domain is not None:
                     cur.execute(
-                        "SELECT pg_catalog.pg_advisory_xact_lock("
-                        "pg_catalog.hashtextextended(%s, %s));",
-                        (tid, int(advisory_lock_domain)),
+                        """
+                        SELECT pg_catalog.set_config('lock_timeout', %s, true),
+                               pg_catalog.set_config('statement_timeout', %s, true),
+                               pg_catalog.set_config('graphlode.tenant_id', %s, true),
+                               pg_catalog.set_config('graphlode.access_scopes', %s, true),
+                               pg_catalog.pg_advisory_xact_lock(
+                                   pg_catalog.hashtextextended(%s, %s)
+                               );
+                        """,
+                        (
+                            lock_timeout,
+                            statement_timeout,
+                            tid,
+                            scopes_csv,
+                            tid,
+                            int(advisory_lock_domain),
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT pg_catalog.set_config('lock_timeout', %s, true),
+                               pg_catalog.set_config('statement_timeout', %s, true),
+                               pg_catalog.set_config('graphlode.tenant_id', %s, true),
+                               pg_catalog.set_config('graphlode.access_scopes', %s, true);
+                        """,
+                        (lock_timeout, statement_timeout, tid, scopes_csv),
                     )
                 yield conn, cur
             if commit and not read_only:

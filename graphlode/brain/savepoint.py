@@ -7,11 +7,14 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
 
 from graphlode.brain.models import (
+    CANONICAL_LINE_ITEM_EDGES,
+    CANONICAL_PARENT_LINK_EDGES,
     BrainAccessCheckRequest,
     BrainAccessCheckResponse,
     BrainBacktestSummary,
@@ -20,7 +23,7 @@ from graphlode.brain.models import (
     BrainViolationItem,
     compute_policy_fingerprint,
 )
-from graphlode.db.tx import tenant_transaction, validate_access_scopes
+from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
@@ -33,6 +36,20 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(ordered[idx], 3)
 
 
+def _safe_rollback_savepoint(
+    conn: psycopg.Connection[Any],
+    cur: psycopg.Cursor[Any],
+    sp_name: str,
+) -> None:
+    if conn.closed or conn.broken:
+        return
+    try:
+        cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+        cur.execute(f"RELEASE SAVEPOINT {sp_name};")
+    except psycopg.Error:
+        return
+
+
 def _fetch_policy_fingerprint(
     cur: psycopg.Cursor[Any],
     tenant_id: str,
@@ -41,6 +58,7 @@ def _fetch_policy_fingerprint(
     include_draft: bool,
     rule_tags: list[str] | None = None,
 ) -> str:
+    # Always include active WAIVER rules even when rule_tags filter is passed, matching SQL behavior
     cur.execute(
         """
         SELECT rule_id, rule_kind, rule_tag, severity, ast_predicate
@@ -48,7 +66,7 @@ def _fetch_policy_fingerprint(
          WHERE tenant_id = %s
            AND rule_kind = %s
            AND (status = 'CUSTOMER_APPROVED' OR (%s::BOOLEAN AND status = 'DRAFT'))
-           AND (%s::TEXT[] IS NULL OR rule_tag = ANY(%s::TEXT[]))
+           AND (%s::TEXT[] IS NULL OR severity = 'WAIVER' OR rule_tag = ANY(%s::TEXT[]))
          ORDER BY rule_id ASC;
         """,
         (tenant_id, rule_kind, include_draft, rule_tags, rule_tags),
@@ -60,15 +78,20 @@ def _fetch_policy_fingerprint(
 def verify_payload_savepoint(
     pool: ConnectionCheckoutPool,
     req: BrainVerifyRequest,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
 ) -> BrainVerifyResponse:
-    """Execute `sp_verify_payload` inside an atomic rolled-back SAVEPOINT (zero DB residue)."""
+    """Execute `sp_verify_payload` inside a REPEATABLE READ, READ ONLY SAVEPOINT (zero residue)."""
     t0 = time.perf_counter()
     tid = validate_tenant_slug(req.tenant_id)
-    scopes = validate_access_scopes(req.access_scopes)
+    scopes = validate_access_scopes(access_scopes)
+    payload_json = json.dumps(req.payload, allow_nan=False, default=str)
 
     violations: list[BrainViolationItem] = []
     warnings: list[BrainViolationItem] = []
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
+    with tenant_transaction(
+        pool, tid, read_only=True, repeatable_read=True, access_scopes=scopes
+    ) as (conn, cur):
         cur.execute("SAVEPOINT sp_brain_verify;")
         try:
             fingerprint = _fetch_policy_fingerprint(
@@ -88,7 +111,7 @@ def verify_payload_savepoint(
                 """,
                 (
                     tid,
-                    json.dumps(req.payload, default=str),
+                    payload_json,
                     req.include_draft,
                     req.waiver_evidence_id,
                     req.rule_tags,
@@ -109,8 +132,7 @@ def verify_payload_savepoint(
                 else:
                     violations.append(item)
         finally:
-            cur.execute("ROLLBACK TO SAVEPOINT sp_brain_verify;")
-            cur.execute("RELEASE SAVEPOINT sp_brain_verify;")
+            _safe_rollback_savepoint(conn, cur, "sp_brain_verify")
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return BrainVerifyResponse(
@@ -125,14 +147,18 @@ def verify_payload_savepoint(
 def verify_data_access_savepoint(
     pool: ConnectionCheckoutPool,
     req: BrainAccessCheckRequest,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
 ) -> BrainAccessCheckResponse:
-    """Execute `sp_verify_data_access` inside an atomic rolled-back SAVEPOINT (fail-closed)."""
+    """Execute `sp_verify_data_access` inside a REPEATABLE READ, READ ONLY SAVEPOINT."""
     t0 = time.perf_counter()
     tid = validate_tenant_slug(req.tenant_id)
-    scopes = validate_access_scopes(req.access_scopes)
+    scopes = validate_access_scopes(access_scopes)
 
     violations: list[BrainViolationItem] = []
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
+    with tenant_transaction(
+        pool, tid, read_only=True, repeatable_read=True, access_scopes=scopes
+    ) as (conn, cur):
         cur.execute("SAVEPOINT sp_brain_access;")
         try:
             fingerprint = _fetch_policy_fingerprint(
@@ -170,8 +196,7 @@ def verify_data_access_savepoint(
                     )
                 )
         finally:
-            cur.execute("ROLLBACK TO SAVEPOINT sp_brain_access;")
-            cur.execute("RELEASE SAVEPOINT sp_brain_access;")
+            _safe_rollback_savepoint(conn, cur, "sp_brain_access")
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return BrainAccessCheckResponse(
@@ -193,14 +218,18 @@ def verify_workflow_transition_savepoint(
     include_draft: bool = False,
     access_scopes: Sequence[str] = ("org:default",),
 ) -> BrainVerifyResponse:
-    """Execute `sp_verify_workflow_transition` inside a rolled-back SAVEPOINT."""
+    """Execute `sp_verify_workflow_transition` inside a REPEATABLE READ, READ ONLY SAVEPOINT."""
+    if not math.isfinite(log_odds_margin):
+        raise ValueError("log_odds_margin must be finite")
     t0 = time.perf_counter()
     tid = validate_tenant_slug(tenant_id)
     scopes = validate_access_scopes(access_scopes)
 
     violations: list[BrainViolationItem] = []
     warnings: list[BrainViolationItem] = []
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
+    with tenant_transaction(
+        pool, tid, read_only=True, repeatable_read=True, access_scopes=scopes
+    ) as (conn, cur):
         cur.execute("SAVEPOINT sp_brain_workflow;")
         try:
             fingerprint = _fetch_policy_fingerprint(
@@ -240,8 +269,7 @@ def verify_workflow_transition_savepoint(
                 else:
                     violations.append(item)
         finally:
-            cur.execute("ROLLBACK TO SAVEPOINT sp_brain_workflow;")
-            cur.execute("RELEASE SAVEPOINT sp_brain_workflow;")
+            _safe_rollback_savepoint(conn, cur, "sp_brain_workflow")
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return BrainVerifyResponse(
@@ -253,23 +281,44 @@ def verify_workflow_transition_savepoint(
     )
 
 
+def _is_waiver_candidate_active(
+    doc_ts: datetime | None,
+    meta: dict[str, Any],
+    now_utc: datetime,
+) -> bool:
+    if doc_ts is not None and doc_ts.astimezone(UTC) > now_utc:
+        return False
+    raw_exp = meta.get("expires_at")
+    if raw_exp is not None:
+        try:
+            exp_dt = datetime.fromisoformat(str(raw_exp).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                return False
+            if exp_dt.astimezone(UTC) < now_utc:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def backtest_mined_rules_savepoint(
     pool: ConnectionCheckoutPool,
     tenant_id: str,
     *,
     access_scopes: Sequence[str] = ("org:default",),
     include_draft: bool = True,
-    max_records: int = 2000,
+    max_records: int = 500,
 ) -> tuple[dict[str, BrainBacktestSummary], int, float, float]:
     """Run single-SAVEPOINT historical regression backtest over Quote/Order/WorkEvent nodes.
 
     Computes hybrid `HIGH_HISTORICAL_DRIFT` (`approved_or_accepted_flagged >= 25` OR
     `records_probed >= 10 AND approved_or_accepted_flagged / records_probed >= 0.15`),
-    persists `backtest_summary` onto each `MUTATION_GUARD` rule without demoting approved rules,
+    persists `backtest_summary` under `LOCK_DOMAIN_METADATA` (preserving CUSTOMER_APPROVED),
     and returns `(summaries_by_rule_id, records_probed, p50_ms, p95_ms)`.
     """
     tid = validate_tenant_slug(tenant_id)
     scopes = validate_access_scopes(access_scopes)
+    now_utc = datetime.now(UTC)
 
     per_rule_flagged: dict[str, int] = defaultdict(int)
     per_rule_approved_flagged: dict[str, int] = defaultdict(int)
@@ -279,9 +328,14 @@ def backtest_mined_rules_savepoint(
     mutation_rule_ids: list[str] = []
     records_probed = 0
 
-    # Stage 1: Pure read-only single outer SAVEPOINT backtest (explicit 10s statement_timeout)
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
-        cur.execute("SET LOCAL statement_timeout = '10s';")
+    with tenant_transaction(
+        pool,
+        tid,
+        read_only=True,
+        repeatable_read=True,
+        access_scopes=scopes,
+        statement_timeout="10s",
+    ) as (conn, cur):
         cur.execute("SAVEPOINT sp_brain_backtest;")
         try:
             cur.execute(
@@ -312,6 +366,7 @@ def backtest_mined_rules_savepoint(
             tx_nodes = cur.fetchall()
 
             node_ids = [str(r[0]) for r in tx_nodes]
+            node_id_set = set(node_ids)
             lines_by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
             waiver_by_node: dict[str, str] = {}
 
@@ -325,10 +380,10 @@ def backtest_mined_rules_savepoint(
                         ON dst.tenant_id = e.tenant_id AND dst.node_id = e.dst_node_id
                      WHERE e.tenant_id = %s
                        AND e.src_node_id = ANY(%s::TEXT[])
-                       AND e.edge_type IN ('QUOTES_PRODUCT', 'HAS_LINE_ITEM', 'ORDERS_PRODUCT')
+                       AND e.edge_type = ANY(%s::TEXT[])
                      ORDER BY e.src_node_id ASC, e.edge_id ASC;
                     """,
-                    (tid, node_ids),
+                    (tid, node_ids, list(CANONICAL_LINE_ITEM_EDGES)),
                 )
                 for src_id, _dst_id, edge_attrs, dst_ext, dst_name in cur.fetchall():
                     ea = dict(edge_attrs or {})
@@ -341,7 +396,7 @@ def backtest_mined_rules_savepoint(
                             line_item[fld] = ea[fld]
                     lines_by_node[str(src_id)].append(line_item)
 
-                # Index internal-staff waivers linked directly or via Opportunity/Agreement
+                # Index active internal-staff WaiverNote/Email docs (direct or parent edge)
                 parent_map: dict[str, list[str]] = defaultdict(list)
                 cur.execute(
                     """
@@ -349,30 +404,35 @@ def backtest_mined_rules_savepoint(
                       FROM graphlode_brain.edges
                      WHERE tenant_id = %s
                        AND src_node_id = ANY(%s::TEXT[])
-                       AND edge_type IN ('FOR_OPPORTUNITY', 'UNDER_AGREEMENT');
+                       AND edge_type = ANY(%s::TEXT[]);
                     """,
-                    (tid, node_ids),
+                    (tid, node_ids, list(CANONICAL_PARENT_LINK_EDGES)),
                 )
                 for src_nid, dst_nid in cur.fetchall():
                     parent_map[str(dst_nid)].append(str(src_nid))
 
-                lookup_node_ids = sorted(set(node_ids) | set(parent_map.keys()))
+                lookup_node_ids = sorted(node_id_set | set(parent_map.keys()))
                 cur.execute(
                     """
-                    SELECT linked_node_id, evidence_id
+                    SELECT linked_node_id, evidence_id, doc_type, doc_ts, metadata
                       FROM graphlode_brain.evidence_docs
                      WHERE tenant_id = %s
                        AND linked_node_id = ANY(%s::TEXT[])
-                       AND COALESCE((metadata->>'author_is_internal_staff')::BOOLEAN, FALSE) IS TRUE
-                     ORDER BY evidence_id ASC;
+                       AND doc_type IN ('WaiverNote', 'Email', 'EmailMessage')
+                       AND (metadata->'author_is_internal_staff') = 'true'::jsonb
+                     ORDER BY CASE doc_type WHEN 'WaiverNote' THEN 0 ELSE 1 END,
+                              doc_ts DESC NULLS LAST,
+                              evidence_id ASC;
                     """,
                     (tid, lookup_node_ids),
                 )
-                for linked_nid, ev_id in cur.fetchall():
+                for linked_nid, ev_id, _dtype, ev_ts, ev_meta in cur.fetchall():
                     if not linked_nid:
                         continue
+                    if not _is_waiver_candidate_active(ev_ts, dict(ev_meta or {}), now_utc):
+                        continue
                     lnid = str(linked_nid)
-                    if lnid in node_ids and lnid not in waiver_by_node:
+                    if lnid in node_id_set and lnid not in waiver_by_node:
                         waiver_by_node[lnid] = str(ev_id)
                     for child_nid in parent_map.get(lnid, ()):
                         if child_nid not in waiver_by_node:
@@ -398,6 +458,7 @@ def backtest_mined_rules_savepoint(
                 if nid in lines_by_node:
                     payload["line_items"] = lines_by_node[nid]
 
+                payload_json = json.dumps(payload, allow_nan=False, default=str)
                 waiver_id = waiver_by_node.get(nid)
                 t_probe = time.perf_counter()
                 cur.execute(
@@ -407,14 +468,15 @@ def backtest_mined_rules_savepoint(
                           %s, %s::jsonb, %s, %s, NULL
                       );
                     """,
-                    (tid, json.dumps(payload, default=str), include_draft, waiver_id),
+                    (tid, payload_json, include_draft, waiver_id),
                 )
                 v_rows = cur.fetchall()
                 latencies_ms.append((time.perf_counter() - t_probe) * 1000.0)
                 records_probed += 1
 
-                # Also check if a linked waiver saved any rule on this record
-                if waiver_id is not None and not v_rows:
+                waived_rids = {str(r[0]) for r in v_rows}
+                # Count every rule saved by the linked waiver even if non-waivable rules also fired
+                if waiver_id is not None:
                     cur.execute(
                         """
                         SELECT DISTINCT rule_id
@@ -422,10 +484,11 @@ def backtest_mined_rules_savepoint(
                               %s, %s::jsonb, %s, NULL, NULL
                           );
                         """,
-                        (tid, json.dumps(payload, default=str), include_draft),
+                        (tid, payload_json, include_draft),
                     )
-                    for (waived_rid,) in cur.fetchall():
-                        per_rule_waiver_linked[str(waived_rid)] += 1
+                    unwaived_rids = {str(r[0]) for r in cur.fetchall()}
+                    for saved_rid in unwaived_rids - waived_rids:
+                        per_rule_waiver_linked[saved_rid] += 1
 
                 seen_in_record: set[str] = set()
                 for rid_raw, v_code, v_detail in v_rows:
@@ -448,8 +511,7 @@ def backtest_mined_rules_savepoint(
                             }
                         )
         finally:
-            cur.execute("ROLLBACK TO SAVEPOINT sp_brain_backtest;")
-            cur.execute("RELEASE SAVEPOINT sp_brain_backtest;")
+            _safe_rollback_savepoint(conn, cur, "sp_brain_backtest")
 
     p50_ms = _percentile(latencies_ms, 50.0)
     p95_ms = _percentile(latencies_ms, 95.0)
@@ -474,17 +536,25 @@ def backtest_mined_rules_savepoint(
             sample_violations=per_rule_samples.get(rid, []),
         )
 
-    # Stage 2: Persist backtest_summary onto each rule (trigger preserves CUSTOMER_APPROVED!)
+    # Stage 2: Persist backtest_summary under LOCK_DOMAIN_METADATA (preserves CUSTOMER_APPROVED!)
     if summaries:
-        with tenant_transaction(pool, tid, access_scopes=scopes, commit=True) as (_, cur):
-            for rid, summ in summaries.items():
-                cur.execute(
-                    """
-                    UPDATE graphlode_brain.mined_rules
-                       SET backtest_summary = %s::jsonb
-                     WHERE tenant_id = %s AND rule_id = %s;
-                    """,
-                    (json.dumps(summ.model_dump(mode="json")), tid, rid),
-                )
+        with tenant_transaction(
+            pool,
+            tid,
+            access_scopes=scopes,
+            advisory_lock_domain=LOCK_DOMAIN_METADATA,
+            commit=True,
+        ) as (_, cur):
+            cur.executemany(
+                """
+                UPDATE graphlode_brain.mined_rules
+                   SET backtest_summary = %s::jsonb
+                 WHERE tenant_id = %s AND rule_id = %s;
+                """,
+                [
+                    (json.dumps(summ.model_dump(mode="json"), allow_nan=False), tid, rid)
+                    for rid, summ in sorted(summaries.items())
+                ],
+            )
 
     return summaries, records_probed, p50_ms, p95_ms

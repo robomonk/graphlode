@@ -2,19 +2,19 @@
 
 Discovers strictly from PostgreSQL `graphlode_brain.{nodes, edges, evidence_docs}`:
   1. Closed-AST semantic SAVEPOINT rules (`DRAFT` only; preserves CUSTOMER_APPROVED/REJECTED):
-       - `tiered_cap` (with mandatory-resolution `PROSE_VS_DATA_CONFLICT` when `$` prose contradicts
-         empirical unit-quantity compliance across >= 20 line items)
+       - `tiered_cap` (with mandatory-resolution `PROSE_VS_DATA_CONFLICT` when currency prose
+         contradicts empirical unit-quantity compliance across >= 20 line items)
        - `collection_requires` (catalog-grounded mandatory bundles)
        - `collection_forbids_pair` (catalog-grounded incompatible pairs)
        - `collection_qty_cap` (catalog-grounded per-SKU order caps)
-       - `approval_gate` (monetary approval threshold gates mined from policy/contract prose)
+       - `approval_gate` (multi-currency approval threshold gates mined from policy prose)
        - `waiver_policy` (internal-staff-only exception policies)
        - `access_scope_check` (customer record isolation & internal-doc confidentiality guard)
        - `workflow_stage_check` (empirical stage-vs-activity anomaly detector)
   2. Empirical operational process maps (`STAGE_WORKFLOW`, `HANDOFF_ROUTING`, `APPROVAL_CHAIN`)
      plus deterministic `FIELD_CONTRADICTION` anomaly scans across Tier-1 node attributes.
   3. Rolled-back single-SAVEPOINT historical backtest (`HIGH_HISTORICAL_DRIFT`) & server-sealed
-     `MINING_COMPLETED` audit trail entry.
+     `MINING_COMPLETED` audit trail entry inside the same `LOCK_DOMAIN_METADATA` transaction.
 """
 
 from __future__ import annotations
@@ -27,17 +27,18 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from typing import Any
 
-from graphlode.brain.models import BrainMineAndBacktestResult
+from graphlode.brain.models import CANONICAL_LINE_ITEM_EDGES, BrainMineAndBacktestResult
 from graphlode.brain.savepoint import backtest_mined_rules_savepoint
 from graphlode.brain.store import append_brain_audit_event
-from graphlode.db.tx import tenant_transaction, validate_access_scopes
+from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
 _CLAUSE_SPLIT_RE = re.compile(r"(?m)^\s*(?:\d+\.|[-*])\s+")
+_CURRENCY_PREFIX_PAT = r"(?:A\$|US\$|AUD\s*|USD\s*|EUR\s*|GBP\s*|SAR\s*|AED\s*|\$|€|£)"
 _TIER_DISCOUNT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*%\s*discount\s+(?:for|on)\s+[^\n:]{0,45}?"
-    r"(?:over|of|at least|>=|more than)\s*(\$?)(\d+(?:,\d+)*(?:\.\d+)?)",
+    rf"(\d+(?:\.\d+)?)\s*%\s*discount\s+(?:for|on)\s+[^\n:]{{0,45}}?"
+    rf"(?:over|of|at least|>=|more than)\s*({_CURRENCY_PREFIX_PAT}?)(\d+(?:,\d+)*(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _QTY_CAP_PATTERNS = (
@@ -52,7 +53,8 @@ _QTY_CAP_PATTERNS = (
     ),
 )
 _APPROVAL_GATE_RE = re.compile(
-    r"(?:over|above|exceeding|>=|greater than)\s*\$(\d+(?:,\d+)*(?:\.\d+)?)\s*"
+    rf"(over|above|exceeding|>=|at least|greater than)\s*({_CURRENCY_PREFIX_PAT})"
+    rf"(\d+(?:,\d+)*(?:\.\d+)?)\s*"
     r"(?:requires?|must have|needs?)\s+([A-Za-z][A-Za-z0-9 /&-]{2,48}?)\s+approval",
     re.IGNORECASE,
 )
@@ -62,7 +64,7 @@ _OPEN_STATUSES: frozenset[str] = frozenset(
     {"new", "open", "working", "pending", "draft", "in_progress", "in progress", "unqualified"}
 )
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
-    {"closed", "converted", "completed", "resolved", "closed won", "closed lost"}
+    {"closed", "converted", "completed", "resolved", "closed won", "closed lost", "paid"}
 )
 _TERMINAL_TS_FIELDS: dict[str, tuple[str, ...]] = {
     "closed": ("closed_date", "closed_at"),
@@ -72,8 +74,24 @@ _TERMINAL_TS_FIELDS: dict[str, tuple[str, ...]] = {
     "completed": ("completed_date", "completed_at"),
     "resolved": ("resolved_date", "resolved_at"),
 }
+_CURRENCY_CODE_MAP: dict[str, str] = {
+    "a$": "AUD",
+    "aud": "AUD",
+    "us$": "USD",
+    "usd": "USD",
+    "eur": "EUR",
+    "€": "EUR",
+    "gbp": "GBP",
+    "£": "GBP",
+    "sar": "SAR",
+    "aed": "AED",
+}
 _MAX_NODES_PER_CONTRADICTION_SCAN = 5000
 _MAX_ATTR_KEYS_PER_SCAN = 32
+_MAX_MINER_NODES = 25000
+_MAX_MINER_EDGES = 50000
+_MAX_MINER_DOCS = 10000
+_MAX_NB_FEATURES_PER_STAGE = 50
 
 
 def _slug(text: str, max_len: int = 44) -> str:
@@ -83,6 +101,27 @@ def _slug(text: str, max_len: int = 44) -> str:
 
 def _strip_md(text: str) -> str:
     return re.sub(r"[*_`#]", "", text).strip()
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_str_list(val: Any) -> list[str]:
+    if not isinstance(val, (list, tuple)):
+        return []
+    return [str(x).strip() for x in val if x is not None and str(x).strip()]
+
+
+def _resolve_currency_code(prefix: str) -> str | None:
+    clean = prefix.strip().lower()
+    return _CURRENCY_CODE_MAP.get(clean)
 
 
 def _find_catalog_products_in_text(
@@ -120,46 +159,6 @@ def _split_numbered_clauses(body: str) -> list[str]:
     return clauses
 
 
-def _classify_policy_doc(
-    title: str,
-    body: str,
-    product_hits_count: int,
-    clause_count: int,
-) -> str:
-    t_low = title.lower()
-    b_low = body.lower()
-
-    if t_low.startswith("competitor:"):
-        return "CONFIDENTIAL_INTEL"
-    if "competing offer" in t_low or (
-        "competing offer" in b_low and "beyond our standard" in b_low
-    ):
-        return "WAIVER_EXCEPTION_POLICY"
-    if ("discount" in t_low or "pricing" in t_low) and _TIER_DISCOUNT_RE.search(body):
-        return "EXECUTABLE_POLICY_DISCOUNT"
-    if (
-        ("mandatory" in t_low or "bundle" in t_low)
-        and clause_count >= 1
-        and product_hits_count >= 2
-    ):
-        return "EXECUTABLE_POLICY_BUNDLE"
-    if (
-        ("exclusion" in t_low or "incompatib" in t_low or "conflict" in t_low)
-        and clause_count >= 1
-        and product_hits_count >= 2
-    ):
-        return "EXECUTABLE_POLICY_EXCLUSION"
-    if (
-        ("quantity limit" in t_low or "purchase limit" in t_low or "order limit" in t_low)
-        and clause_count >= 1
-        and product_hits_count >= 1
-    ):
-        return "EXECUTABLE_POLICY_QUANTITY_CAP"
-    if _APPROVAL_GATE_RE.search(body):
-        return "EXECUTABLE_POLICY_APPROVAL"
-    return "GENERAL_DOC"
-
-
 def _evaluate_discount_tiers_on_edges(
     tiers: list[dict[str, float]],
     line_edges: list[dict[str, Any]],
@@ -170,12 +169,10 @@ def _evaluate_discount_tiers_on_edges(
     under = 0
     total = len(line_edges)
     for edge_attrs in line_edges:
-        metric = float(
-            edge_attrs.get("total_price", 0.0)
-            if basis == "line_total"
-            else edge_attrs.get("quantity", 0.0)
+        metric = _to_float(
+            edge_attrs.get("total_price") if basis == "line_total" else edge_attrs.get("quantity")
         )
-        disc = float(edge_attrs.get("discount_pct", 0.0))
+        disc = _to_float(edge_attrs.get("discount_pct"))
         expected = 0.0
         for tier in tiers:
             if metric >= tier["min_value"] and tier["max_allowed"] > expected:
@@ -210,7 +207,9 @@ def detect_field_contradictions(
     """Deterministic bounded FIELD_CONTRADICTION detector (Module 11 §4.2 #3).
 
     Checks two explicit patterns across up to 5,000 nodes/type and 32 attribute keys:
-      - Pattern A: Boolean `is_<stem>` vs normalized `status` stem mismatch (count >= 3).
+      - Pattern A: Boolean `is_<stem>` vs normalized `status` stem mismatch (count >= 3),
+        strictly restricting `is_<stem> == True` vs open-status checks to terminal/non-open
+        stems (never false-positiving on `is_open=True`, `is_active=True`, `is_billable=True`).
       - Pattern B: Terminal status (`closed`/`converted`/`completed`/`resolved`) with NULL
         corresponding timestamp key when that timestamp key appears in schema (count >= 3).
     """
@@ -221,7 +220,6 @@ def detect_field_contradictions(
         if len(nodes) < 3:
             continue
 
-        # Discover bounded set of attribute keys present in this node_type
         key_counter: Counter[str] = Counter()
         non_null_ts_keys: set[str] = set()
         for node in nodes:
@@ -237,6 +235,14 @@ def detect_field_contradictions(
         if not status_key:
             continue
 
+        observed_non_open_statuses: set[str] = set()
+        for node in nodes:
+            raw_st = node["attributes"].get(status_key)
+            if raw_st is not None:
+                norm_st = str(raw_st).strip().lower()
+                if norm_st and norm_st not in _OPEN_STATUSES:
+                    observed_non_open_statuses.add(norm_st)
+
         # Pattern A: Boolean-vs-Status stem mismatch (`is_<stem>` vs `status`)
         bool_stem_keys: list[tuple[str, str]] = []
         for k_low, orig_k in key_lookup.items():
@@ -244,6 +250,9 @@ def detect_field_contradictions(
                 bool_stem_keys.append((orig_k, k_low[3:]))
 
         for b_key, stem in bool_stem_keys:
+            stem_is_terminal_state = stem in _TERMINAL_STATUSES or (
+                stem in observed_non_open_statuses and stem not in _OPEN_STATUSES
+            )
             mismatched_ids: list[str] = []
             for node in nodes:
                 attrs = node["attributes"]
@@ -253,7 +262,10 @@ def detect_field_contradictions(
                     continue
                 st_norm = str(raw_status).strip().lower()
                 if (st_norm == stem and raw_bool is False) or (
-                    raw_bool is True and st_norm in _OPEN_STATUSES
+                    stem_is_terminal_state
+                    and raw_bool is True
+                    and st_norm in _OPEN_STATUSES
+                    and stem != st_norm
                 ):
                     mismatched_ids.append(str(node["external_id"]))
             if len(mismatched_ids) >= 3:
@@ -331,7 +343,7 @@ def _mine_sales_pipeline_process(
         oid = str(opp["external_id"])
         stage = str(opp["attributes"].get("stage_name") or "Unknown")
         stage_counts[stage] += 1
-        stage_probs[stage].append(float(opp["attributes"].get("probability") or 0.0))
+        stage_probs[stage].append(_to_float(opp["attributes"].get("probability"), 0.0))
         feats: list[str] = []
         for task in opp_tasks.get(opp["node_id"], ()):
             subj = str(task.get("title") or "").strip()
@@ -369,13 +381,15 @@ def _mine_sales_pipeline_process(
             }
         )
 
-    log_probs: dict[str, dict[str, float]] = {}
+    # Prune serialized log_probs to top-K features per stage to keep JSONB lean
+    top_log_probs: dict[str, dict[str, float]] = {}
     default_log_probs: dict[str, float] = {}
     for st in stages_ordered:
         denom = stage_total_feats[st] + alpha * v_size
         default_log_probs[st] = round(math.log(alpha / denom), 6)
-        log_probs[st] = {
-            f: round(math.log((cnt + alpha) / denom), 6) for f, cnt in stage_feat_counts[st].items()
+        top_log_probs[st] = {
+            f: round(math.log((cnt + alpha) / denom), 6)
+            for f, cnt in stage_feat_counts[st].most_common(_MAX_NB_FEATURES_PER_STAGE)
         }
 
     for opp in opp_nodes:
@@ -437,7 +451,7 @@ def _mine_sales_pipeline_process(
             "vocab_size": v_size,
             "alpha": alpha,
             "default_log_probs": default_log_probs,
-            "log_probs": log_probs,
+            "top_log_probs": top_log_probs,
         },
         "anomalies": combined_anomalies,
         "empirical_support": len(opp_nodes),
@@ -459,17 +473,21 @@ def _mine_service_routing_process(
     open_workload: Counter[str] = Counter()
     agents: set[str] = set()
     status_counts: Counter[str] = Counter()
+    closed_total = 0
 
     for node in case_nodes:
         attrs = node["attributes"]
-        st = str(attrs.get("status") or attrs.get("priority_level") or "Open")
+        st = str(attrs.get("status") or "Open")
         status_counts[st] += 1
-        owner = str(attrs.get("owner_id") or attrs.get("escalation_tier") or "")
+        owner = str(attrs.get("owner_id") or "")
         iss = str(attrs.get("issue_id") or attrs.get("source_model") or "")
         prod = str(attrs.get("product_id") or "")
+        is_closed = st.strip().lower() in {"closed", "resolved", "completed"}
+        if is_closed:
+            closed_total += 1
         if owner:
             agents.add(owner)
-            if st.lower() in {"closed", "resolved", "completed"}:
+            if is_closed:
                 if iss:
                     closed_by_issue[iss][owner] += 1
                 if prod:
@@ -489,7 +507,7 @@ def _mine_service_routing_process(
         "stages": [{"stage_name": st, "count": cnt} for st, cnt in status_counts.most_common()],
         "transitions": [
             {"from": "Intake", "to": "Owner Assignment", "count": len(handoff_edges)},
-            {"from": "Owner Assignment", "to": "Closed", "count": status_counts.get("Closed", 0)},
+            {"from": "Owner Assignment", "to": "Closed", "count": closed_total},
         ],
         "model_config": {
             "agents": sorted(agents),
@@ -507,6 +525,7 @@ def _mine_service_routing_process(
 def _mine_lead_routing_process(
     territory_nodes: list[dict[str, Any]],
     in_territory_edges: list[dict[str, Any]],
+    node_ext_by_id: dict[str, str],
     opp_owner_by_id: dict[str, str],
     quote_nodes: list[dict[str, Any]],
     lead_nodes: list[dict[str, Any]],
@@ -515,8 +534,10 @@ def _mine_lead_routing_process(
     state_to_territories: dict[str, list[str]] = defaultdict(list)
     territory_users: dict[str, set[str]] = defaultdict(set)
     for edge in in_territory_edges:
-        uid = str(edge["src_node_id"]).split(":", 1)[-1]
-        tid = str(edge["dst_node_id"]).split(":", 1)[-1]
+        src_nid = str(edge["src_node_id"])
+        dst_nid = str(edge["dst_node_id"])
+        uid = node_ext_by_id.get(src_nid, src_nid.rsplit(":", 1)[-1])
+        tid = node_ext_by_id.get(dst_nid, dst_nid.rsplit(":", 1)[-1])
         territory_users[tid].add(uid)
 
     accepted_quotes: Counter[str] = Counter()
@@ -540,7 +561,7 @@ def _mine_lead_routing_process(
     stages: list[dict[str, Any]] = []
     for terr in territory_nodes:
         tid = str(terr["external_id"])
-        states = [str(s).upper() for s in (terr["attributes"].get("states") or [])]
+        states = [s.upper() for s in _safe_str_list(terr["attributes"].get("states"))]
         for st in states:
             state_to_territories[st].append(tid)
         agents = sorted(territory_users.get(tid, set()))
@@ -635,33 +656,46 @@ def mine_and_backtest_company_brain(
     access_scopes: Sequence[str] = ("org:default",),
     run_backtest: bool = True,
 ) -> BrainMineAndBacktestResult:
-    """Mine Tier-1/Tier-2 graph into DRAFT rules & process maps without clobbering reviewed rows."""
+    """Mine Tier-1/Tier-2 graph into DRAFT rules & process maps preserving reviewed decisions."""
     t0 = time.perf_counter()
     tid = validate_tenant_slug(tenant_id)
     scopes = validate_access_scopes(access_scopes)
+    default_write_scope = "org:default" if "org:default" in scopes else scopes[0]
 
     nodes_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    node_ext_by_id: dict[str, str] = {}
     edges_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
     policy_docs: list[dict[str, Any]] = []
     waiver_evidence_docs: list[dict[str, Any]] = []
     opp_tasks: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
+    # Stage 1: Bounded read-only load with SQL-side doc_type pushdown (never slurps Email bodies)
+    with tenant_transaction(
+        pool,
+        tid,
+        read_only=True,
+        access_scopes=scopes,
+        statement_timeout="10s",
+    ) as (_, cur):
         cur.execute(
             """
             SELECT node_id, node_type, external_id, display_name, attributes, access_scope
               FROM graphlode_brain.nodes
              WHERE tenant_id = %s
-             ORDER BY node_id ASC;
+             ORDER BY node_id ASC
+             LIMIT %s;
             """,
-            (tid,),
+            (tid, _MAX_MINER_NODES),
         )
         for nid, ntype, ext_id, dname, attrs, ascope in cur.fetchall():
+            nid_s = str(nid)
+            ext_s = str(ext_id)
+            node_ext_by_id[nid_s] = ext_s
             nodes_by_type[str(ntype)].append(
                 {
-                    "node_id": str(nid),
+                    "node_id": nid_s,
                     "node_type": str(ntype),
-                    "external_id": str(ext_id),
+                    "external_id": ext_s,
                     "display_name": str(dname),
                     "attributes": dict(attrs or {}),
                     "access_scope": str(ascope),
@@ -673,9 +707,10 @@ def mine_and_backtest_company_brain(
             SELECT edge_id, src_node_id, dst_node_id, edge_type, attributes
               FROM graphlode_brain.edges
              WHERE tenant_id = %s
-             ORDER BY edge_id ASC;
+             ORDER BY edge_id ASC
+             LIMIT %s;
             """,
-            (tid,),
+            (tid, _MAX_MINER_EDGES),
         )
         for eid, src, dst, etype, attrs in cur.fetchall():
             edges_by_type[str(etype)].append(
@@ -690,13 +725,30 @@ def mine_and_backtest_company_brain(
 
         cur.execute(
             """
-            SELECT evidence_id, doc_type, external_id, title, body_text,
-                   linked_node_id, metadata, access_scope
+            SELECT evidence_id,
+                   doc_type,
+                   external_id,
+                   title,
+                   CASE
+                       WHEN doc_type IN (
+                           'KnowledgeDoc', 'ContractClause', 'PolicyDoc', 'SOP', 'Runbook'
+                       )
+                       THEN body_text
+                       ELSE ''
+                   END AS body_text,
+                   linked_node_id,
+                   metadata,
+                   access_scope
               FROM graphlode_brain.evidence_docs
              WHERE tenant_id = %s
-             ORDER BY evidence_id ASC;
+               AND doc_type IN (
+                   'KnowledgeDoc', 'ContractClause', 'PolicyDoc', 'SOP', 'Runbook',
+                   'WaiverNote', 'ChatterNote', 'TaskNote'
+               )
+             ORDER BY evidence_id ASC
+             LIMIT %s;
             """,
-            (tid,),
+            (tid, _MAX_MINER_DOCS),
         )
         for ev_id, dtype, ext_id, title, body, linked, meta, ascope in cur.fetchall():
             rec = {
@@ -709,7 +761,7 @@ def mine_and_backtest_company_brain(
                 "metadata": dict(meta or {}),
                 "access_scope": str(ascope),
             }
-            if dtype in {"KnowledgeDoc", "ContractClause", "PolicyDoc"}:
+            if dtype in {"KnowledgeDoc", "ContractClause", "PolicyDoc", "SOP", "Runbook"}:
                 policy_docs.append(rec)
             elif dtype in {"WaiverNote", "ChatterNote"}:
                 waiver_evidence_docs.append(rec)
@@ -721,42 +773,46 @@ def mine_and_backtest_company_brain(
         key=lambda item: -len(item[1]),
     )
     line_edges = [
-        e["attributes"]
-        for etype in ("QUOTES_PRODUCT", "HAS_LINE_ITEM", "ORDERS_PRODUCT")
-        for e in edges_by_type.get(etype, ())
+        e["attributes"] for etype in CANONICAL_LINE_ITEM_EDGES for e in edges_by_type.get(etype, ())
     ]
 
     candidate_rules: list[dict[str, Any]] = []
-    waiver_doc: dict[str, Any] | None = None
-    competitor_names: list[str] = []
+    waiver_policy_docs: list[dict[str, Any]] = []
     prose_conflicts_found = 0
 
     for doc in policy_docs:
         title = doc["title"]
         body = doc["body_text"]
+        doc_scope = str(doc["access_scope"])
+        t_low = title.lower()
+        b_low = body.lower()
+
+        if t_low.startswith("competitor:"):
+            continue
+
         clauses = _split_numbered_clauses(body)
         prod_hits = _find_catalog_products_in_text(body, product_catalog)
-        cls = _classify_policy_doc(title, body, len(prod_hits), len(clauses))
 
-        if cls == "CONFIDENTIAL_INTEL":
-            comp_name = title.split(":", 1)[1].strip() if ":" in title else title
-            competitor_names.append(comp_name)
-            continue
+        # Independent extractors (co-located policies in one document are ALL extracted!)
+        if "competing offer" in t_low or (
+            "competing offer" in b_low and "beyond our standard" in b_low
+        ):
+            waiver_policy_docs.append(doc)
 
-        if cls == "WAIVER_EXCEPTION_POLICY":
-            waiver_doc = doc
-            continue
-
-        if cls == "EXECUTABLE_POLICY_DISCOUNT":
+        # 1. Tiered Discount Cap (+ PROSE_VS_DATA_CONFLICT detection)
+        if ("discount" in t_low or "pricing" in t_low) and _TIER_DISCOUNT_RE.search(body):
             prose_tiers: list[dict[str, float]] = []
             prose_has_currency = False
             for m in _TIER_DISCOUNT_RE.finditer(body):
-                pct = float(m.group(1))
-                if m.group(2) == "$":
+                pct = _to_float(m.group(1), -1.0)
+                val = _to_float(m.group(3).replace(",", ""), -1.0)
+                if pct < 0.0 or pct > 100.0 or val < 0.0:
+                    continue
+                if m.group(2).strip():
                     prose_has_currency = True
-                val = float(m.group(3).replace(",", ""))
                 prose_tiers.append({"min_value": val, "max_allowed": pct})
             prose_tiers.sort(key=lambda t: t["min_value"])
+            prose_tiers = prose_tiers[:32]
 
             if prose_tiers:
                 prose_basis = "line_total" if prose_has_currency else "quantity"
@@ -803,9 +859,9 @@ def mine_and_backtest_company_brain(
                 )
                 candidate_rules.append(
                     {
-                        "rule_id": "rule_volume_discount_cap",
+                        "rule_id": f"rule_disc_{_slug(doc['external_id'], 40)}",
                         "rule_kind": "MUTATION_GUARD",
-                        "rule_tag": "discount_cap",
+                        "rule_tag": "volume_discount_cap",
                         "rule_title": f"Tiered Discount Cap ({title or doc['external_id']})",
                         "plain_english": (
                             f"Line-item discounts must not exceed standard tiers ({tier_desc}; "
@@ -824,11 +880,12 @@ def mine_and_backtest_company_brain(
                             }
                         ],
                         "prose_vs_data_conflict": conflict_payload,
-                        "access_scope": "org:default",
+                        "access_scope": doc_scope,
                     }
                 )
 
-        elif cls == "EXECUTABLE_POLICY_BUNDLE":
+        # 2. Mandatory Bundle (catalog-grounded)
+        if ("mandatory" in t_low or "bundle" in t_low) and clauses and len(prod_hits) >= 2:
             for idx, clause in enumerate(clauses, start=1):
                 clean = _strip_md(clause)
                 first_two = ". ".join(clean.split(". ")[:2])
@@ -857,7 +914,7 @@ def mine_and_backtest_company_brain(
                             "collection_path": "line_items",
                             "id_field": "product_id",
                             "anchor_id": anchor_id,
-                            "required_ids": [p[0] for p in reqs],
+                            "required_ids": [p[0] for p in reqs[:64]],
                         },
                         "source_kind": "DOCUMENT_MINED",
                         "source_doc_id": doc["external_id"],
@@ -871,11 +928,16 @@ def mine_and_backtest_company_brain(
                             }
                         ],
                         "prose_vs_data_conflict": None,
-                        "access_scope": "org:default",
+                        "access_scope": doc_scope,
                     }
                 )
 
-        elif cls == "EXECUTABLE_POLICY_EXCLUSION":
+        # 3. Product Exclusion (catalog-grounded)
+        if (
+            ("exclusion" in t_low or "incompatib" in t_low or "conflict" in t_low)
+            and clauses
+            and len(prod_hits) >= 2
+        ):
             for idx, clause in enumerate(clauses, start=1):
                 clean = _strip_md(clause)
                 first_sent = clean.split(". ")[0]
@@ -892,7 +954,7 @@ def mine_and_backtest_company_brain(
                     {
                         "rule_id": f"rule_excl_{_slug(pa_name, 20)}_{_slug(pb_name, 20)}",
                         "rule_kind": "MUTATION_GUARD",
-                        "rule_tag": "incompatible_pair",
+                        "rule_tag": "product_exclusion",
                         "rule_title": f"Incompatible Pair: {pa_name} + {pb_name}",
                         "plain_english": (
                             f"{pa_name} and {pb_name} are incompatible and cannot "
@@ -918,11 +980,16 @@ def mine_and_backtest_company_brain(
                             }
                         ],
                         "prose_vs_data_conflict": None,
-                        "access_scope": "org:default",
+                        "access_scope": doc_scope,
                     }
                 )
 
-        elif cls == "EXECUTABLE_POLICY_QUANTITY_CAP":
+        # 4. Product Quantity Cap (catalog-grounded)
+        if (
+            ("quantity limit" in t_low or "purchase limit" in t_low or "order limit" in t_low)
+            and clauses
+            and prod_hits
+        ):
             for idx, clause in enumerate(clauses, start=1):
                 clean = _strip_md(clause)
                 hits = _find_catalog_products_in_text(clean, product_catalog)
@@ -941,7 +1008,7 @@ def mine_and_backtest_company_brain(
                     {
                         "rule_id": f"rule_qtycap_{_slug(pname, 36)}",
                         "rule_kind": "MUTATION_GUARD",
-                        "rule_tag": "quantity_cap",
+                        "rule_tag": "product_quantity_cap",
                         "rule_title": f"Quantity Cap: {pname} (<= {cap_val} units)",
                         "plain_english": (
                             f"Transactions for {pname} must not exceed {cap_val} units."
@@ -967,80 +1034,94 @@ def mine_and_backtest_company_brain(
                             }
                         ],
                         "prose_vs_data_conflict": None,
-                        "access_scope": "org:default",
+                        "access_scope": doc_scope,
                     }
                 )
 
-        elif cls == "EXECUTABLE_POLICY_APPROVAL":
-            gate_match = _APPROVAL_GATE_RE.search(body)
-            if gate_match:
-                threshold = float(gate_match.group(1).replace(",", ""))
-                approver_raw = _slug(gate_match.group(2), 32).upper()
-                candidate_rules.append(
-                    {
-                        "rule_id": f"rule_approval_{_slug(doc['external_id'], 36)}",
-                        "rule_kind": "MUTATION_GUARD",
-                        "rule_tag": "approval_threshold",
-                        "rule_title": f"Approval Gate (> ${threshold:,.2f})",
-                        "plain_english": (
-                            f"Amounts exceeding ${threshold:,.2f} require {approver_raw} approval."
-                        ),
-                        "severity": "BLOCK",
-                        "ast_predicate": {
-                            "op": "approval_gate",
-                            "metric_path": ["total_amount"],
-                            "cmp": "gt",
-                            "threshold": threshold,
-                            "required_approver_roles": [approver_raw],
-                            "waivable_by_tag": "contract_waiver",
-                        },
-                        "source_kind": "DOCUMENT_MINED",
-                        "source_doc_id": doc["external_id"],
-                        "evidence_refs": [
-                            {
-                                "evidence_id": doc["evidence_id"],
-                                "external_id": doc["external_id"],
-                                "title": title,
-                                "excerpt": body[:360].strip(),
-                            }
-                        ],
-                        "prose_vs_data_conflict": None,
-                        "access_scope": "org:default",
-                    }
-                )
+        # 5. Approval Gate (multi-currency, multi-tier via finditer, exact gt vs gte)
+        for gate_idx, gate_match in enumerate(_APPROVAL_GATE_RE.finditer(body), start=1):
+            cmp_raw = gate_match.group(1).strip().lower()
+            cmp_op = "gte" if cmp_raw in {">=", "at least"} else "gt"
+            curr_prefix = gate_match.group(2)
+            curr_code = _resolve_currency_code(curr_prefix)
+            threshold = _to_float(gate_match.group(3).replace(",", ""), -1.0)
+            if threshold < 0.0:
+                continue
+            approver_raw = _slug(gate_match.group(4), 32).upper()
+            ast_gate: dict[str, Any] = {
+                "op": "approval_gate",
+                "metric_path": ["total_amount"],
+                "cmp": cmp_op,
+                "threshold": threshold,
+                "required_approver_roles": [approver_raw],
+                "waivable_by_tag": "contract_waiver",
+            }
+            if curr_code is not None:
+                ast_gate["currency"] = curr_code
+            sym = curr_code or curr_prefix.strip()
+            candidate_rules.append(
+                {
+                    "rule_id": (
+                        f"rule_approval_{_slug(doc['external_id'], 32)}"
+                        + (f"_{gate_idx}" if gate_idx > 1 else "")
+                    ),
+                    "rule_kind": "MUTATION_GUARD",
+                    "rule_tag": "approval_threshold_gate",
+                    "rule_title": (
+                        f"Approval Gate ({'>=' if cmp_op == 'gte' else '>'} {sym} {threshold:,.2f})"
+                    ),
+                    "plain_english": (
+                        f"Amounts {'>=' if cmp_op == 'gte' else 'exceeding'} "
+                        f"{sym} {threshold:,.2f} require {approver_raw} approval."
+                    ),
+                    "severity": "BLOCK",
+                    "ast_predicate": ast_gate,
+                    "source_kind": "DOCUMENT_MINED",
+                    "source_doc_id": doc["external_id"],
+                    "evidence_refs": [
+                        {
+                            "evidence_id": doc["evidence_id"],
+                            "external_id": doc["external_id"],
+                            "title": title,
+                            "excerpt": body[:360].strip(),
+                        }
+                    ],
+                    "prose_vs_data_conflict": None,
+                    "access_scope": doc_scope,
+                }
+            )
 
-    if waiver_doc is not None:
+    for wdoc in waiver_policy_docs:
         candidate_rules.append(
             {
-                "rule_id": "rule_waiver_competing_offers",
+                "rule_id": f"rule_waiver_{_slug(wdoc['external_id'], 36)}",
                 "rule_kind": "MUTATION_GUARD",
                 "rule_tag": "competing_offer_waiver",
-                "rule_title": (
-                    f"Exception Policy: {waiver_doc['title'] or waiver_doc['external_id']}"
-                ),
+                "rule_title": f"Exception Policy: {wdoc['title'] or wdoc['external_id']}",
                 "plain_english": (
-                    f"Standard discount caps may be waived only with DB-verified internal staff "
-                    f"evidence ({len(competitor_names)} competitors indexed)."
+                    "Standard discount caps may be waived only with DB-verified, entity-linked "
+                    "internal staff evidence."
                 ),
                 "severity": "WAIVER",
                 "ast_predicate": {
                     "op": "waiver_policy",
-                    "target_rule_tags": ["discount_cap"],
+                    "target_rule_tags": ["volume_discount_cap"],
                     "require_internal_staff": True,
+                    "allowed_doc_types": ["WaiverNote", "Email"],
                     "max_age_days": 90,
                 },
                 "source_kind": "DOCUMENT_MINED",
-                "source_doc_id": waiver_doc["external_id"],
+                "source_doc_id": wdoc["external_id"],
                 "evidence_refs": [
                     {
-                        "evidence_id": waiver_doc["evidence_id"],
-                        "external_id": waiver_doc["external_id"],
-                        "title": waiver_doc["title"],
-                        "excerpt": waiver_doc["body_text"][:420].strip(),
+                        "evidence_id": wdoc["evidence_id"],
+                        "external_id": wdoc["external_id"],
+                        "title": wdoc["title"],
+                        "excerpt": wdoc["body_text"][:420].strip(),
                     }
                 ],
                 "prose_vs_data_conflict": None,
-                "access_scope": "org:default",
+                "access_scope": str(wdoc["access_scope"]),
             }
         )
 
@@ -1055,24 +1136,24 @@ def mine_and_backtest_company_brain(
                 "rule_tag": "contract_waiver",
                 "rule_title": "Verified Internal Commercial Waiver Policy",
                 "plain_english": (
-                    "Approval threshold gates may be waived only when backed by a DB-verified "
-                    "internal-staff WaiverNote within its valid window."
+                    "Approval threshold gates may be waived only when backed by a DB-verified, "
+                    "entity-linked internal-staff WaiverNote within its valid window."
                 ),
                 "severity": "WAIVER",
                 "ast_predicate": {
                     "op": "waiver_policy",
-                    "target_rule_tags": ["approval_threshold"],
+                    "target_rule_tags": ["approval_threshold_gate"],
                     "require_internal_staff": True,
+                    "allowed_doc_types": ["WaiverNote"],
                 },
                 "source_kind": "EMPIRICAL_MINED",
                 "source_doc_id": None,
                 "evidence_refs": [],
                 "prose_vs_data_conflict": None,
-                "access_scope": "org:default",
+                "access_scope": default_write_scope,
             }
         )
 
-    # Always synthesize baseline fail-closed ACCESS_GUARD when nodes/docs exist
     if nodes_by_type or policy_docs:
         candidate_rules.append(
             {
@@ -1089,16 +1170,16 @@ def mine_and_backtest_company_brain(
                     "op": "access_scope_check",
                     "external_roles": ["EXTERNAL_CUSTOMER", "PORTAL_USER"],
                     "blocked_node_types": ["Lead", "User"],
+                    "enforce_internal_doc_flag": True,
                 },
                 "source_kind": "EMPIRICAL_MINED",
                 "source_doc_id": None,
                 "evidence_refs": [],
                 "prose_vs_data_conflict": None,
-                "access_scope": "org:default",
+                "access_scope": default_write_scope,
             }
         )
 
-    # Detect deterministic FIELD_CONTRADICTION anomalies across all node types
     field_anomalies_by_type = detect_field_contradictions(nodes_by_type)
     total_field_contradictions = sum(len(v) for v in field_anomalies_by_type.values())
     claimed_anomaly_types: set[str] = set()
@@ -1132,7 +1213,7 @@ def mine_and_backtest_company_brain(
                 "source_doc_id": None,
                 "evidence_refs": [],
                 "prose_vs_data_conflict": None,
-                "access_scope": "org:default",
+                "access_scope": default_write_scope,
             }
         )
 
@@ -1161,6 +1242,7 @@ def mine_and_backtest_company_brain(
             _mine_lead_routing_process(
                 nodes_by_type.get("Territory", []),
                 edges_by_type.get("IN_TERRITORY", []),
+                node_ext_by_id,
                 opp_owners,
                 nodes_by_type.get("Quote", []),
                 nodes_by_type.get("Lead", []),
@@ -1179,7 +1261,6 @@ def mine_and_backtest_company_brain(
             )
         )
 
-    # Ensure any remaining node_type with FIELD_CONTRADICTION anomalies is surfaced
     unclaimed_anoms: list[dict[str, Any]] = []
     for ntype, anoms in sorted(field_anomalies_by_type.items()):
         if ntype not in claimed_anomaly_types:
@@ -1205,25 +1286,32 @@ def mine_and_backtest_company_brain(
             }
         )
 
-    # Deduplicate rule_ids cleanly
+    # Deterministic per-base-id deduplication (never shifts on unrelated earlier rule additions)
     dedup_rules: list[dict[str, Any]] = []
-    seen_rids: set[str] = set()
+    base_counts: Counter[str] = Counter()
     for rule in candidate_rules:
-        rid = str(rule["rule_id"])
-        if rid in seen_rids:
-            rid = f"{rid[:88]}_{len(seen_rids)}"
-            rule = {**rule, "rule_id": rid}
-        seen_rids.add(rid)
-        dedup_rules.append(rule)
+        base_rid = str(rule["rule_id"])
+        base_counts[base_rid] += 1
+        final_rid = (
+            base_rid if base_counts[base_rid] == 1 else f"{base_rid[:88]}_{base_counts[base_rid]}"
+        )
+        dedup_rules.append({**rule, "rule_id": final_rid})
 
-    # Idempotent upsert: NEVER clobber CUSTOMER_APPROVED or CUSTOMER_REJECTED rows!
+    # Stage 2: Atomic LOCK_DOMAIN_METADATA commit of rules + processes + MINING_COMPLETED audit
     rules_upserted = 0
     rules_preserved = 0
     procs_upserted = 0
     procs_preserved = 0
 
-    with tenant_transaction(pool, tid, access_scopes=scopes, commit=True) as (_, cur):
-        for pm in candidate_processes:
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        statement_timeout="10s",
+        commit=True,
+    ) as (_, cur):
+        for pm in sorted(candidate_processes, key=lambda item: str(item["process_id"])):
             cur.execute(
                 """
                 INSERT INTO graphlode_brain.process_maps (
@@ -1234,7 +1322,7 @@ def mine_and_backtest_company_brain(
                 VALUES (
                     %s, %s, %s, %s, %s,
                     %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
-                    %s, %s, 'org:default', 'DRAFT'
+                    %s, %s, %s, 'DRAFT'
                 )
                 ON CONFLICT (tenant_id, process_id) DO UPDATE
                    SET process_name       = EXCLUDED.process_name,
@@ -1255,12 +1343,13 @@ def mine_and_backtest_company_brain(
                     pm["process_name"],
                     pm["process_type"],
                     pm["plain_english"],
-                    json.dumps(pm["stages"], default=str),
-                    json.dumps(pm["transitions"], default=str),
-                    json.dumps(pm["model_config"], default=str),
-                    json.dumps(pm["anomalies"], default=str),
+                    json.dumps(pm["stages"], allow_nan=False, default=str),
+                    json.dumps(pm["transitions"], allow_nan=False, default=str),
+                    json.dumps(pm["model_config"], allow_nan=False, default=str),
+                    json.dumps(pm["anomalies"], allow_nan=False, default=str),
                     pm["empirical_support"],
                     pm["anomalies_detected"],
+                    default_write_scope,
                 ),
             )
             if cur.fetchone() is not None:
@@ -1268,7 +1357,7 @@ def mine_and_backtest_company_brain(
             else:
                 procs_preserved += 1
 
-        for rule in dedup_rules:
+        for rule in sorted(dedup_rules, key=lambda item: str(item["rule_id"])):
             cur.execute(
                 """
                 INSERT INTO graphlode_brain.mined_rules (
@@ -1303,11 +1392,11 @@ def mine_and_backtest_company_brain(
                     rule["rule_title"],
                     rule["plain_english"],
                     rule["severity"],
-                    json.dumps(rule["ast_predicate"], default=str),
+                    json.dumps(rule["ast_predicate"], allow_nan=False, default=str),
                     rule["source_kind"],
                     rule["source_doc_id"],
-                    json.dumps(rule["evidence_refs"], default=str),
-                    json.dumps(rule["prose_vs_data_conflict"], default=str)
+                    json.dumps(rule["evidence_refs"], allow_nan=False, default=str),
+                    json.dumps(rule["prose_vs_data_conflict"], allow_nan=False, default=str)
                     if rule["prose_vs_data_conflict"] is not None
                     else None,
                     rule["access_scope"],
@@ -1317,6 +1406,23 @@ def mine_and_backtest_company_brain(
                 rules_upserted += 1
             else:
                 rules_preserved += 1
+
+        audit_seq, entry_hash = append_brain_audit_event(
+            cur,
+            tenant_id=tid,
+            event_type="MINING_COMPLETED",
+            actor=actor,
+            subject_id=tid,
+            verdict="DRAFT_READY_FOR_CUSTOMER_REVIEW",
+            payload={
+                "rules_upserted": rules_upserted,
+                "rules_preserved_reviewed": rules_preserved,
+                "processes_upserted": procs_upserted,
+                "processes_preserved_reviewed": procs_preserved,
+                "prose_vs_data_conflicts": prose_conflicts_found,
+                "field_contradictions_detected": total_field_contradictions,
+            },
+        )
 
     records_backtested = 0
     p50_ms = 0.0
@@ -1328,30 +1434,28 @@ def mine_and_backtest_company_brain(
             access_scopes=scopes,
             include_draft=True,
         )
+        with tenant_transaction(
+            pool,
+            tid,
+            access_scopes=scopes,
+            advisory_lock_domain=LOCK_DOMAIN_METADATA,
+            commit=True,
+        ) as (_, cur):
+            audit_seq, entry_hash = append_brain_audit_event(
+                cur,
+                tenant_id=tid,
+                event_type="BACKTEST_COMPLETED",
+                actor=actor,
+                subject_id=tid,
+                verdict="BACKTEST_UPDATED",
+                payload={
+                    "records_backtested": records_backtested,
+                    "savepoint_p50_ms": p50_ms,
+                    "savepoint_p95_ms": p95_ms,
+                },
+            )
 
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    audit_payload = {
-        "rules_upserted": rules_upserted,
-        "rules_preserved_reviewed": rules_preserved,
-        "processes_upserted": procs_upserted,
-        "processes_preserved_reviewed": procs_preserved,
-        "prose_vs_data_conflicts": prose_conflicts_found,
-        "field_contradictions_detected": total_field_contradictions,
-        "records_backtested": records_backtested,
-        "savepoint_p50_ms": p50_ms,
-        "savepoint_p95_ms": p95_ms,
-    }
-    with tenant_transaction(pool, tid, access_scopes=scopes, commit=True) as (_, cur):
-        audit_seq, entry_hash = append_brain_audit_event(
-            cur,
-            tenant_id=tid,
-            event_type="MINING_AND_BACKTEST_COMPLETED",
-            actor=actor,
-            subject_id=tid,
-            verdict="DRAFT_READY_FOR_CUSTOMER_REVIEW",
-            payload=audit_payload,
-        )
-
     return BrainMineAndBacktestResult(
         tenant_id=tid,
         rules_upserted=rules_upserted,

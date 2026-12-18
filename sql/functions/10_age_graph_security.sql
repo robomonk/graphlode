@@ -751,31 +751,37 @@ BEGIN
        AND allowed_tenant_ids @> ARRAY[p_tenant_id];
 
     -- Purge v2.0 `graphlode_brain` bottom-up (owner DELETE policies permit cleanup across all scopes)
-    DELETE FROM graphlode_brain.audit_trail   WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_brain.evidence_docs WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_brain.mined_rules   WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_brain.process_maps  WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_brain.edges         WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_brain.nodes         WHERE tenant_id = p_tenant_id;
+    BEGIN
+        DELETE FROM graphlode_brain.audit_checkpoints WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.audit_trail       WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.evidence_docs     WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.mined_rules       WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.process_maps      WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.edges             WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.nodes             WHERE tenant_id = p_tenant_id;
 
-    DELETE FROM graphlode_ops.chain_checkpoints   WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_ops.triage_queue        WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_ops.sync_cursors        WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode_ops.outbox_queue        WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode.tenant_sop_predicates   WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode.conservation_ledger     WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode.work_events             WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode.domain_entities         WHERE tenant_id = p_tenant_id;
-    UPDATE graphlode.agreements SET supersedes_agreement_id = NULL WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode.agreements              WHERE tenant_id = p_tenant_id;
-    DELETE FROM graphlode.tenants                 WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_ops.chain_checkpoints   WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_ops.triage_queue        WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_ops.sync_cursors        WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_ops.outbox_queue        WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode.tenant_sop_predicates   WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode.conservation_ledger     WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode.work_events             WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode.domain_entities         WHERE tenant_id = p_tenant_id;
+        UPDATE graphlode.agreements SET supersedes_agreement_id = NULL WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode.agreements              WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode.tenants                 WHERE tenant_id = p_tenant_id;
 
-    v_graph := 'ag_' || p_tenant_id;
-    IF EXISTS (SELECT 1 FROM ag_catalog.ag_graph WHERE name = v_graph::name) THEN
-        PERFORM ag_catalog.drop_graph(v_graph::name, true);
-    END IF;
+        v_graph := 'ag_' || p_tenant_id;
+        IF EXISTS (SELECT 1 FROM ag_catalog.ag_graph WHERE name = v_graph::name) THEN
+            PERFORM ag_catalog.drop_graph(v_graph::name, true);
+        END IF;
 
-    PERFORM pg_catalog.set_config('graphlode.tenant_id', v_prev_tid, true);
+        PERFORM pg_catalog.set_config('graphlode.tenant_id', v_prev_tid, true);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM pg_catalog.set_config('graphlode.tenant_id', v_prev_tid, true);
+        RAISE;
+    END;
 END;
 $$;
 

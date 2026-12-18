@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -13,8 +14,10 @@ from graphlode.brain.models import (
     BrainApprovalStatus,
     BrainAuditVerifyResult,
     BrainConflictResolution,
+    BrainEvidenceDocSummary,
     BrainEvidenceHit,
     BrainIngestResponse,
+    BrainKpiSnapshot,
     BrainProcessMapRecord,
     BrainRetrieveRequest,
     BrainRetrieveResponse,
@@ -23,12 +26,86 @@ from graphlode.brain.models import (
     compute_canonical_payload_sha256,
     validate_rule_or_process_id,
 )
-from graphlode.db.tx import tenant_transaction, validate_access_scopes
+from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
 from graphlode.runtime.egm_loop import escape_untrusted_evidence
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
 _GENESIS_HEX = "0" * 64
+_MICRO_BATCH_SIZE = 100
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize_markdown_text(text: str, *, max_chars: int = 2000) -> str:
+    """Neutralize control bytes, YAML frontmatter delimiters, and fenced code markers."""
+    cleaned = _CTRL_CHARS_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    cleaned = cleaned.replace("```", "'''")
+    lines = [
+        ("\\---" if line.strip() == "---" else line) for line in cleaned[:max_chars].splitlines()
+    ]
+    return "\n".join(lines).strip()
+
+
+def _sanitize_metadata_for_internal(meta: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in meta.items():
+        ek = escape_untrusted_evidence(str(k), max_chars=64)
+        if isinstance(v, str):
+            out[ek] = escape_untrusted_evidence(v, max_chars=512)
+        elif isinstance(v, (bool, int, float)) or v is None:
+            out[ek] = v
+        elif isinstance(v, list):
+            out[ek] = [escape_untrusted_evidence(str(x), max_chars=256) for x in v[:32]]
+        elif isinstance(v, dict):
+            out[ek] = {
+                escape_untrusted_evidence(str(sk), max_chars=64): escape_untrusted_evidence(
+                    str(sv), max_chars=256
+                )
+                for sk, sv in list(v.items())[:32]
+            }
+    return out
+
+
+def _row_to_rule_record(row: tuple[Any, ...]) -> BrainRuleRecord:
+    return BrainRuleRecord(
+        tenant_id=str(row[0]),
+        rule_id=str(row[1]),
+        rule_kind=row[2],
+        rule_tag=str(row[3]),
+        rule_title=str(row[4]),
+        plain_english=str(row[5]),
+        severity=row[6],
+        ast_predicate=dict(row[7] or {}),
+        source_kind=row[8],
+        source_doc_id=str(row[9]) if row[9] is not None else None,
+        evidence_refs=list(row[10] or []),
+        prose_vs_data_conflict=dict(row[11]) if row[11] is not None else None,
+        backtest_summary=dict(row[12] or {}),
+        access_scope=str(row[13]),
+        status=row[14],
+        approved_by=str(row[15]) if row[15] is not None else None,
+        approved_at=row[16],
+    )
+
+
+def _row_to_process_record(row: tuple[Any, ...]) -> BrainProcessMapRecord:
+    return BrainProcessMapRecord(
+        tenant_id=str(row[0]),
+        process_id=str(row[1]),
+        process_name=str(row[2]),
+        process_type=row[3],
+        plain_english=str(row[4]),
+        stages=list(row[5] or []),
+        transitions=list(row[6] or []),
+        model_config_data=dict(row[7] or {}),
+        anomalies=list(row[8] or []),
+        empirical_support=int(row[9] or 0),
+        anomalies_detected=int(row[10] or 0),
+        access_scope=str(row[11]),
+        status=row[12],
+        approved_by=str(row[13]) if row[13] is not None else None,
+        approved_at=row[14],
+    )
 
 
 def append_brain_audit_event(
@@ -43,6 +120,14 @@ def append_brain_audit_event(
 ) -> tuple[int, str]:
     """Append a server-sealed hash-chained row into `graphlode_brain.audit_trail`."""
     tid = validate_tenant_slug(tenant_id)
+    ev_type = event_type.strip()[:64]
+    clean_actor = actor.strip()[:128]
+    clean_subj = subject_id.strip()[:256]
+    clean_verdict = verdict.strip()[:64]
+    if not ev_type or not clean_actor or not clean_subj or not clean_verdict:
+        raise ValueError("event_type, actor, subject_id, and verdict must be non-empty")
+
+    payload_json = json.dumps(payload, sort_keys=True, allow_nan=False, default=str)
     payload_sha = compute_canonical_payload_sha256(payload)
     cur.execute(
         """
@@ -55,11 +140,11 @@ def append_brain_audit_event(
         """,
         (
             tid,
-            event_type.strip()[:64],
-            actor.strip()[:128],
-            subject_id.strip()[:256],
-            verdict.strip()[:64],
-            json.dumps(payload, sort_keys=True, default=str),
+            ev_type,
+            clean_actor,
+            clean_subj,
+            clean_verdict,
+            payload_json,
             payload_sha,
             _GENESIS_HEX,
             _GENESIS_HEX,
@@ -75,27 +160,102 @@ def upsert_brain_bundle(
     bundle: CanonicalBrainIngestionBundle,
     *,
     actor: str = "ingest:brain_api",
-    access_scopes: Sequence[str] | None = None,
+    access_scopes: Sequence[str] = ("org:default",),
 ) -> BrainIngestResponse:
-    """Idempotently upsert Tier-1 nodes/edges and Tier-2 evidence_docs preserving reviews."""
+    """PK-sorted, micro-batched (<=100), LOCK_DOMAIN_METADATA-serialized upsert.
+
+    Server-authorized `access_scopes` are strictly enforced: any bundle item targeting an
+    unauthorized `access_scope` raises `PermissionError` before touching PostgreSQL.
+    Stub nodes (`_stub: true`) merge attributes non-destructively; `evidence_docs` never
+    clobber `CUSTOMER_CONFIRMED` confidentiality on idempotent re-ingest (while content edits
+    on public docs are automatically demoted back to internal-only by DB trigger).
+    """
     tid = validate_tenant_slug(bundle.tenant_id)
-    derived_scopes: set[str] = {"org:default"}
+    effective_scopes = validate_access_scopes(access_scopes)
+    scope_set = set(effective_scopes)
+
     for n in bundle.nodes:
-        derived_scopes.add(n.access_scope)
+        if n.access_scope not in scope_set:
+            raise PermissionError(
+                f"Node {n.node_id!r} access_scope {n.access_scope!r} is outside authorized scopes"
+            )
     for e in bundle.edges:
-        derived_scopes.add(e.access_scope)
+        if e.access_scope not in scope_set:
+            raise PermissionError(
+                f"Edge {e.edge_id!r} access_scope {e.access_scope!r} is outside authorized scopes"
+            )
     for d in bundle.evidence_docs:
-        derived_scopes.add(d.access_scope)
+        if d.access_scope not in scope_set:
+            raise PermissionError(
+                f"Evidence doc {d.evidence_id!r} access_scope {d.access_scope!r} "
+                "is outside authorized scopes"
+            )
 
-    effective_scopes = (
-        validate_access_scopes(access_scopes)
-        if access_scopes is not None
-        else validate_access_scopes(sorted(derived_scopes))
-    )
+    sorted_nodes = sorted(bundle.nodes, key=lambda item: item.node_id)
+    sorted_edges = sorted(bundle.edges, key=lambda item: item.edge_id)
+    sorted_docs = sorted(bundle.evidence_docs, key=lambda item: item.evidence_id)
 
-    with tenant_transaction(pool, tid, access_scopes=effective_scopes, commit=True) as (_, cur):
-        for n in bundle.nodes:
-            cur.execute(
+    node_rows: list[tuple[Any, ...]] = []
+    for n in sorted_nodes:
+        is_stub = bool(n.attributes.get("_stub"))
+        clean_attrs = {k: v for k, v in n.attributes.items() if k != "_stub"}
+        node_rows.append(
+            (
+                tid,
+                n.node_id,
+                n.node_type,
+                n.external_id,
+                n.display_name,
+                json.dumps(clean_attrs, allow_nan=False, default=str),
+                n.source_system,
+                n.access_scope,
+                is_stub,
+                is_stub,
+            )
+        )
+    edge_rows = [
+        (
+            tid,
+            e.edge_id,
+            e.src_node_id,
+            e.dst_node_id,
+            e.edge_type,
+            json.dumps(e.attributes, allow_nan=False, default=str),
+            e.event_ts,
+            e.source_system,
+            e.access_scope,
+        )
+        for e in sorted_edges
+    ]
+    doc_rows = [
+        (
+            tid,
+            d.evidence_id,
+            d.source_system,
+            d.doc_type,
+            d.external_id,
+            d.title,
+            d.body_text,
+            d.linked_node_id,
+            d.author,
+            d.doc_ts,
+            True,  # Always insert fail-closed is_internal_only=TRUE (trigger enforces GL010)
+            json.dumps(d.metadata, allow_nan=False, default=str),
+            d.access_scope,
+        )
+        for d in sorted_docs
+    ]
+
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=effective_scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        statement_timeout="10s",
+        commit=True,
+    ) as (_, cur):
+        for i in range(0, len(node_rows), _MICRO_BATCH_SIZE):
+            cur.executemany(
                 """
                 INSERT INTO graphlode_brain.nodes (
                     tenant_id, node_id, node_type, external_id, display_name,
@@ -105,26 +265,26 @@ def upsert_brain_bundle(
                 ON CONFLICT (tenant_id, node_id) DO UPDATE
                    SET node_type     = EXCLUDED.node_type,
                        external_id   = EXCLUDED.external_id,
-                       display_name  = EXCLUDED.display_name,
-                       attributes    = EXCLUDED.attributes,
+                       display_name  = CASE
+                           WHEN %s::BOOLEAN
+                                AND pg_catalog.length(graphlode_brain.nodes.display_name) > 0
+                           THEN graphlode_brain.nodes.display_name
+                           ELSE EXCLUDED.display_name
+                       END,
+                       attributes    = CASE
+                           WHEN %s::BOOLEAN
+                           THEN EXCLUDED.attributes || graphlode_brain.nodes.attributes
+                           ELSE EXCLUDED.attributes
+                       END,
                        source_system = EXCLUDED.source_system,
                        access_scope  = EXCLUDED.access_scope,
                        ingested_at   = now();
                 """,
-                (
-                    tid,
-                    n.node_id,
-                    n.node_type,
-                    n.external_id,
-                    n.display_name,
-                    json.dumps(n.attributes, default=str),
-                    n.source_system,
-                    n.access_scope,
-                ),
+                node_rows[i : i + _MICRO_BATCH_SIZE],
             )
 
-        for e in bundle.edges:
-            cur.execute(
+        for i in range(0, len(edge_rows), _MICRO_BATCH_SIZE):
+            cur.executemany(
                 """
                 INSERT INTO graphlode_brain.edges (
                     tenant_id, edge_id, src_node_id, dst_node_id, edge_type,
@@ -140,22 +300,11 @@ def upsert_brain_bundle(
                        source_system = EXCLUDED.source_system,
                        access_scope  = EXCLUDED.access_scope;
                 """,
-                (
-                    tid,
-                    e.edge_id,
-                    e.src_node_id,
-                    e.dst_node_id,
-                    e.edge_type,
-                    json.dumps(e.attributes, default=str),
-                    e.event_ts,
-                    e.source_system,
-                    e.access_scope,
-                ),
+                edge_rows[i : i + _MICRO_BATCH_SIZE],
             )
 
-        for d in bundle.evidence_docs:
-            # Fail-closed invariant: NEVER overwrite CUSTOMER_CONFIRMED classification on re-ingest
-            cur.execute(
+        for i in range(0, len(doc_rows), _MICRO_BATCH_SIZE):
+            cur.executemany(
                 """
                 INSERT INTO graphlode_brain.evidence_docs (
                     tenant_id, evidence_id, source_system, doc_type, external_id,
@@ -173,41 +322,30 @@ def upsert_brain_bundle(
                        external_id   = EXCLUDED.external_id,
                        title         = EXCLUDED.title,
                        body_text     = EXCLUDED.body_text,
-                       linked_node_id = EXCLUDED.linked_node_id,
+                       linked_node_id = COALESCE(
+                           EXCLUDED.linked_node_id,
+                           graphlode_brain.evidence_docs.linked_node_id
+                       ),
                        author        = EXCLUDED.author,
                        doc_ts        = EXCLUDED.doc_ts,
                        is_internal_only = CASE
                            WHEN graphlode_brain.evidence_docs.classification_status
                                 = 'CUSTOMER_CONFIRMED'
                            THEN graphlode_brain.evidence_docs.is_internal_only
-                           ELSE EXCLUDED.is_internal_only
+                           ELSE TRUE
                        END,
                        metadata      = EXCLUDED.metadata,
                        access_scope  = EXCLUDED.access_scope,
                        updated_at    = now();
                 """,
-                (
-                    tid,
-                    d.evidence_id,
-                    d.source_system,
-                    d.doc_type,
-                    d.external_id,
-                    d.title,
-                    d.body_text,
-                    d.linked_node_id,
-                    d.author,
-                    d.doc_ts,
-                    d.is_internal_only,
-                    json.dumps(d.metadata, default=str),
-                    d.access_scope,
-                ),
+                doc_rows[i : i + _MICRO_BATCH_SIZE],
             )
 
         audit_payload: dict[str, Any] = {
             "source_system": bundle.source_system,
-            "nodes_upserted": len(bundle.nodes),
-            "edges_upserted": len(bundle.edges),
-            "docs_upserted": len(bundle.evidence_docs),
+            "nodes_upserted": len(node_rows),
+            "edges_upserted": len(edge_rows),
+            "docs_upserted": len(doc_rows),
             "scrub_attested": bundle.scrub_attestation is not None,
         }
         if bundle.scrub_attestation is not None:
@@ -226,9 +364,9 @@ def upsert_brain_bundle(
 
     return BrainIngestResponse(
         tenant_id=tid,
-        nodes_upserted=len(bundle.nodes),
-        edges_upserted=len(bundle.edges),
-        docs_upserted=len(bundle.evidence_docs),
+        nodes_upserted=len(node_rows),
+        edges_upserted=len(edge_rows),
+        docs_upserted=len(doc_rows),
         audit_seq=audit_seq,
         entry_hash=entry_hash,
     )
@@ -237,17 +375,17 @@ def upsert_brain_bundle(
 def retrieve_evidence_docs(
     pool: ConnectionCheckoutPool,
     req: BrainRetrieveRequest,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
 ) -> BrainRetrieveResponse:
     """Fail-closed GIN full-text search over Tier-2 evidence_docs with prompt-injection escaping."""
     t0 = time.perf_counter()
     tid = validate_tenant_slug(req.tenant_id)
+    scopes = validate_access_scopes(access_scopes)
     is_internal_caller = req.requester_role == "INTERNAL_STAFF"
 
     hits: list[BrainEvidenceHit] = []
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=req.access_scopes) as (
-        _,
-        cur,
-    ):
+    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
         cur.execute(
             """
             SELECT ed.evidence_id,
@@ -286,6 +424,9 @@ def retrieve_evidence_docs(
         for row in cur.fetchall():
             raw_title = str(row[3] or "")
             raw_body = str(row[4] or "")
+            safe_meta = (
+                _sanitize_metadata_for_internal(dict(row[9] or {})) if is_internal_caller else {}
+            )
             hits.append(
                 BrainEvidenceHit(
                     evidence_id=str(row[0]),
@@ -293,11 +434,11 @@ def retrieve_evidence_docs(
                     external_id=str(row[2]),
                     title=escape_untrusted_evidence(raw_title, max_chars=256),
                     excerpt=escape_untrusted_evidence(raw_body, max_chars=1200),
-                    linked_node_id=str(row[5]) if row[5] is not None else None,
+                    linked_node_id=str(row[5]) if (is_internal_caller and row[5]) else None,
                     is_internal_only=bool(row[6]),
                     classification_status=row[7],
                     rank=round(float(row[8] or 0.0), 6),
-                    metadata=dict(row[9] or {}),
+                    metadata=safe_meta,
                 )
             )
 
@@ -354,7 +495,6 @@ def list_mined_rules(
 ) -> list[BrainRuleRecord]:
     """List mined rules visible in the authorized tenant + access scopes."""
     tid = validate_tenant_slug(tenant_id)
-    out: list[BrainRuleRecord] = []
     with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
         cur.execute(
             """
@@ -374,29 +514,7 @@ def list_mined_rules(
             """,
             (tid,),
         )
-        for row in cur.fetchall():
-            out.append(
-                BrainRuleRecord(
-                    tenant_id=str(row[0]),
-                    rule_id=str(row[1]),
-                    rule_kind=row[2],
-                    rule_tag=str(row[3]),
-                    rule_title=str(row[4]),
-                    plain_english=str(row[5]),
-                    severity=row[6],
-                    ast_predicate=dict(row[7] or {}),
-                    source_kind=row[8],
-                    source_doc_id=str(row[9]) if row[9] is not None else None,
-                    evidence_refs=list(row[10] or []),
-                    prose_vs_data_conflict=dict(row[11]) if row[11] is not None else None,
-                    backtest_summary=dict(row[12] or {}),
-                    access_scope=str(row[13]),
-                    status=row[14],
-                    approved_by=str(row[15]) if row[15] is not None else None,
-                    approved_at=row[16],
-                )
-            )
-    return out
+        return [_row_to_rule_record(r) for r in cur.fetchall()]
 
 
 def list_process_maps(
@@ -407,7 +525,6 @@ def list_process_maps(
 ) -> list[BrainProcessMapRecord]:
     """List mined operational process maps visible in the authorized tenant + access scopes."""
     tid = validate_tenant_slug(tenant_id)
-    out: list[BrainProcessMapRecord] = []
     with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
         cur.execute(
             """
@@ -420,27 +537,134 @@ def list_process_maps(
             """,
             (tid,),
         )
-        for row in cur.fetchall():
-            out.append(
-                BrainProcessMapRecord(
-                    tenant_id=str(row[0]),
-                    process_id=str(row[1]),
-                    process_name=str(row[2]),
-                    process_type=row[3],
-                    plain_english=str(row[4]),
-                    stages=list(row[5] or []),
-                    transitions=list(row[6] or []),
-                    model_config_data=dict(row[7] or {}),
-                    anomalies=list(row[8] or []),
-                    empirical_support=int(row[9] or 0),
-                    anomalies_detected=int(row[10] or 0),
-                    access_scope=str(row[11]),
-                    status=row[12],
-                    approved_by=str(row[13]) if row[13] is not None else None,
-                    approved_at=row[14],
-                )
+        return [_row_to_process_record(r) for r in cur.fetchall()]
+
+
+def list_evidence_docs(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+    limit: int = 200,
+) -> list[BrainEvidenceDocSummary]:
+    """List Tier-2 evidence documents for Screen D confidentiality confirmation."""
+    tid = validate_tenant_slug(tenant_id)
+    capped_limit = max(1, min(limit, 500))
+    with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
+        cur.execute(
+            """
+            SELECT evidence_id, source_system, doc_type, external_id, title,
+                   linked_node_id, is_internal_only, classification_status, access_scope
+              FROM graphlode_brain.evidence_docs
+             WHERE tenant_id = %s
+             ORDER BY CASE classification_status WHEN 'AUTO_INFERRED' THEN 0 ELSE 1 END,
+                      doc_type ASC,
+                      evidence_id ASC
+             LIMIT %s;
+            """,
+            (tid, capped_limit),
+        )
+        return [
+            BrainEvidenceDocSummary(
+                evidence_id=str(r[0]),
+                source_system=str(r[1]),
+                doc_type=str(r[2]),
+                external_id=str(r[3]),
+                title=str(r[4] or ""),
+                linked_node_id=str(r[5]) if r[5] is not None else None,
+                is_internal_only=bool(r[6]),
+                classification_status=r[7],
+                access_scope=str(r[8]),
             )
-    return out
+            for r in cur.fetchall()
+        ]
+
+
+def get_brain_kpis(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> BrainKpiSnapshot:
+    """Fetch Screen D KPI summary + O(delta) audit chain tail status in a single read-only tx."""
+    tid = validate_tenant_slug(tenant_id)
+    with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
+        cur.execute(
+            "SELECT count(*) FROM graphlode_brain.nodes WHERE tenant_id = %s;",
+            (tid,),
+        )
+        nodes_cnt = int((cur.fetchone() or (0,))[0])
+        cur.execute(
+            "SELECT count(*) FROM graphlode_brain.edges WHERE tenant_id = %s;",
+            (tid,),
+        )
+        edges_cnt = int((cur.fetchone() or (0,))[0])
+        cur.execute(
+            """
+            SELECT count(*),
+                   count(*) FILTER (
+                       WHERE is_internal_only = FALSE
+                         AND classification_status = 'CUSTOMER_CONFIRMED'
+                   )
+              FROM graphlode_brain.evidence_docs
+             WHERE tenant_id = %s;
+            """,
+            (tid,),
+        )
+        doc_row = cur.fetchone() or (0, 0)
+        cur.execute(
+            """
+            SELECT count(*) FILTER (WHERE status = 'DRAFT'),
+                   count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED'),
+                   count(*) FILTER (WHERE status = 'CUSTOMER_REJECTED'),
+                   count(*) FILTER (
+                       WHERE prose_vs_data_conflict IS NOT NULL
+                         AND COALESCE(prose_vs_data_conflict->>'resolution_status', 'UNRESOLVED')
+                             = 'UNRESOLVED'
+                   ),
+                   max((backtest_summary->>'savepoint_p50_ms')::DOUBLE PRECISION)
+                       FILTER (WHERE backtest_summary ? 'savepoint_p50_ms'),
+                   max((backtest_summary->>'savepoint_p95_ms')::DOUBLE PRECISION)
+                       FILTER (WHERE backtest_summary ? 'savepoint_p95_ms')
+              FROM graphlode_brain.mined_rules
+             WHERE tenant_id = %s;
+            """,
+            (tid,),
+        )
+        r_row = cur.fetchone() or (0, 0, 0, 0, None, None)
+        cur.execute(
+            """
+            SELECT count(*) FILTER (WHERE status = 'DRAFT'),
+                   count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED')
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s;
+            """,
+            (tid,),
+        )
+        p_row = cur.fetchone() or (0, 0)
+        cur.execute(
+            "SELECT valid, checked_rows FROM graphlode_brain.verify_brain_audit_chain_tail(%s);",
+            (tid,),
+        )
+        a_row = cur.fetchone() or (True, 0)
+
+    return BrainKpiSnapshot(
+        tenant_id=tid,
+        nodes_count=nodes_cnt,
+        edges_count=edges_cnt,
+        evidence_docs_count=int(doc_row[0] or 0),
+        public_confirmed_docs_count=int(doc_row[1] or 0),
+        draft_rules_count=int(r_row[0] or 0),
+        approved_rules_count=int(r_row[1] or 0),
+        rejected_rules_count=int(r_row[2] or 0),
+        unresolved_conflicts_count=int(r_row[3] or 0),
+        draft_processes_count=int(p_row[0] or 0),
+        approved_processes_count=int(p_row[1] or 0),
+        savepoint_p50_ms=round(float(r_row[4]), 3) if r_row[4] is not None else None,
+        savepoint_p95_ms=round(float(r_row[5]), 3) if r_row[5] is not None else None,
+        audit_chain_valid=bool(a_row[0]),
+        audit_tail_checked_rows=int(a_row[1] or 0),
+    )
 
 
 def record_rule_decision(
@@ -455,17 +679,23 @@ def record_rule_decision(
     note: str = "",
     access_scopes: Sequence[str] = ("org:default",),
 ) -> tuple[BrainRuleRecord, int, str]:
-    """Record an audited sign-off decision on a mined rule (enforcing GL010 & conflicts)."""
+    """Record an audited sign-off decision on a mined rule (LOCK_DOMAIN_METADATA + GL010)."""
     tid = validate_tenant_slug(tenant_id)
     rid = validate_rule_or_process_id(rule_id)
     clean_actor = actor.strip()
     if not clean_actor:
         raise ValueError("actor must be non-empty")
 
-    with tenant_transaction(pool, tid, access_scopes=access_scopes, commit=True) as (_, cur):
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=access_scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        commit=True,
+    ) as (_, cur):
         cur.execute(
             """
-            SELECT ast_predicate, prose_vs_data_conflict, status
+            SELECT ast_predicate, prose_vs_data_conflict, status, backtest_summary
               FROM graphlode_brain.mined_rules
              WHERE tenant_id = %s AND rule_id = %s
              FOR UPDATE;
@@ -476,8 +706,10 @@ def record_rule_decision(
         if row is None:
             raise LookupError(f"Mined rule {rid!r} not found for tenant {tid!r}")
 
-        new_ast: dict[str, Any] = dict(row[0] or {})
+        orig_ast: dict[str, Any] = dict(row[0] or {})
+        new_ast: dict[str, Any] = dict(orig_ast)
         conflict: dict[str, Any] | None = dict(row[1]) if row[1] is not None else None
+        backtest_summary: dict[str, Any] = dict(row[3] or {})
 
         if conflict is not None and conflict_resolution is not None:
             if conflict_resolution == "ENFORCE_PROSE":
@@ -505,12 +737,17 @@ def record_rule_decision(
         elif custom_ast_predicate is not None:
             new_ast = dict(custom_ast_predicate)
 
+        # Invalidate stale backtest_summary whenever AST predicate mutates
+        if new_ast != orig_ast:
+            backtest_summary = {}
+
         approved_by = clean_actor if decision == "CUSTOMER_APPROVED" else None
         cur.execute(
             """
             UPDATE graphlode_brain.mined_rules
                SET ast_predicate          = %s::jsonb,
                    prose_vs_data_conflict = %s::jsonb,
+                   backtest_summary       = %s::jsonb,
                    status                 = %s,
                    approved_by            = %s,
                    approved_at            = CASE
@@ -524,8 +761,11 @@ def record_rule_decision(
                       approved_by, approved_at;
             """,
             (
-                json.dumps(new_ast, default=str),
-                json.dumps(conflict, default=str) if conflict is not None else None,
+                json.dumps(new_ast, allow_nan=False, default=str),
+                json.dumps(conflict, allow_nan=False, default=str)
+                if conflict is not None
+                else None,
+                json.dumps(backtest_summary, allow_nan=False, default=str),
                 decision,
                 approved_by,
                 decision,
@@ -535,42 +775,28 @@ def record_rule_decision(
         )
         updated = cur.fetchone()
         assert updated is not None
+        actual_status = str(updated[14])
 
+        # Audit verdict reflects ACTUAL post-trigger DB status (never hides auto-demotion!)
         audit_seq, entry_hash = append_brain_audit_event(
             cur,
             tenant_id=tid,
             event_type="RULE_SIGN_OFF_DECISION",
             actor=clean_actor,
             subject_id=rid,
-            verdict=decision,
+            verdict=actual_status,
             payload={
                 "rule_id": rid,
-                "decision": decision,
+                "requested_decision": decision,
+                "actual_status": actual_status,
+                "auto_demoted": actual_status != decision,
+                "ast_sha256": compute_canonical_payload_sha256(new_ast),
                 "conflict_resolution": conflict_resolution,
                 "note": note.strip()[:512],
             },
         )
 
-    rec = BrainRuleRecord(
-        tenant_id=str(updated[0]),
-        rule_id=str(updated[1]),
-        rule_kind=updated[2],
-        rule_tag=str(updated[3]),
-        rule_title=str(updated[4]),
-        plain_english=str(updated[5]),
-        severity=updated[6],
-        ast_predicate=dict(updated[7] or {}),
-        source_kind=updated[8],
-        source_doc_id=str(updated[9]) if updated[9] is not None else None,
-        evidence_refs=list(updated[10] or []),
-        prose_vs_data_conflict=dict(updated[11]) if updated[11] is not None else None,
-        backtest_summary=dict(updated[12] or {}),
-        access_scope=str(updated[13]),
-        status=updated[14],
-        approved_by=str(updated[15]) if updated[15] is not None else None,
-        approved_at=updated[16],
-    )
-    return rec, audit_seq, entry_hash
+    return _row_to_rule_record(updated), audit_seq, entry_hash
 
 
 def record_process_decision(
@@ -584,14 +810,20 @@ def record_process_decision(
     note: str = "",
     access_scopes: Sequence[str] = ("org:default",),
 ) -> tuple[BrainProcessMapRecord, int, str]:
-    """Record an audited human sign-off decision on a mined process map."""
+    """Record an audited sign-off decision on a mined process map (LOCK_DOMAIN_METADATA)."""
     tid = validate_tenant_slug(tenant_id)
     pid = validate_rule_or_process_id(process_id)
     clean_actor = actor.strip()
     if not clean_actor:
         raise ValueError("actor must be non-empty")
 
-    with tenant_transaction(pool, tid, access_scopes=access_scopes, commit=True) as (_, cur):
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=access_scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        commit=True,
+    ) as (_, cur):
         cur.execute(
             """
             SELECT anomalies
@@ -633,7 +865,7 @@ def record_process_decision(
                       anomalies_detected, access_scope, status, approved_by, approved_at;
             """,
             (
-                json.dumps(anomalies, default=str),
+                json.dumps(anomalies, allow_nan=False, default=str),
                 decision,
                 approved_by,
                 decision,
@@ -643,6 +875,7 @@ def record_process_decision(
         )
         updated = cur.fetchone()
         assert updated is not None
+        actual_status = str(updated[12])
 
         audit_seq, entry_hash = append_brain_audit_event(
             cur,
@@ -650,33 +883,17 @@ def record_process_decision(
             event_type="PROCESS_SIGN_OFF_DECISION",
             actor=clean_actor,
             subject_id=pid,
-            verdict=decision,
+            verdict=actual_status,
             payload={
                 "process_id": pid,
-                "decision": decision,
+                "requested_decision": decision,
+                "actual_status": actual_status,
                 "contradiction_resolutions": contradiction_resolutions or {},
                 "note": note.strip()[:512],
             },
         )
 
-    rec = BrainProcessMapRecord(
-        tenant_id=str(updated[0]),
-        process_id=str(updated[1]),
-        process_name=str(updated[2]),
-        process_type=updated[3],
-        plain_english=str(updated[4]),
-        stages=list(updated[5] or []),
-        transitions=list(updated[6] or []),
-        model_config_data=dict(updated[7] or {}),
-        anomalies=list(updated[8] or []),
-        empirical_support=int(updated[9] or 0),
-        anomalies_detected=int(updated[10] or 0),
-        access_scope=str(updated[11]),
-        status=updated[12],
-        approved_by=str(updated[13]) if updated[13] is not None else None,
-        approved_at=updated[14],
-    )
-    return rec, audit_seq, entry_hash
+    return _row_to_process_record(updated), audit_seq, entry_hash
 
 
 def record_doc_classification(
@@ -696,7 +913,13 @@ def record_doc_classification(
     if not ev_id or not clean_actor:
         raise ValueError("evidence_id and actor must be non-empty")
 
-    with tenant_transaction(pool, tid, access_scopes=access_scopes, commit=True) as (_, cur):
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=access_scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        commit=True,
+    ) as (_, cur):
         cur.execute(
             """
             UPDATE graphlode_brain.evidence_docs
@@ -734,18 +957,40 @@ def export_approved_skill_markdown(
     *,
     access_scopes: Sequence[str] = ("org:default",),
 ) -> str:
-    """Export deterministic executable SKILL.md strictly from CUSTOMER_APPROVED artifacts."""
+    """Export deterministic executable SKILL.md strictly from CUSTOMER_APPROVED artifacts.
+
+    Runs inside a single REPEATABLE READ, READ ONLY snapshot to prevent torn reads and
+    neutralizes control bytes / Markdown fence / YAML delimiter injection.
+    """
     tid = validate_tenant_slug(tenant_id)
-    rules = [
-        r
-        for r in list_mined_rules(pool, tid, access_scopes=access_scopes)
-        if r.status == "CUSTOMER_APPROVED"
-    ]
-    procs = [
-        p
-        for p in list_process_maps(pool, tid, access_scopes=access_scopes)
-        if p.status == "CUSTOMER_APPROVED"
-    ]
+    with tenant_transaction(
+        pool, tid, read_only=True, repeatable_read=True, access_scopes=access_scopes
+    ) as (_, cur):
+        cur.execute(
+            """
+            SELECT tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
+                   severity, ast_predicate, source_kind, source_doc_id, evidence_refs,
+                   prose_vs_data_conflict, backtest_summary, access_scope, status,
+                   approved_by, approved_at
+              FROM graphlode_brain.mined_rules
+             WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
+             ORDER BY rule_kind ASC, rule_id ASC;
+            """,
+            (tid,),
+        )
+        rules = [_row_to_rule_record(r) for r in cur.fetchall()]
+        cur.execute(
+            """
+            SELECT tenant_id, process_id, process_name, process_type, plain_english,
+                   stages, transitions, model_config, anomalies, empirical_support,
+                   anomalies_detected, access_scope, status, approved_by, approved_at
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
+             ORDER BY process_id ASC;
+            """,
+            (tid,),
+        )
+        procs = [_row_to_process_record(r) for r in cur.fetchall()]
 
     lines: list[str] = [
         "---",
@@ -766,10 +1011,15 @@ def export_approved_skill_markdown(
     else:
         for r in rules:
             lines.append(f"### `{r.rule_id}` ({r.rule_kind} / {r.severity} / `{r.rule_tag}`)")
-            lines.append(r.plain_english or r.rule_title)
+            lines.append(_sanitize_markdown_text(r.plain_english or r.rule_title))
             lines.append("")
             lines.append("```json")
-            lines.append(json.dumps(r.ast_predicate, indent=2, sort_keys=True))
+            lines.append(
+                _sanitize_markdown_text(
+                    json.dumps(r.ast_predicate, indent=2, sort_keys=True, allow_nan=False),
+                    max_chars=8000,
+                )
+            )
             lines.append("```")
             lines.append("")
 
@@ -780,12 +1030,15 @@ def export_approved_skill_markdown(
         lines.append("")
     else:
         for p in procs:
-            lines.append(f"### `{p.process_id}` — {p.process_name} ({p.process_type})")
-            lines.append(p.plain_english)
+            safe_name = _sanitize_markdown_text(p.process_name, max_chars=256)
+            lines.append(f"### `{p.process_id}` — {safe_name} ({p.process_type})")
+            lines.append(_sanitize_markdown_text(p.plain_english))
             lines.append("")
             if p.transitions:
                 seq = ", ".join(
-                    f"{t.get('from', '?')} -> {t.get('to', '?')}" for t in p.transitions[:20]
+                    f"{_sanitize_markdown_text(str(t.get('from', '?')), max_chars=64)} -> "
+                    f"{_sanitize_markdown_text(str(t.get('to', '?')), max_chars=64)}"
+                    for t in p.transitions[:20]
                 )
                 lines.append(f"- **Observed Transitions:** {seq}")
                 lines.append("")

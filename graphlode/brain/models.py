@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from graphlode.db.tx import validate_access_scopes
 from graphlode.sandbox.outbox import validate_tenant_slug
@@ -24,13 +24,25 @@ BrainAccessTargetKind = Literal["NODE", "EVIDENCE_DOC"]
 BrainConflictResolution = Literal["ENFORCE_PROSE", "ADOPT_EMPIRICAL", "CUSTOM_OVERRIDE"]
 
 MAX_BRAIN_INGEST_BYTES = 5 * 1024 * 1024
+MAX_BRAIN_RPC_BYTES = 256 * 1024
 MAX_BRAIN_NODES_PER_BATCH = 1000
 MAX_BRAIN_EDGES_PER_BATCH = 2500
 MAX_BRAIN_DOCS_PER_BATCH = 500
 MAX_EVIDENCE_TITLE_BYTES = 2048
 MAX_EVIDENCE_BODY_BYTES = 131072
 
-_SOURCE_SYSTEM_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+CANONICAL_LINE_ITEM_EDGES: tuple[str, ...] = (
+    "QUOTES_PRODUCT",
+    "ORDER_CONTAINS_PRODUCT",
+    "HAS_LINE_ITEM",
+    "ORDERS_PRODUCT",
+)
+CANONICAL_PARENT_LINK_EDGES: tuple[str, ...] = (
+    "FOR_OPPORTUNITY",
+    "WORK_EVENT_FOR_AGREEMENT",
+    "UNDER_AGREEMENT",
+)
+
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _RULE_OR_PROC_ID_RE = re.compile(r"^[a-z0-9_]{3,96}$")
 _RULE_TAG_RE = re.compile(r"^[a-z0-9_]{2,48}$")
@@ -49,11 +61,42 @@ def _validate_single_scope(scope: str) -> str:
 
 
 def compute_canonical_payload_sha256(payload: dict[str, Any]) -> str:
-    """Compute canonical UTF-8 SHA-256 hex digest matching SQL audit_trail.payload_sha256."""
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
-        "utf-8"
-    )
+    """Compute canonical UTF-8 SHA-256 hex digest (strictly rejecting NaN/Infinity)."""
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_brain_audit_hash_py(
+    *,
+    tenant_id: str,
+    tenant_seq: int,
+    event_type: str,
+    actor: str,
+    subject_id: str,
+    verdict: str,
+    payload_sha256: str,
+    access_scope: str,
+    created_at: datetime,
+    prev_hash: str,
+) -> str:
+    """Exact Python parity mirror of SQL `graphlode_brain.compute_brain_audit_hash(...)`."""
+    ts_utc = created_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    fields = (
+        tenant_id,
+        str(tenant_seq),
+        event_type,
+        actor,
+        subject_id,
+        verdict,
+        payload_sha256,
+        access_scope,
+        ts_utc,
+        prev_hash,
+    )
+    framed = ";".join(f"{len(f.encode('utf-8'))}:{f}" for f in fields)
+    return hashlib.sha256(framed.encode("utf-8")).hexdigest()
 
 
 def compute_policy_fingerprint(
@@ -70,9 +113,9 @@ def compute_policy_fingerprint(
         }
         for rid, rkind, rtag, sev, ast in sorted(rules, key=lambda item: item[0])
     ]
-    encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str).encode(
-        "utf-8"
-    )
+    encoded = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -226,15 +269,9 @@ class CanonicalBrainIngestionBundle(_StrictBrainModel):
     def _check_tenant_id(cls, value: str) -> str:
         return validate_tenant_slug(value)
 
-    @model_validator(mode="after")
-    def _validate_non_empty_source(self) -> CanonicalBrainIngestionBundle:
-        if not _SOURCE_SYSTEM_RE.fullmatch(self.source_system):
-            raise ValueError(f"Invalid source_system: {self.source_system!r}")
-        return self
-
 
 class BrainIngestResponse(_StrictBrainModel):
-    """Response from `POST /rpc/v1/brain/ingest`."""
+    """Response from `POST /rpc/v1/brain/ingest` (`audit_seq` is per-tenant `tenant_seq`)."""
 
     tenant_id: str
     nodes_upserted: int
@@ -257,14 +294,13 @@ class BrainViolationItem(_StrictBrainModel):
 
 
 class BrainVerifyRequest(_StrictBrainModel):
-    """Request for `POST /rpc/v1/brain/verify` (pre-flight SAVEPOINT payload firewall)."""
+    """Request for `POST /rpc/v1/brain/verify` (RLS access_scopes bound server-side)."""
 
     tenant_id: str
     payload: dict[str, Any]
     waiver_evidence_id: str | None = Field(default=None, max_length=256)
-    rule_tags: list[str] | None = None
+    rule_tags: list[str] | None = Field(default=None, max_length=64)
     include_draft: bool = False
-    access_scopes: list[str] = Field(default_factory=lambda: ["org:default"])
 
     @field_validator("tenant_id")
     @classmethod
@@ -284,11 +320,6 @@ class BrainVerifyRequest(_StrictBrainModel):
             cleaned.append(t)
         return cleaned
 
-    @field_validator("access_scopes")
-    @classmethod
-    def _check_scopes(cls, value: list[str]) -> list[str]:
-        return list(validate_access_scopes(value))
-
 
 class BrainVerifyResponse(_StrictBrainModel):
     """Response from `POST /rpc/v1/brain/verify`."""
@@ -301,7 +332,7 @@ class BrainVerifyResponse(_StrictBrainModel):
 
 
 class BrainAccessCheckRequest(_StrictBrainModel):
-    """Request for `POST /rpc/v1/brain/access_check`."""
+    """Request for `POST /rpc/v1/brain/access_check` (RLS access_scopes bound server-side)."""
 
     tenant_id: str
     requester_role: str = Field(min_length=1, max_length=64)
@@ -309,7 +340,6 @@ class BrainAccessCheckRequest(_StrictBrainModel):
     target_kind: BrainAccessTargetKind
     target_id: str = Field(min_length=1, max_length=256)
     include_draft: bool = False
-    access_scopes: list[str] = Field(default_factory=lambda: ["org:default"])
 
     @field_validator("tenant_id")
     @classmethod
@@ -324,11 +354,6 @@ class BrainAccessCheckRequest(_StrictBrainModel):
             raise ValueError("Field must be non-empty")
         return cleaned
 
-    @field_validator("access_scopes")
-    @classmethod
-    def _check_scopes(cls, value: list[str]) -> list[str]:
-        return list(validate_access_scopes(value))
-
 
 class BrainAccessCheckResponse(_StrictBrainModel):
     """Response from `POST /rpc/v1/brain/access_check`."""
@@ -340,14 +365,13 @@ class BrainAccessCheckResponse(_StrictBrainModel):
 
 
 class BrainRetrieveRequest(_StrictBrainModel):
-    """Request for `POST /rpc/v1/brain/retrieve` (fail-closed GIN FTS evidence lookup)."""
+    """Request for `POST /rpc/v1/brain/retrieve` (fail-closed default role EXTERNAL_CUSTOMER)."""
 
     tenant_id: str
     query: str = Field(min_length=1, max_length=512)
-    requester_role: str = Field(default="INTERNAL_STAFF", min_length=1, max_length=64)
-    doc_types: list[str] | None = None
+    requester_role: str = Field(default="EXTERNAL_CUSTOMER", min_length=1, max_length=64)
+    doc_types: list[str] | None = Field(default=None, max_length=32)
     limit: int = Field(default=10, ge=1, le=50)
-    access_scopes: list[str] = Field(default_factory=lambda: ["org:default"])
 
     @field_validator("tenant_id")
     @classmethod
@@ -361,11 +385,6 @@ class BrainRetrieveRequest(_StrictBrainModel):
         if not cleaned:
             raise ValueError("Field must be non-empty")
         return cleaned
-
-    @field_validator("access_scopes")
-    @classmethod
-    def _check_scopes(cls, value: list[str]) -> list[str]:
-        return list(validate_access_scopes(value))
 
 
 class BrainEvidenceHit(_StrictBrainModel):
@@ -390,6 +409,30 @@ class BrainRetrieveResponse(_StrictBrainModel):
     requester_role: str
     hits: list[BrainEvidenceHit] = Field(default_factory=list)
     latency_ms: float
+
+
+class RuleDecisionRequest(_StrictBrainModel):
+    """Screen D Workbench sign-off payload for `POST .../brain/rules/{rule_id}/decision`."""
+
+    decision: BrainApprovalStatus
+    conflict_resolution: BrainConflictResolution | None = None
+    custom_ast_predicate: dict[str, Any] | None = None
+    note: str = Field(default="", max_length=512)
+
+
+class ProcessDecisionRequest(_StrictBrainModel):
+    """Screen D Workbench sign-off payload for `POST .../brain/processes/{process_id}/decision`."""
+
+    decision: BrainApprovalStatus
+    contradiction_resolutions: dict[str, str] = Field(default_factory=dict)
+    note: str = Field(default="", max_length=512)
+
+
+class DocClassificationRequest(_StrictBrainModel):
+    """Screen D Workbench payload for `POST .../brain/docs/{evidence_id}/classification`."""
+
+    is_internal_only: bool
+    note: str = Field(default="", max_length=512)
 
 
 class BrainBacktestSummary(_StrictBrainModel):
@@ -429,7 +472,7 @@ class BrainRuleRecord(_StrictBrainModel):
 
 
 class BrainProcessMapRecord(_StrictBrainModel):
-    """Hydrated `graphlode_brain.process_maps` row."""
+    """Hydrated `graphlode_brain.process_maps` row (`model_config_data` maps SQL `model_config`)."""
 
     tenant_id: str
     process_id: str
@@ -446,6 +489,40 @@ class BrainProcessMapRecord(_StrictBrainModel):
     status: BrainApprovalStatus
     approved_by: str | None = None
     approved_at: datetime | None = None
+
+
+class BrainEvidenceDocSummary(_StrictBrainModel):
+    """Summary of an `evidence_docs` row for Screen D confidentiality management."""
+
+    evidence_id: str
+    source_system: str
+    doc_type: str
+    external_id: str
+    title: str
+    linked_node_id: str | None = None
+    is_internal_only: bool
+    classification_status: BrainClassificationStatus
+    access_scope: str = "org:default"
+
+
+class BrainKpiSnapshot(_StrictBrainModel):
+    """Top-level KPI summary for Screen D Customer Validation Workbench."""
+
+    tenant_id: str
+    nodes_count: int
+    edges_count: int
+    evidence_docs_count: int
+    public_confirmed_docs_count: int
+    draft_rules_count: int
+    approved_rules_count: int
+    rejected_rules_count: int
+    unresolved_conflicts_count: int
+    draft_processes_count: int
+    approved_processes_count: int
+    savepoint_p50_ms: float | None = None
+    savepoint_p95_ms: float | None = None
+    audit_chain_valid: bool
+    audit_tail_checked_rows: int
 
 
 class BrainAuditVerifyResult(_StrictBrainModel):

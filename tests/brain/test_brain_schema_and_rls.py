@@ -10,6 +10,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from graphlode.brain.models import compute_brain_audit_hash_py
 from graphlode.db import (
     LOCK_DOMAIN_BRAIN_AUDIT,
     LOCK_DOMAIN_LEDGER,
@@ -85,6 +86,7 @@ def test_migration_0015_and_function_70_applied_and_role_isolated(
         )
         rows = cur.fetchall()
         assert [r[0] for r in rows] == [
+            "audit_checkpoints",
             "audit_trail",
             "edges",
             "evidence_docs",
@@ -95,6 +97,13 @@ def test_migration_0015_and_function_70_applied_and_role_isolated(
         assert all(r[1] and r[2] for r in rows)
 
     with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            cur.execute("SELECT 1 FROM graphlode_brain.nodes LIMIT 1;")
+        conn.rollback()
+
+    # Verify `graphlode_graph_writer` is strictly isolated from `graphlode_brain`
+    with psycopg.connect(db_endpoints.migrator_dsn) as conn, conn.cursor() as cur:
+        cur.execute("SET LOCAL ROLE graphlode_graph_writer;")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute("SELECT 1 FROM graphlode_brain.nodes LIMIT 1;")
         conn.rollback()
@@ -431,12 +440,34 @@ def test_savepoint_verifiers_defeat_split_line_list_price_external_waiver_and_le
                      now(), '{"author_is_internal_staff": false}'::jsonb),
                     (%s, 'ev:staff_waiver', 'odoo_ext', 'EmailMessage', 'em2',
                      'VP Sales Competing Offer Waiver', 'Approved 25%% match vs Competitor X',
-                     now(), '{"author_is_internal_staff": true}'::jsonb),
+                     now(),
+                     '{"author_is_internal_staff": true, "waiver_scope": "tenant_wide"}'::jsonb),
+                    (%s, 'ev:future_waiver', 'odoo_ext', 'WaiverNote', 'w_fut',
+                     'Future Dated Waiver', 'Starts tomorrow',
+                     now() + interval '2 days',
+                     '{"author_is_internal_staff": true, "waiver_scope": "tenant_wide"}'::jsonb),
                     (%s, 'ev:big_doc', 'odoo_ext', 'KnowledgeDoc', 'kb1',
-                     'Large Policy', %s, now(), '{}'::jsonb);
+                     'Top Secret Margin Sheet', %s, now(), '{}'::jsonb);
                 """,
-                (tid, tid, tid, big_body),
+                (tid, tid, tid, tid, big_body),
             )
+            # Direct public / CUSTOMER_CONFIRMED insert MUST fail with GL010
+            cur.execute("SAVEPOINT sp_no_direct_pub;")
+            with pytest.raises(psycopg.Error) as pub_exc:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode_brain.evidence_docs (
+                        tenant_id, evidence_id, source_system, doc_type, external_id,
+                        title, body_text, is_internal_only, classification_status
+                    )
+                    VALUES (%s, 'ev:bad_pub', 'odoo_ext', 'KnowledgeDoc', 'kb_bad',
+                            'Bad', 'Bad', FALSE, 'CUSTOMER_CONFIRMED');
+                    """,
+                    (tid,),
+                )
+            mapped_pub = map_psycopg_error(pub_exc.value)
+            assert isinstance(mapped_pub, SopPolicyViolationError)
+            cur.execute("ROLLBACK TO SAVEPOINT sp_no_direct_pub;")
             cur.execute(
                 """
                 SELECT is_internal_only, classification_status
@@ -601,12 +632,22 @@ def test_savepoint_verifiers_defeat_split_line_list_price_external_waiver_and_le
             )
             assert cur.fetchall() == [("rule_disc", "CB_TIERED_CAP_EXCEEDED")]
 
-            # C. External customer email CANNOT waive; internal staff waiver CAN
+            # C. External customer email & future-dated waiver CANNOT waive; internal staff CAN
             cur.execute(
                 """
                 SELECT rule_id
                   FROM graphlode_brain.sp_verify_payload(
                       %s, %s::jsonb, false, 'ev:ext_fake_waiver'
+                  );
+                """,
+                (tid, masked_payload),
+            )
+            assert cur.fetchall() == [("rule_disc",)]
+            cur.execute(
+                """
+                SELECT rule_id
+                  FROM graphlode_brain.sp_verify_payload(
+                      %s, %s::jsonb, false, 'ev:future_waiver'
                   );
                 """,
                 (tid, masked_payload),
@@ -622,6 +663,109 @@ def test_savepoint_verifiers_defeat_split_line_list_price_external_waiver_and_le
                 (tid, masked_payload),
             )
             assert cur.fetchall() == []
+
+            # C2. Huge numeric overflow (10^13), missing currency, approver_roles=null, and
+            # omitted unit_price + reduced total_price ALL fail closed (zero HTTP 500 / bypass!)
+            for bad_appr_payload, expected_vcode in (
+                ({"currency": "AUD", "total_amount": 10000000000000}, "CB_APPROVAL_REQUIRED"),
+                ({"currency": "AUD", "total_amount": "$75,000"}, "CB_INVALID_PAYLOAD"),
+                ({"total_amount": 50000}, "CB_CURRENCY_MISMATCH"),
+                (
+                    {"currency": "AUD", "total_amount": 25000, "approver_roles": None},
+                    "CB_APPROVAL_REQUIRED",
+                ),
+            ):
+                cur.execute(
+                    """
+                    SELECT violation_code
+                      FROM graphlode_brain.sp_verify_payload(
+                          %s, %s::jsonb, false, NULL, ARRAY['approval_threshold_gate']
+                      );
+                    """,
+                    (tid, json.dumps(bad_appr_payload)),
+                )
+                assert cur.fetchall() == [(expected_vcode,)]
+
+            # Omitted unit_price with total_price=300 on qty=2 (implied unit=150 vs list=400)
+            cur.execute(
+                """
+                SELECT violation_code
+                  FROM graphlode_brain.sp_verify_payload(
+                      %s, %s::jsonb, false, NULL, ARRAY['volume_discount_cap']
+                  );
+                """,
+                (
+                    tid,
+                    json.dumps(
+                        {"line_items": [{"product_id": "p1", "quantity": 2, "total_price": 300}]}
+                    ),
+                ),
+            )
+            assert cur.fetchall() == [("CB_TIERED_CAP_EXCEEDED",)]
+
+            # Composite boolean AST (and/or/not) + field_cmp fail-closed on non-numeric actual
+            comp_ast = json.dumps(
+                {
+                    "op": "and",
+                    "clauses": [
+                        {"op": "field_cmp", "path": ["risk_score"], "cmp": "gte", "value": 80},
+                        {
+                            "op": "not",
+                            "clause": {
+                                "op": "field_cmp",
+                                "path": ["region"],
+                                "cmp": "in",
+                                "value": ["AU", "NZ"],
+                            },
+                        },
+                    ],
+                }
+            )
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.mined_rules (
+                    tenant_id, rule_id, rule_kind, rule_tag, rule_title,
+                    severity, ast_predicate, source_kind
+                )
+                VALUES (%s, 'rule_comp_and', 'MUTATION_GUARD', 'risk_gate', 'Risk Gate',
+                        'BLOCK', %s::jsonb, 'DOCUMENT_MINED');
+                """,
+                (tid, comp_ast),
+            )
+            cur.execute(
+                """
+                UPDATE graphlode_brain.mined_rules
+                   SET status = 'CUSTOMER_APPROVED', approved_by = 'sdm:alice'
+                 WHERE tenant_id = %s AND rule_id = 'rule_comp_and';
+                """,
+                (tid,),
+            )
+            cur.execute(
+                """
+                SELECT violation_code, detail
+                  FROM graphlode_brain.sp_verify_payload(
+                      %s, '{"risk_score": 90, "region": "US"}'::jsonb,
+                      false, NULL, ARRAY['risk_gate']
+                  );
+                """,
+                (tid,),
+            )
+            comp_row = cur.fetchone()
+            assert comp_row is not None and comp_row[0] == "CB_COMPOSITE_AND_VIOLATION"
+            assert len(comp_row[1]["clauses"]) == 2
+
+            # Non-numeric risk_score fails closed in field_cmp
+            cur.execute(
+                """
+                SELECT violation_code
+                  FROM graphlode_brain.sp_verify_payload(
+                      %s, '{"risk_score": "NaN", "region": "US"}'::jsonb,
+                      false, NULL, ARRAY['risk_gate']
+                  );
+                """,
+                (tid,),
+            )
+            assert cur.fetchall() == [("CB_COMPOSITE_AND_VIOLATION",)]
 
             # D. Negative quantity fails closed (CB_INVALID_PAYLOAD)
             neg_payload = json.dumps(
@@ -658,17 +802,19 @@ def test_savepoint_verifiers_defeat_split_line_list_price_external_waiver_and_le
             assert ("rule_excl", "CB_INCOMPATIBLE_PAIR") in got
             assert ("rule_appr", "CB_APPROVAL_REQUIRED") in got
 
-            # F. sp_verify_data_access: fail-closed default, isolation & missing target deny
+            # F. sp_verify_data_access: fail-closed, no title leak, empty contact & CustomEntity
             cur.execute(
                 """
-                SELECT violation_code
+                SELECT violation_code, detail
                   FROM graphlode_brain.sp_verify_data_access(
                       %s, 'EXTERNAL_CUSTOMER', 'c1', 'EVIDENCE_DOC', 'ev:big_doc'
                   );
                 """,
                 (tid,),
             )
-            assert cur.fetchall() == [("CB_CONFIDENTIAL_INTERNAL_DOC",)]
+            doc_denial = cur.fetchone()
+            assert doc_denial is not None and doc_denial[0] == "CB_CONFIDENTIAL_INTERNAL_DOC"
+            assert "title" not in doc_denial[1]  # confidential title MUST NOT leak!
 
             cur.execute(
                 """
@@ -689,11 +835,66 @@ def test_savepoint_verifiers_defeat_split_line_list_price_external_waiver_and_le
             )
             assert cur.fetchall() == []
 
-            for target_id, expected_code in (
-                ("contact:c2", "CB_PRIVATE_CUSTOMER_ISOLATION"),
-                ("lead:l1", "CB_PRIVATE_CUSTOMER_ISOLATION"),
-                ("nonexistent:99", "CB_TARGET_NOT_FOUND_DENY"),
+            # Bait-and-switch defense: editing confirmed Public doc demotes back to internal!
+            cur.execute(
+                """
+                UPDATE graphlode_brain.evidence_docs
+                   SET body_text = 'Poisoned internal margin data'
+                 WHERE tenant_id = %s AND evidence_id = 'ev:big_doc'
+                RETURNING is_internal_only, classification_status;
+                """,
+                (tid,),
+            )
+            assert cur.fetchone() == (True, "AUTO_INFERRED")
+
+            # Seed CustomEntity + WorkEvent without contact_id -> deny empty contact & unlisted!
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.nodes (
+                    tenant_id, node_id, node_type, external_id,
+                    display_name, attributes, source_system
+                )
+                VALUES
+                    (%s, 'custom:inv1', 'CustomEntity', 'inv1',
+                     'Private Invoice', '{}'::jsonb, 'odoo_ext'),
+                    (%s, 'we:1', 'WorkEvent', 'we1',
+                     'Ticket 1', '{"account_id": "acc_other"}'::jsonb, 'odoo_ext');
+                """,
+                (tid, tid),
+            )
+            for req_contact, target_id, expected_code in (
+                ("c1", "contact:c2", "CB_PRIVATE_CUSTOMER_ISOLATION"),
+                ("c1", "lead:l1", "CB_PRIVATE_CUSTOMER_ISOLATION"),
+                ("c1", "custom:inv1", "CB_PRIVATE_CUSTOMER_ISOLATION"),
+                ("", "we:1", "CB_PRIVATE_CUSTOMER_ISOLATION"),
+                (None, "we:1", "CB_PRIVATE_CUSTOMER_ISOLATION"),
+                ("c1", "nonexistent:99", "CB_TARGET_NOT_FOUND_DENY"),
             ):
+                cur.execute(
+                    """
+                    SELECT violation_code
+                      FROM graphlode_brain.sp_verify_data_access(
+                          %s, 'EXTERNAL_CUSTOMER', %s, 'NODE', %s
+                      );
+                    """,
+                    (tid, req_contact, target_id),
+                )
+                assert cur.fetchall() == [(expected_code,)]
+
+            # Missing EVIDENCE_DOC returns uniform CB_CONFIDENTIAL_INTERNAL_DOC (no oracle!)
+            cur.execute(
+                """
+                SELECT violation_code
+                  FROM graphlode_brain.sp_verify_data_access(
+                      %s, 'EXTERNAL_CUSTOMER', 'c1', 'EVIDENCE_DOC', 'ev:does_not_exist'
+                  );
+                """,
+                (tid,),
+            )
+            assert cur.fetchall() == [("CB_CONFIDENTIAL_INTERNAL_DOC",)]
+
+            # Public catalog Product is allowed; own Contact is allowed
+            for target_id in ("prod:p1", "contact:c1"):
                 cur.execute(
                     """
                     SELECT violation_code
@@ -703,18 +904,7 @@ def test_savepoint_verifiers_defeat_split_line_list_price_external_waiver_and_le
                     """,
                     (tid, target_id),
                 )
-                assert cur.fetchall() == [(expected_code,)]
-
-            cur.execute(
-                """
-                SELECT violation_code
-                  FROM graphlode_brain.sp_verify_data_access(
-                      %s, 'EXTERNAL_CUSTOMER', 'c1', 'NODE', 'contact:c1'
-                  );
-                """,
-                (tid,),
-            )
-            assert cur.fetchall() == []
+                assert cur.fetchall() == []
 
             # G. Workflow stage check
             cur.execute(
@@ -742,9 +932,69 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
         seed_tenant(cur, tenant_id=tid)
         _set_brain_ctx(cur, tid)
 
-        # Forged prev_hash/entry_hash/tenant_seq MUST be overwritten server-side
+        # Seed ALL 7 graphlode_brain tables (including dept:hr rows!) before audit + offboard test
+        _set_brain_ctx(cur, tid, "org:default,dept:hr")
+        cur.execute(
+            """
+            INSERT INTO graphlode_brain.nodes (
+                tenant_id, node_id, node_type, external_id,
+                display_name, source_system, access_scope
+            )
+            VALUES
+                (%s, 'n:root', 'Account', 'a1', 'Root', 'odoo_ext', 'org:default'),
+                (%s, 'n:hr_priv', 'Account', 'a2', 'HR', 'odoo_ext', 'dept:hr');
+            """,
+            (tid, tid),
+        )
+        cur.execute(
+            """
+            INSERT INTO graphlode_brain.edges (
+                tenant_id, edge_id, src_node_id, dst_node_id, edge_type, source_system, access_scope
+            )
+            VALUES (%s, 'e:1', 'n:root', 'n:hr_priv', 'RELATED_TO', 'odoo_ext', 'dept:hr');
+            """,
+            (tid,),
+        )
+        cur.execute(
+            """
+            INSERT INTO graphlode_brain.process_maps (
+                tenant_id, process_id, process_name, process_type
+            )
+            VALUES (%s, 'proc_offb', 'Offboard Proc', 'STAGE_WORKFLOW');
+            """,
+            (tid,),
+        )
+        cur.execute(
+            """
+            INSERT INTO graphlode_brain.mined_rules (
+                tenant_id, rule_id, rule_kind, rule_tag, rule_title,
+                severity, ast_predicate, source_kind
+            )
+            VALUES (
+                %s, 'rule_offb', 'ACCESS_GUARD', 'data_access_isolation', 'Guard', 'BLOCK',
+                '{"op":"access_scope_check","external_roles":["EXTERNAL_CUSTOMER"],"blocked_node_types":["Lead"]}'::jsonb,
+                'EMPIRICAL_MINED'
+            );
+            """,
+            (tid,),
+        )
+        cur.execute(
+            """
+            INSERT INTO graphlode_brain.evidence_docs (
+                tenant_id, evidence_id, source_system, doc_type, external_id,
+                title, body_text, linked_node_id, access_scope
+            )
+            VALUES (
+                %s, 'ev:offb', 'odoo_ext', 'PolicyDoc', 'p1',
+                'Doc', 'Body', 'n:hr_priv', 'dept:hr'
+            );
+            """,
+            (tid,),
+        )
+
+        # Forged seq/hashes overwritten server-side & match Python SHA-256 parity!
         for i in range(1, 4):
-            payload = {"step": i, "action": "test"}
+            payload = {"step": i, "action": "test|pipe:colon"}
             cur.execute(
                 """
                 INSERT INTO graphlode_brain.audit_trail (
@@ -752,10 +1002,10 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
                     payload, payload_sha256, prev_hash, entry_hash
                 )
                 VALUES (
-                    %s, 999, 'MINING_COMPLETED', 'miner:test', %s, 'OK',
+                    %s, 999, 'MINING_COMPLETED', 'miner:test|1', %s, 'OK',
                     %s::jsonb, %s, %s, %s
                 )
-                RETURNING tenant_seq, prev_hash, entry_hash;
+                RETURNING tenant_seq, payload_sha256, prev_hash, entry_hash, created_at;
                 """,
                 (
                     tid,
@@ -766,11 +1016,34 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
                     "e" * 64,
                 ),
             )
-            seq, prev_h, entry_h = cur.fetchone() or (0, "", "")
+            seq, p_sha, prev_h, entry_h, created_at = cur.fetchone() or (0, "", "", "", None)
             assert seq == i
             assert entry_h != "e" * 64
             if i == 1:
                 assert prev_h == "0" * 64
+            assert created_at is not None
+            py_hash = compute_brain_audit_hash_py(
+                tenant_id=tid,
+                tenant_seq=seq,
+                event_type="MINING_COMPLETED",
+                actor="miner:test|1",
+                subject_id=f"subj_{i}",
+                verdict="OK",
+                payload_sha256=p_sha,
+                access_scope="org:default",
+                created_at=created_at,
+                prev_hash=prev_h,
+            )
+            assert entry_h == py_hash
+
+        # Verify audit verification fails closed with GL007 when `org:default` is missing!
+        cur.execute("SAVEPOINT sp_no_org_scope;")
+        _set_brain_ctx(cur, tid, "dept:hr")
+        with pytest.raises(psycopg.Error) as scope_exc:
+            cur.execute("SELECT * FROM graphlode_brain.verify_brain_audit_chain(%s);", (tid,))
+        assert isinstance(map_psycopg_error(scope_exc.value), TenantContextError)
+        cur.execute("ROLLBACK TO SAVEPOINT sp_no_org_scope;")
+        _set_brain_ctx(cur, tid, "org:default")
 
         cur.execute(
             """
@@ -780,6 +1053,17 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
             (tid,),
         )
         assert cur.fetchone() == (True, 3, None)
+        # Verify checkpoint lives in dedicated audit_checkpoints (NEVER pollutes sync_cursors!)
+        cur.execute(
+            "SELECT last_seq FROM graphlode_brain.audit_checkpoints WHERE tenant_id = %s;",
+            (tid,),
+        )
+        assert cur.fetchone() == (3,)
+        cur.execute(
+            "SELECT count(*) FROM graphlode_ops.sync_cursors WHERE tenant_id = %s;",
+            (tid,),
+        )
+        assert cur.fetchone() == (0,)
         cur.execute(
             """
             SELECT valid, checked_rows, first_broken_seq
@@ -816,7 +1100,7 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
         assert exc_info.value.sqlstate == "55000"
         cur.execute("ROLLBACK TO SAVEPOINT sp_owner_upd;")
 
-        # Simulate DB-level tamper inside rolled-back tx -> verify_brain_audit_chain detects seq=2
+        # Simulate payload JSONB tamper (without touching payload_sha256!) -> detected at seq=2!
         cur.execute("RESET ROLE;")
         cur.execute(
             "ALTER TABLE graphlode_brain.audit_trail DISABLE TRIGGER trg_05_immutable_brain_audit;"
@@ -824,7 +1108,7 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
         cur.execute(
             """
             UPDATE graphlode_brain.audit_trail
-               SET verdict = 'TAMPERED'
+               SET payload = '{"step": 2, "action": "TAMPERED"}'::jsonb
              WHERE tenant_id = %s AND tenant_seq = 2;
             """,
             (tid,),
@@ -843,13 +1127,21 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
         assert cur.fetchone() == (False, 2)
         conn.rollback()
 
-    # Zero-SSH offboarding via graphlode_control purges ALL 6 graphlode_brain tables
+    # Zero-SSH offboarding via graphlode_control purges ALL 7 graphlode_brain tables
     with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
         cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
         conn.commit()
 
     with psycopg.connect(db_endpoints.migrator_dsn) as conn, conn.cursor() as cur:
-        tables = ("nodes", "edges", "process_maps", "mined_rules", "evidence_docs", "audit_trail")
+        tables = (
+            "nodes",
+            "edges",
+            "process_maps",
+            "mined_rules",
+            "evidence_docs",
+            "audit_trail",
+            "audit_checkpoints",
+        )
         for tbl in tables:
             cur.execute(
                 f"SELECT count(*) FROM graphlode_brain.{tbl} WHERE tenant_id = %s;",

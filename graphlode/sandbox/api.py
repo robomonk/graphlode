@@ -33,6 +33,7 @@ from graphlode.db.tx import (
     read_env_or_file,
     resolve_role_dsn,
     validate_cli_dsn,
+    validate_secret_value,
 )
 from graphlode.sandbox.engine import ConnectionCheckoutPool, SandboxEngine
 from graphlode.sandbox.models import (
@@ -562,13 +563,12 @@ def create_sandbox_app(
         if ingest_sidecar_token is not None
         else (read_env_or_file("GRAPHLODE_INGEST_SIDECAR_TOKEN", "") or None)
     )
+    network_profile = os.environ.get("GRAPHLODE_NETWORK_PROFILE", "").strip().lower()
+    allow_internal_ingest_fallback = network_profile == "archive-pov"
     resolved_require_scrub = (
         require_brain_scrub_attestation
         if require_brain_scrub_attestation is not None
-        else (
-            resolved_ingest_sidecar_token is not None
-            or os.environ.get("GRAPHLODE_NETWORK_PROFILE", "").strip().lower() == "archive-pov"
-        )
+        else (resolved_ingest_sidecar_token is not None or network_profile == "archive-pov")
     )
     resolved_allow_unauth = (
         allow_unauthenticated_uds_dev
@@ -851,6 +851,7 @@ def create_sandbox_app(
             pool=container.get_pool,
             internal_rpc_token=resolved_token,
             ingest_sidecar_token=resolved_ingest_sidecar_token,
+            allow_internal_ingest_fallback=allow_internal_ingest_fallback,
             require_scrub_attestation=resolved_require_scrub,
             allow_unauthenticated=resolved_allow_unauth,
         )
@@ -988,6 +989,19 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(
             "GRAPHLODE_INTERNAL_RPC_TOKEN must be at least 32 UTF-8 bytes for CLI startup"
         )
+    cli_sidecar_token = read_env_or_file("GRAPHLODE_INGEST_SIDECAR_TOKEN", "")
+    if cli_sidecar_token:
+        validate_secret_value(cli_sidecar_token, env_name="GRAPHLODE_INGEST_SIDECAR_TOKEN")
+        if len(cli_sidecar_token.encode("utf-8")) < 32:
+            raise ValueError(
+                "GRAPHLODE_INGEST_SIDECAR_TOKEN must be at least 32 UTF-8 bytes for CLI startup"
+            )
+        if cli_token and hmac.compare_digest(
+            cli_sidecar_token.encode("utf-8"), cli_token.encode("utf-8")
+        ):
+            raise ValueError(
+                "GRAPHLODE_INGEST_SIDECAR_TOKEN must not equal GRAPHLODE_INTERNAL_RPC_TOKEN"
+            )
 
     app = create_sandbox_app(
         allow_unauthenticated_uds_dev=allow_unauth_env if is_uds_mode else False

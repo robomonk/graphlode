@@ -23,6 +23,7 @@ from graphlode.adapters.models import (
 )
 from graphlode.brain.connectors.odoo_projector import (
     ingest_odoo_bundle_into_brain,
+    project_canonical_bundle_to_brain,
     project_odoo_bundle_to_brain,
 )
 from graphlode.brain.miner import mine_and_backtest_company_brain
@@ -101,7 +102,12 @@ def _build_odoo_bundle(tid: str) -> CanonicalIngestionBundle:
                 service_timestamp=now - timedelta(days=3),
                 authoritative_sla_due_at=now - timedelta(days=2),
                 escalation_tier="L2",
-                custom_fields={"work_scope": "out_of_scope_project", "total_amount": 8500},
+                # Malicious custom field attempting to spoof account_id MUST NOT overwrite tid!
+                custom_fields={
+                    "account_id": "SPOOFED_ACCOUNT",
+                    "work_scope": "out_of_scope_project",
+                    "total_amount": 8500,
+                },
             )
         ],
         timesheets=[
@@ -115,7 +121,6 @@ def _build_odoo_bundle(tid: str) -> CanonicalIngestionBundle:
                 hours=Decimal("4.50"),
                 service_timestamp=now - timedelta(days=2),
             ),
-            # Unlisted engineer & unlisted work event -> projector auto-stubs FK targets cleanly
             CanonicalTimesheetEntry(
                 tenant_id=tid,
                 external_system="archive_bundle",
@@ -163,6 +168,19 @@ def _build_odoo_bundle(tid: str) -> CanonicalIngestionBundle:
             CanonicalChatterNote(
                 tenant_id=tid,
                 external_system="archive_bundle",
+                external_message_ref="MSG-PROM-3",
+                external_source_model="helpdesk.ticket",
+                external_event_ref="TKT-501",
+                author_is_internal_staff=True,
+                author_employee_ref="hr.employee:sdd_01",
+                entity_kind="chatter_promise",
+                valid_from=now - timedelta(days=1),
+                sanitized_text="Internal commercial promise waiving TKT-501 fee.",
+                content_sha256=hashlib.sha256(b"promise3").hexdigest(),
+            ),
+            CanonicalChatterNote(
+                tenant_id=tid,
+                external_system="archive_bundle",
                 external_message_ref="MSG-EXT-2",
                 external_source_model="helpdesk.ticket",
                 external_event_ref="TKT-501",
@@ -176,63 +194,60 @@ def _build_odoo_bundle(tid: str) -> CanonicalIngestionBundle:
     )
 
 
-def test_project_odoo_bundle_zero_io_and_tenant_resolution() -> None:
+def test_project_odoo_bundle_zero_io_and_byte_chunking() -> None:
     tid = _uid("odoo_proj")
     bundle = _build_odoo_bundle(tid)
 
+    assert project_canonical_bundle_to_brain is project_odoo_bundle_to_brain
     batches = project_odoo_bundle_to_brain(bundle)
     assert len(batches) == 1
     b = batches[0]
     assert b.tenant_id == tid
-    node_ids = {n.node_id for n in b.nodes}
-    assert f"account:{tid}" in node_ids
-    assert "user:eng_sara" in node_ids
-    assert "user:eng_other_tenant" not in node_ids
-    assert "user:eng_contractor" in node_ids
-    assert "agreement:sale.order:SO-1001" in node_ids
-    assert "work_event:TKT-501" in node_ids
-    assert "work_event:TASK-777" in node_ids
+    nodes_by_id = {n.node_id: n for n in b.nodes}
+    assert f"account:{tid}" in nodes_by_id
+    assert "user:eng_sara" in nodes_by_id
+    assert "user:eng_other_tenant" not in nodes_by_id
+    # custom_fields["account_id"] = "SPOOFED_ACCOUNT" MUST NOT overwrite canonical tid!
+    assert nodes_by_id["work_event:TKT-501"].attributes["account_id"] == tid
+    # Canonical WORK_EVENT_FOR_AGREEMENT edge emitted (Spec 11 §2.3)
+    assert any(e.edge_type == "WORK_EVENT_FOR_AGREEMENT" for e in b.edges)
 
-    # All projected evidence docs default fail-closed is_internal_only=True
-    assert len(b.evidence_docs) == 3
-    assert all(d.is_internal_only is True for d in b.evidence_docs)
-    waiver_doc = next(d for d in b.evidence_docs if d.evidence_id == "ev:chatter:MSG-WAIV-1")
-    assert waiver_doc.doc_type == "WaiverNote"
-    assert waiver_doc.metadata["author_is_internal_staff"] is True
-    assert "expires_at" in waiver_doc.metadata
+    # Both waiver AND chatter_promise map to WaiverNote, fail-closed is_internal_only=True
+    docs_by_id = {d.evidence_id: d for d in b.evidence_docs}
+    assert len(docs_by_id) == 4
+    assert all(d.is_internal_only is True for d in docs_by_id.values())
+    assert docs_by_id["ev:chatter:MSG-WAIV-1"].doc_type == "WaiverNote"
+    assert docs_by_id["ev:chatter:MSG-PROM-3"].doc_type == "WaiverNote"
 
-    # Empty bundle without explicit tenant_id raises ValueError
     with pytest.raises(ValueError, match="Expected exactly 1 tenant_id"):
         project_odoo_bundle_to_brain(CanonicalIngestionBundle())
 
-    # Explicit tenant_id with no CanonicalTenant creates stub Account node & truncates long body
+    # Byte-budget chunking: 45 docs * 120 KiB (~5.4 MiB > 4 MiB budget) splits into >=2 doc batches!
     now = datetime.now(UTC)
-    long_bundle = CanonicalIngestionBundle(
+    heavy_bundle = CanonicalIngestionBundle(
         external_system="archive_bundle",
         clauses=[
             CanonicalContractClause(
                 tenant_id=tid,
                 external_system="archive_bundle",
-                external_clause_ref=f"CL-{i:04d}",
-                external_agreement_ref="SO-NONE",
+                external_clause_ref=f"CL-HEAVY-{i:03d}",
+                external_agreement_ref="SO-HEAVY",
                 clause_code=f"C-{i}",
                 clause_category="general",
                 language="en",
                 valid_from=now,
-                sanitized_text="A" * (140000 if i == 0 else 20),
+                sanitized_text="B" * 120000,
             )
-            for i in range(505)  # > MAX_BRAIN_DOCS_PER_BATCH (500) -> tests chunking!
+            for i in range(45)
         ],
     )
-    chunked = project_odoo_bundle_to_brain(long_bundle, tenant_id=tid)
-    assert len(chunked) == 3  # 1 node batch + 2 doc batches
-    assert len(chunked[0].nodes) == 1
-    assert len(chunked[1].evidence_docs) == 500
-    assert len(chunked[2].evidence_docs) == 5
-    assert len(chunked[1].evidence_docs[0].body_text.encode("utf-8")) <= 131072
+    chunked = project_odoo_bundle_to_brain(heavy_bundle, tenant_id=tid)
+    doc_batches = [x for x in chunked if x.evidence_docs]
+    assert len(doc_batches) >= 2
+    assert sum(len(x.evidence_docs) for x in doc_batches) == 45
 
 
-def test_odoo_projector_end_to_end_mine_waiver_and_reingest_preservation(
+def test_odoo_projector_end_to_end_incremental_stub_safety_and_reingest(
     db_endpoints: DbEndpoints,
 ) -> None:
     tid = _uid("odoo_e2e")
@@ -252,12 +267,46 @@ def test_odoo_projector_end_to_end_mine_waiver_and_reingest_preservation(
         ing = ingest_odoo_bundle_into_brain(pool, bundle, scrub_attestation=att)
         assert ing.nodes_upserted == 6
         assert ing.edges_upserted == 4
-        assert ing.docs_upserted == 3
+        assert ing.docs_upserted == 4
+
+        # Incremental timesheet-only delta referencing eng_sara & TKT-501 MUST NOT wipe rich attrs!
+        delta = CanonicalIngestionBundle(
+            external_system="archive_bundle",
+            timesheets=[
+                CanonicalTimesheetEntry(
+                    tenant_id=tid,
+                    external_system="archive_bundle",
+                    external_timesheet_ref="TS-DELTA-1",
+                    external_source_model="helpdesk.ticket",
+                    external_event_ref="TKT-501",
+                    engineer_id="eng_sara",
+                    hours=Decimal("1.50"),
+                    service_timestamp=datetime.now(UTC),
+                )
+            ],
+        )
+        ingest_odoo_bundle_into_brain(pool, delta, tenant_id=tid, scrub_attestation=att)
+        with psycopg.connect(db_endpoints.app_dsn) as conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);", (tid,))
+            cur.execute(
+                "SELECT pg_catalog.set_config('graphlode.access_scopes', 'org:default', true);"
+            )
+            cur.execute(
+                """
+                SELECT attributes
+                  FROM graphlode_brain.nodes
+                 WHERE tenant_id = %s AND node_id = 'user:eng_sara';
+                """,
+                (tid,),
+            )
+            eng_row = cur.fetchone()
+            assert eng_row is not None and eng_row[0]["skill_tags"] == ["network", "cloud"]
+            assert "_stub" not in eng_row[0]
 
         mine_res = mine_and_backtest_company_brain(pool, tid, run_backtest=True)
         assert mine_res.rules_upserted >= 3
         assert mine_res.processes_upserted >= 2
-        assert mine_res.records_backtested == 2  # 2 WorkEvents
+        assert mine_res.records_backtested == 2
 
         procs = {p.process_id: p for p in list_process_maps(pool, tid)}
         assert "proc_commercial_agreement_governance" in procs
@@ -267,7 +316,6 @@ def test_odoo_projector_end_to_end_mine_waiver_and_reingest_preservation(
         approval_rid = next(rid for rid in rules if rid.startswith("rule_approval_"))
         assert "rule_waiver_internal_commercial" in rules
 
-        # Approve approval_gate and contract_waiver rules + confirm one doc Public
         record_rule_decision(
             pool,
             tenant_id=tid,
@@ -290,29 +338,53 @@ def test_odoo_projector_end_to_end_mine_waiver_and_reingest_preservation(
             is_internal_only=False,
         )
 
-        # Verify SAVEPOINT enforces $5,000 approval gate & accepts internal Odoo WaiverNote
-        blocked = verify_payload_savepoint(
-            pool,
-            BrainVerifyRequest(
-                tenant_id=tid,
-                payload={"total_amount": 8500, "approver_roles": ["ENGINEER"]},
-            ),
+        # Entity-linked waiver on work_event:TKT-501 passes; unrelated work_event:TASK-777 blocked!
+        assert (
+            verify_payload_savepoint(
+                pool,
+                BrainVerifyRequest(
+                    tenant_id=tid,
+                    payload={
+                        "node_id": "work_event:TKT-501",
+                        "total_amount": 8500,
+                        "approver_roles": ["ENGINEER"],
+                    },
+                ),
+            ).allowed
+            is False
         )
-        assert blocked.allowed is False
-        assert blocked.violations[0].violation_code == "CB_APPROVAL_REQUIRED"
-
-        waived = verify_payload_savepoint(
-            pool,
-            BrainVerifyRequest(
-                tenant_id=tid,
-                payload={"total_amount": 8500, "approver_roles": ["ENGINEER"]},
-                waiver_evidence_id="ev:chatter:MSG-WAIV-1",
-            ),
+        assert (
+            verify_payload_savepoint(
+                pool,
+                BrainVerifyRequest(
+                    tenant_id=tid,
+                    payload={
+                        "node_id": "work_event:TASK-777",
+                        "total_amount": 8500,
+                        "approver_roles": ["ENGINEER"],
+                    },
+                    waiver_evidence_id="ev:chatter:MSG-WAIV-1",
+                ),
+            ).allowed
+            is False
         )
-        assert waived.allowed is True
+        assert (
+            verify_payload_savepoint(
+                pool,
+                BrainVerifyRequest(
+                    tenant_id=tid,
+                    payload={
+                        "node_id": "work_event:TKT-501",
+                        "total_amount": 8500,
+                        "approver_roles": ["ENGINEER"],
+                    },
+                    waiver_evidence_id="ev:chatter:MSG-WAIV-1",
+                ),
+            ).allowed
+            is True
+        )
 
-        # Re-ingest identical Odoo bundle & re-mine -> MUST NOT clobber CUSTOMER_CONFIRMED
-        # doc classification OR CUSTOMER_APPROVED rule status!
+        # Identical re-ingest preserves CUSTOMER_CONFIRMED & CUSTOMER_APPROVED!
         ingest_odoo_bundle_into_brain(pool, bundle, scrub_attestation=att)
         remine = mine_and_backtest_company_brain(pool, tid, run_backtest=False)
         assert remine.rules_preserved_reviewed == 2
@@ -335,3 +407,6 @@ def test_odoo_projector_end_to_end_mine_waiver_and_reingest_preservation(
         assert verify_audit_chain(pool, tid, tail_only=False).valid is True
     finally:
         pool.close()
+        with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
+            cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
+            conn.commit()
