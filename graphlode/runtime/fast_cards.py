@@ -251,30 +251,18 @@ class FastCardService:
 
                     cur.execute(
                         """
-                        SELECT * FROM graphlode.exec_cypher(
-                            'MATCH (w:WorkEvent {event_id: $ev_id}) '
-                            'OPTIONAL MATCH (w)-[:AFFECTS_CI]->(ci:CIAsset) '
-                            'WITH w, ci '
-                            'OPTIONAL MATCH (rb:Runbook)-[:AFFECTS_CI]->(ci) '
-                            'WITH w, ci, rb '
-                            'OPTIONAL MATCH (a:Agreement)-[:GOVERNS]->(w) '
-                            'RETURN {ci_ref: ci.ci_ref, runbook_uid: rb.entity_uid, '
-                            'agreement_id: a.agreement_id}',
-                            %s::ag_catalog.agtype
-                        );
+                        SELECT ci_ref, runbook_uid, agreement_id
+                          FROM graphlode.age_fetch_work_event_ci_context(%s);
                         """,
-                        (json.dumps({"ev_id": str(ev_id)}),),
+                        (ev_id,),
                     )
                     affected_ci_refs = list(ci_asset_refs)
                     seen_cis = set(affected_ci_refs)
                     graph_runbook_uids: set[UUID] = set()
-                    for grow in cur.fetchall():
-                        gmap = _parse_agtype_map(grow[0])
-                        g_ci = gmap.get("ci_ref")
+                    for g_ci, g_rb, _g_agr in cur.fetchall():
                         if isinstance(g_ci, str) and g_ci and g_ci not in seen_cis:
                             seen_cis.add(g_ci)
                             affected_ci_refs.append(g_ci)
-                        g_rb = gmap.get("runbook_uid")
                         if isinstance(g_rb, str) and g_rb:
                             with contextlib.suppress(ValueError):
                                 graph_runbook_uids.add(UUID(g_rb))
@@ -295,10 +283,14 @@ class FastCardService:
                                AND tx_superseded_at IS NULL
                                AND %s::timestamptz <@ valid_window
                                AND embedding IS NOT NULL
+                               AND COALESCE(
+                                   canonical_payload->>'embedding_model',
+                                   'blake2b-hash-v1'
+                               ) = %s
                              ORDER BY embedding <=> %s::extensions.vector(1024) ASC
                              LIMIT 10;
                             """,
-                            (vec_lit, tid, service_ts, vec_lit),
+                            (vec_lit, tid, service_ts, self._embedder.model_id, vec_lit),
                         )
                         for r in cur.fetchall():
                             rb_uid = r[0] if isinstance(r[0], UUID) else UUID(str(r[0]))

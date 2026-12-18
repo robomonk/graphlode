@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
+# Isolate Compose verification project so running verify_sbom.sh NEVER touches live stacks (C-B02).
+export COMPOSE_PROJECT_NAME="graphlode-sbom-verify-$$"
+
 mkdir -p artifacts/sbom
 
 echo "[1/5] Checking pyproject.toml top-level ==-pinned runtime dependency count (<25)..."
@@ -26,26 +29,31 @@ for dep in deps:
             raise SystemExit(f"FAIL: prohibited runtime dependency {dep}")
 PY
 
-echo "[2/5] Verifying zero C/LLVM compiler and zero git binaries in runtime container images..."
+echo "[2/5] Verifying zero C/LLVM compiler, zero git binaries, and non-root UID 10001 in runtime images..."
 for img in graphlode-db:latest graphlode-app:latest; do
     docker image inspect "${img}" >/dev/null
     docker run --rm --entrypoint /bin/sh "${img}" -c '
-        for bin in gcc g++ clang make bison flex; do
+        for bin in gcc g++ clang cc ld make bison flex; do
             if command -v "${bin}" >/dev/null 2>&1; then
-                echo "FAIL: compiler ${bin} found in image" >&2
+                echo "FAIL: compiler/linker ${bin} found in image" >&2
                 exit 1
             fi
         done
     '
-    echo "  OK: ${img} contains zero compiler toolchains."
+    echo "  OK: ${img} contains zero compiler/linker toolchains."
 done
 docker run --rm --entrypoint /bin/sh graphlode-app:latest -c '
     if command -v git >/dev/null 2>&1; then
         echo "FAIL: disallowed GPL git binary found in graphlode-app:latest" >&2
         exit 1
     fi
+    uid="$(id -u)"
+    if [ "${uid}" != "10001" ]; then
+        echo "FAIL: graphlode-app:latest runs as uid=${uid}, expected 10001" >&2
+        exit 1
+    fi
 '
-echo "  OK: graphlode-app:latest contains zero git binaries."
+echo "  OK: graphlode-app:latest contains zero git binaries and executes as UID 10001."
 
 run_syft() {
     local image="$1"
@@ -60,9 +68,15 @@ run_syft() {
 
 run_trivy() {
     local image="$1"
+    local advisory_out="$2"
     if command -v trivy >/dev/null 2>&1; then
+        trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --format json -o "${advisory_out}" "${image}" || true
         trivy image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 "${image}"
     else
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "${ROOT_DIR}/artifacts/trivy-cache:/root/.cache/" \
+            -v "${ROOT_DIR}/artifacts/sbom:/out" \
+            aquasec/trivy:0.61.0 image --quiet --scanners vuln --severity HIGH,CRITICAL --format json -o "/out/$(basename "${advisory_out}")" "${image}" || true
         docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
             -v "${ROOT_DIR}/artifacts/trivy-cache:/root/.cache/" \
             aquasec/trivy:0.61.0 image --quiet --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 "${image}"
@@ -80,52 +94,113 @@ run_trivy_fs_secrets() {
     fi
 }
 
-echo "[3/5] Generating SPDX SBOMs via syft and auditing Python/application licenses..."
+echo "[3/5] Generating SPDX SBOMs via syft and enforcing strict permissive Python license allowlist..."
+PY_META_LICENSES="$(docker run --rm --network none --entrypoint python graphlode-app:latest -c '
+import importlib.metadata as md, json
+out = {}
+for dist in md.distributions():
+    name = (dist.metadata["Name"] or "").lower().replace("_", "-")
+    expr = (dist.metadata.get("License-Expression") or dist.metadata.get("License") or "").strip()
+    classifiers = [c for c in (dist.metadata.get_all("Classifier") or []) if c.startswith("License ::")]
+    out[name] = {"expr": expr, "classifiers": classifiers}
+print(json.dumps(out))
+')"
 for tag in db app; do
     img="graphlode-${tag}:latest"
     sbom_path="artifacts/sbom/graphlode-${tag}.spdx.json"
     run_syft "${img}" "${sbom_path}"
-    python3 - "${sbom_path}" "${img}" <<'PY'
+    python3 - "${sbom_path}" "${img}" "${PY_META_LICENSES}" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
 sbom = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 image_name = sys.argv[2]
+py_meta = json.loads(sys.argv[3]) if sys.argv[2] == "graphlode-app:latest" else {}
 packages = sbom.get("packages", [])
 
-ALLOWLISTED_PYTHON_LGPL = {"psycopg", "psycopg-binary", "psycopg-c"}
-BANNED_SUBSTRINGS = ("AGPL", "SSPL", "SUSTAINABLE")
+# Approved ESC-03 narrow carve-out for PostgreSQL dynamic client driver (`psycopg*` LGPL-3.0-only)
+ALLOWLISTED_PYTHON_LGPL = {"psycopg", "psycopg-binary", "psycopg-c", "psycopg-pool"}
+ALLOWED_PERMISSIVE_TOKENS = {
+    "MIT",
+    "APACHE-2.0",
+    "BSD-2-CLAUSE",
+    "BSD-3-CLAUSE",
+    "ISC",
+    "PSF-2.0",
+    "POSTGRESQL",
+    "0BSD",
+    "UNLICENSE",
+    "CC0-1.0",
+    "ZLIB",
+    "MPL-2.0",
+}
+ALLOWED_CLASSIFIER_MAP = {
+    "License :: OSI Approved :: BSD License": "BSD-3-CLAUSE",
+    "License :: OSI Approved :: MIT License": "MIT",
+    "License :: OSI Approved :: Apache Software License": "APACHE-2.0",
+    "License :: OSI Approved :: Python Software Foundation License": "PSF-2.0",
+    "License :: OSI Approved :: ISC License (ISCL)": "ISC",
+}
+BANNED_NAMES = ("odoo", "n8n", "neo4j", "falkordb", "sqlalchemy", "alembic")
+BANNED_LICENSE_SUBSTRINGS = ("AGPL", "SSPL", "SUSTAINABLE")
 
 python_pkgs = []
 for pkg in packages:
-    name = pkg.get("name", "")
-    lic = (pkg.get("licenseDeclared") or pkg.get("licenseConcluded") or "NOASSERTION").upper()
+    name = str(pkg.get("name", ""))
+    low_name = name.lower().replace("_", "-")
+    lic = str(pkg.get("licenseDeclared") or pkg.get("licenseConcluded") or "NOASSERTION").strip().upper()
     refs = json.dumps(pkg.get("externalRefs", []))
     is_python = "purl" in refs and "pkg:pypi/" in refs
-    if name.lower().startswith("odoo"):
-        raise SystemExit(f"FAIL [{image_name}]: prohibited Odoo package {name} detected in SBOM")
-    for bad in BANNED_SUBSTRINGS:
+    for banned in BANNED_NAMES:
+        if low_name == banned or low_name.startswith(banned + "-") or low_name.startswith(banned + "_"):
+            raise SystemExit(f"FAIL [{image_name}]: prohibited package {name} detected in SBOM")
+    for bad in BANNED_LICENSE_SUBSTRINGS:
         if bad in lic:
             raise SystemExit(f"FAIL [{image_name}]: prohibited license {lic} on package {name}")
     if is_python:
+        if lic in ("", "NOASSERTION", "NONE") and low_name in py_meta:
+            meta_info = py_meta[low_name]
+            meta_expr = str(meta_info.get("expr") or "").strip().upper()
+            if meta_expr and meta_expr not in ("UNKNOWN", "NONE"):
+                lic = meta_expr
+            else:
+                mapped = [
+                    ALLOWED_CLASSIFIER_MAP[c]
+                    for c in meta_info.get("classifiers", [])
+                    if c in ALLOWED_CLASSIFIER_MAP
+                ]
+                if mapped:
+                    lic = " AND ".join(sorted(set(mapped)))
         python_pkgs.append((name, lic))
-        if "GPL" in lic and name.lower() not in ALLOWLISTED_PYTHON_LGPL:
+        if low_name in ALLOWLISTED_PYTHON_LGPL:
+            if "LGPL-3.0" not in lic:
+                raise SystemExit(f"FAIL [{image_name}]: unexpected license {lic} on allowlisted psycopg package {name}")
+            continue
+        if lic in ("", "NOASSERTION", "NONE"):
+            raise SystemExit(f"FAIL [{image_name}]: Python package {name} has undeclared/NOASSERTION license")
+        if "GPL" in lic:
             raise SystemExit(f"FAIL [{image_name}]: prohibited copyleft Python package {name} ({lic})")
+        tokens = [t for t in re.split(r"[\s()]+", lic) if t and t not in ("AND", "OR", "WITH")]
+        if not tokens or any(tok not in ALLOWED_PERMISSIVE_TOKENS for tok in tokens):
+            raise SystemExit(f"FAIL [{image_name}]: non-allowlisted Python license expression {lic!r} on {name}")
 
-print(f"  OK [{image_name}]: {len(packages)} total SPDX entries, Python runtime packages={python_pkgs}")
+print(f"  OK [{image_name}]: {len(packages)} total SPDX entries, {len(python_pkgs)} Python packages verified.")
 PY
 done
 
-echo "[4/5] Running trivy HIGH/CRITICAL unfixed CVE and filesystem secret gates..."
-for img in graphlode-db:latest graphlode-app:latest; do
-    run_trivy "${img}"
-    echo "  OK: ${img} passed trivy HIGH/CRITICAL gate."
+echo "[4/5] Running trivy fixable HIGH/CRITICAL CVE gate (plus full unfixed advisory report) and secret scan..."
+for tag in db app; do
+    img="graphlode-${tag}:latest"
+    adv_out="artifacts/sbom/trivy-${tag}-all-high-crit.json"
+    run_trivy "${img}" "${adv_out}"
+    echo "  OK: ${img} passed fixable HIGH/CRITICAL CVE gate (full report written to ${adv_out})."
 done
 run_trivy_fs_secrets
 echo "  OK: repository passed trivy secret scan (0 findings)."
 
-echo "[5/5] Verifying fail-closed startup, Compose archive-pov (NetworkMode=='none' + UDS) & private-vlan (Internal==true + HTTP 401/404)..."
+echo "[5/5] Verifying fail-closed startup, Compose archive-pov (NetworkMode=='none' + UDS) & private-vlan (Internal==true + worker-vlan + 401/404)..."
 EPHEMERAL_ENV="$(mktemp "${ROOT_DIR}/artifacts/sbom/ephemeral-compose-XXXXXX.env")"
 chmod 0600 "${EPHEMERAL_ENV}"
 python3 - "${EPHEMERAL_ENV}" <<'PY'
@@ -135,9 +210,9 @@ from pathlib import Path
 
 env_path = Path(sys.argv[1])
 lines = [
-    f"POSTGRES_PASSWORD={secrets.token_hex(32)}",
-    f"GRAPHLODE_APP_PASSWORD={secrets.token_hex(32)}",
-    f"GRAPHLODE_CONTROL_PASSWORD={secrets.token_hex(32)}",
+    f"POSTGRES_PASSWORD=m@:{secrets.token_hex(24)}",
+    f"GRAPHLODE_APP_PASSWORD=a@:/?%#{secrets.token_hex(24)}",
+    f"GRAPHLODE_CONTROL_PASSWORD=c@:{secrets.token_hex(24)}",
     f"GRAPHLODE_INTERNAL_RPC_TOKEN={secrets.token_hex(32)}",
 ]
 env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -148,9 +223,6 @@ cleanup_compose() {
         docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov down -v --remove-orphans >/dev/null 2>&1 || true
         docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan down -v --remove-orphans >/dev/null 2>&1 || true
         rm -f "${EPHEMERAL_ENV}" >/dev/null 2>&1 || true
-    else
-        docker compose --profile archive-pov down -v --remove-orphans >/dev/null 2>&1 || true
-        docker compose --profile private-vlan down -v --remove-orphans >/dev/null 2>&1 || true
     fi
 }
 trap cleanup_compose EXIT
@@ -165,13 +237,12 @@ fi
 if docker run --rm --network none \
     -e GRAPHLODE_APP_DSN="postgresql://graphlode_app:$(openssl rand -hex 16)@db-vlan:5432/graphlode" \
     -e GRAPHLODE_INTERNAL_RPC_TOKEN="" \
-    graphlode-app:latest python -m graphlode.sandbox.api --host 127.0.0.1 --port 8000 >/dev/null 2>&1; then
+    graphlode-app:latest graphlode-api --host 127.0.0.1 --port 8000 >/dev/null 2>&1; then
     echo "FAIL: graphlode-app:latest booted in TCP mode with empty GRAPHLODE_INTERNAL_RPC_TOKEN" >&2
     exit 1
 fi
 echo "  OK: empty POSTGRES_PASSWORD and empty GRAPHLODE_INTERNAL_RPC_TOKEN fail closed at container startup."
 
-mkdir -p sql/migrations
 docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov up -d --wait sandbox-archive
 for svc in db-archive sandbox-archive; do
     CID="$(docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov ps -q "${svc}")"
@@ -184,17 +255,18 @@ done
 ARC_SBX_CID="$(docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov ps -q sandbox-archive)"
 ARC_RO="$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "${ARC_SBX_CID}")"
 ARC_CAP="$(docker inspect -f '{{json .HostConfig.CapDrop}}' "${ARC_SBX_CID}")"
-if [[ "${ARC_RO}" != "true" || "${ARC_CAP}" != '["ALL"]' ]]; then
-    echo "FAIL: sandbox-archive ReadonlyRootfs=${ARC_RO} CapDrop=${ARC_CAP}" >&2
+ARC_SEC="$(docker inspect -f '{{json .HostConfig.SecurityOpt}}' "${ARC_SBX_CID}")"
+if [[ "${ARC_RO}" != "true" || "${ARC_CAP}" != '["ALL"]' || "${ARC_SEC}" != *"no-new-privileges:true"* ]]; then
+    echo "FAIL: sandbox-archive ReadonlyRootfs=${ARC_RO} CapDrop=${ARC_CAP} SecurityOpt=${ARC_SEC}" >&2
     exit 1
 fi
 docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov exec -T sandbox-archive \
-    python -m graphlode.sandbox.api --check-health --uds /var/lib/graphlode/sandbox.sock
-echo "  OK: archive-pov verified under NetworkMode=='none', ReadonlyRootfs==true, CapDrop==['ALL'], and UDS health."
+    graphlode-api --check-health --uds /var/lib/graphlode/sandbox.sock
+echo "  OK: archive-pov verified under NetworkMode=='none', ReadonlyRootfs==true, CapDrop==['ALL'], NoNewPrivileges, and UDS health."
 docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov down -v >/dev/null 2>&1
 
-docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan up -d --wait sandbox-vlan
-for svc in db-vlan sandbox-vlan; do
+docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan up -d --wait sandbox-vlan worker-vlan
+for svc in db-vlan sandbox-vlan worker-vlan; do
     VLAN_CID="$(docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan ps -q "${svc}")"
     VLAN_PORTS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "${VLAN_CID}")"
     VLAN_NET_ID="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}}{{end}}' "${VLAN_CID}")"
@@ -209,13 +281,23 @@ for svc in db-vlan sandbox-vlan; do
         exit 1
     fi
 done
-VLAN_SBX_CID="$(docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan ps -q sandbox-vlan)"
-VLAN_RO="$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "${VLAN_SBX_CID}")"
-VLAN_CAP="$(docker inspect -f '{{json .HostConfig.CapDrop}}' "${VLAN_SBX_CID}")"
-if [[ "${VLAN_RO}" != "true" || "${VLAN_CAP}" != '["ALL"]' ]]; then
-    echo "FAIL: sandbox-vlan ReadonlyRootfs=${VLAN_RO} CapDrop=${VLAN_CAP}" >&2
-    exit 1
-fi
+for svc in sandbox-vlan worker-vlan; do
+    CID="$(docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan ps -q "${svc}")"
+    V_RO="$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "${CID}")"
+    V_CAP="$(docker inspect -f '{{json .HostConfig.CapDrop}}' "${CID}")"
+    V_SEC="$(docker inspect -f '{{json .HostConfig.SecurityOpt}}' "${CID}")"
+    if [[ "${V_RO}" != "true" || "${V_CAP}" != '["ALL"]' || "${V_SEC}" != *"no-new-privileges:true"* ]]; then
+        echo "FAIL: ${svc} ReadonlyRootfs=${V_RO} CapDrop=${V_CAP} SecurityOpt=${V_SEC}" >&2
+        exit 1
+    fi
+done
+# Verify schema_migrations >= 14 and schema_functions >= 6 inside private-vlan DB
+docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
+    sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM graphlode.schema_migrations;"' \
+    | awk '{ if ($1+0 < 14) exit 1; }'
+docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
+    sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM graphlode_ops.schema_functions;"' \
+    | awk '{ if ($1+0 < 6) exit 1; }'
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T sandbox-vlan \
     python -c '
 import urllib.error, urllib.request
@@ -234,7 +316,7 @@ for url, expected in (
     assert code == expected, f"URL {url} returned {code}, expected {expected}"
 '
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T sandbox-vlan \
-    python -m graphlode.sandbox.api --check-health --url http://127.0.0.1:8000/rpc/v1/sandbox/health
-echo "  OK: private-vlan verified under Internal==true, 0 host ports, ReadonlyRootfs==true, CapDrop==['ALL'], 404 /docs, 401 unauth, and authenticated HTTP health."
+    graphlode-api --check-health --url http://127.0.0.1:8000/rpc/v1/sandbox/health
+echo "  OK: private-vlan verified under Internal==true, 0 host ports, worker-vlan isolation, ReadonlyRootfs==true, CapDrop==['ALL'], schema_migrations>=14, 404 /docs, 401 unauth, and authenticated HTTP health."
 
 echo "ALL SBOM, TOOLCHAIN, CVE, SECRET, FAIL-CLOSED AUTH, AND NETWORK PROFILE GATES PASSED."

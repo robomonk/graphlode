@@ -1,6 +1,6 @@
 # Module 07: `v0.1.2` Immediate-Constraint Volatility & HTML Chatter Scrubber Hotfix
 
-*   **Status**: Approved
+*   **Status**: Approved (Historical `v0.1.2` hotfix — superseded by `sql/functions/` in Spec `10`)
 *   **Date**: 2026-12-10
 *   **Authors**: rsabawi
 *   **Related Components**: `sql/migrations/0011_immediate_trigger_volatility.sql`, `graphlode/sandbox/engine.py`, `scripts/graphlode_scrub.py`, `scripts/backup_restore_verify.sh`, `graphlode/__init__.py`, `graphlode/sandbox/api.py`, `pyproject.toml`, `tests/`

@@ -2,7 +2,10 @@ x-db-common: &db-common
   build:
     context: .
     dockerfile: docker/db/Dockerfile
-  image: graphlode-db:latest
+  image: graphlode-db:${GRAPHLODE_VERSION:-latest}
+  restart: unless-stopped
+  shm_size: 512m
+  stop_grace_period: 30s
   cap_drop:
     - ALL
   cap_add:
@@ -18,20 +21,23 @@ x-db-common: &db-common
   environment:
     POSTGRES_USER: ${POSTGRES_USER:-graphlode_migrator}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    POSTGRES_PASSWORD_FILE: ${POSTGRES_PASSWORD_FILE:-}
     POSTGRES_DB: ${POSTGRES_DB:-graphlode}
   healthcheck:
     test:
       - CMD-SHELL
-      - PGPASSWORD="$${POSTGRES_PASSWORD}" pg_isready -h /var/run/postgresql -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      - pg_isready -h /var/run/postgresql -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
     interval: 2s
     timeout: 3s
+    start_period: 10s
     retries: 20
 
 x-app-hardened-common: &app-hardened-common
   build:
     context: .
     dockerfile: docker/app/Dockerfile
-  image: graphlode-app:latest
+  image: graphlode-app:${GRAPHLODE_VERSION:-latest}
+  stop_grace_period: 20s
   cap_drop:
     - ALL
   security_opt:
@@ -50,25 +56,35 @@ services:
     network_mode: "none"
     volumes:
       - graphlode_pgdata_archive:/var/lib/postgresql/data
+      - graphlode_tls_archive:/var/lib/postgresql/tls
       - graphlode_pgsock:/var/run/postgresql
 
   migrator-archive:
     <<: *app-hardened-common
+    restart: "no"
     profiles: ["archive-pov"]
     network_mode: "none"
     depends_on:
       db-archive:
         condition: service_healthy
     environment:
-      GRAPHLODE_MIGRATOR_DSN: postgresql://${POSTGRES_USER:-graphlode_migrator}:${POSTGRES_PASSWORD:-}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
+      GRAPHLODE_MIGRATOR_DSN: ${GRAPHLODE_MIGRATOR_DSN:-}
+      GRAPHLODE_MIGRATOR_DSN_FILE: ${GRAPHLODE_MIGRATOR_DSN_FILE:-}
+      GRAPHLODE_PG_HOST: /var/run/postgresql
+      POSTGRES_USER: ${POSTGRES_USER:-graphlode_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD_FILE: ${POSTGRES_PASSWORD_FILE:-}
+      POSTGRES_DB: ${POSTGRES_DB:-graphlode}
       GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-}
+      GRAPHLODE_APP_PASSWORD_FILE: ${GRAPHLODE_APP_PASSWORD_FILE:-}
       GRAPHLODE_CONTROL_PASSWORD: ${GRAPHLODE_CONTROL_PASSWORD:-}
+      GRAPHLODE_CONTROL_PASSWORD_FILE: ${GRAPHLODE_CONTROL_PASSWORD_FILE:-}
     volumes:
       - graphlode_pgsock:/var/run/postgresql
-      - ./sql/migrations:/app/sql/migrations:ro
 
   sandbox-archive:
     <<: *app-hardened-common
+    restart: unless-stopped
     profiles: ["archive-pov"]
     network_mode: "none"
     depends_on:
@@ -77,11 +93,28 @@ services:
       migrator-archive:
         condition: service_completed_successfully
     environment:
-      GRAPHLODE_APP_DSN: postgresql://graphlode_app:${GRAPHLODE_APP_PASSWORD:-}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
-      GRAPHLODE_CONTROL_DSN: postgresql://graphlode_control:${GRAPHLODE_CONTROL_PASSWORD:-}@/${POSTGRES_DB:-graphlode}?host=/var/run/postgresql
+      GRAPHLODE_APP_DSN: ${GRAPHLODE_APP_DSN:-}
+      GRAPHLODE_APP_DSN_FILE: ${GRAPHLODE_APP_DSN_FILE:-}
+      GRAPHLODE_CONTROL_DSN: ${GRAPHLODE_CONTROL_DSN:-}
+      GRAPHLODE_CONTROL_DSN_FILE: ${GRAPHLODE_CONTROL_DSN_FILE:-}
+      GRAPHLODE_PG_HOST: /var/run/postgresql
+      POSTGRES_DB: ${POSTGRES_DB:-graphlode}
+      GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-}
+      GRAPHLODE_APP_PASSWORD_FILE: ${GRAPHLODE_APP_PASSWORD_FILE:-}
+      GRAPHLODE_CONTROL_PASSWORD: ${GRAPHLODE_CONTROL_PASSWORD:-}
+      GRAPHLODE_CONTROL_PASSWORD_FILE: ${GRAPHLODE_CONTROL_PASSWORD_FILE:-}
       GRAPHLODE_RUNTIME_DIR: /var/lib/graphlode
       GRAPHLODE_OUTBOX_GRACE_SECONDS: ${GRAPHLODE_OUTBOX_GRACE_SECONDS:-60}
       GRAPHLODE_INTERNAL_RPC_TOKEN: ${GRAPHLODE_INTERNAL_RPC_TOKEN:-}
+      GRAPHLODE_INTERNAL_RPC_TOKEN_FILE: ${GRAPHLODE_INTERNAL_RPC_TOKEN_FILE:-}
+      GRAPHLODE_WORKBENCH_OPERATORS_JSON: ${GRAPHLODE_WORKBENCH_OPERATORS_JSON:-}
+      GRAPHLODE_WORKBENCH_OPERATORS_JSON_FILE: ${GRAPHLODE_WORKBENCH_OPERATORS_JSON_FILE:-}
+      GRAPHLODE_WORKBENCH_ADMIN_USERNAME: ${GRAPHLODE_WORKBENCH_ADMIN_USERNAME:-sdm_admin}
+      GRAPHLODE_WORKBENCH_ADMIN_PASSWORD: ${GRAPHLODE_WORKBENCH_ADMIN_PASSWORD:-}
+      GRAPHLODE_WORKBENCH_ADMIN_PASSWORD_FILE: ${GRAPHLODE_WORKBENCH_ADMIN_PASSWORD_FILE:-}
+      GRAPHLODE_WORKBENCH_DISABLE_RPC_TOKEN_LOGIN: ${GRAPHLODE_WORKBENCH_DISABLE_RPC_TOKEN_LOGIN:-0}
+      GRAPHLODE_WORKBENCH_SESSION_SECRET: ${GRAPHLODE_WORKBENCH_SESSION_SECRET:-}
+      GRAPHLODE_WORKBENCH_SESSION_SECRET_FILE: ${GRAPHLODE_WORKBENCH_SESSION_SECRET_FILE:-}
       GRAPHLODE_WB_SESSION_TTL_SECONDS: ${GRAPHLODE_WB_SESSION_TTL_SECONDS:-3600}
       GRAPHLODE_TRUST_X_FORWARDED_PROTO: ${GRAPHLODE_TRUST_X_FORWARDED_PROTO:-0}
       GRAPHLODE_MAX_UNDO_WINDOW_SECONDS: ${GRAPHLODE_MAX_UNDO_WINDOW_SECONDS:-}
@@ -89,21 +122,21 @@ services:
     volumes:
       - graphlode_pgsock:/var/run/postgresql
       - graphlode_runtime_archive:/var/lib/graphlode
-    command: ["python", "-m", "graphlode.sandbox.api", "--uds", "/var/lib/graphlode/sandbox.sock"]
+    command: ["graphlode-api", "--uds", "/var/lib/graphlode/sandbox.sock"]
     healthcheck:
       test:
         - CMD
-        - python
-        - -m
-        - graphlode.sandbox.api
+        - graphlode-api
         - --check-health
         - --uds
         - /var/lib/graphlode/sandbox.sock
       interval: 2s
       timeout: 3s
+      start_period: 10s
       retries: 20
 
   # Profile B: private-vlan (internal: true bridge — zero 0.0.0.0/0 internet route, zero host port bindings)
+  # For LAN TLS ingress & External-Odoo/vLLM egress allowlist, layer docker-compose.private-vlan.override.yml.example
   db-vlan:
     <<: *db-common
     profiles: ["private-vlan"]
@@ -111,9 +144,19 @@ services:
       - graphlode_internal
     volumes:
       - graphlode_pgdata_vlan:/var/lib/postgresql/data
+      - graphlode_tls_vlan:/var/lib/postgresql/tls
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -p 5432 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 2s
+      timeout: 3s
+      start_period: 10s
+      retries: 20
 
   migrator-vlan:
     <<: *app-hardened-common
+    restart: "no"
     profiles: ["private-vlan"]
     depends_on:
       db-vlan:
@@ -121,14 +164,25 @@ services:
     networks:
       - graphlode_internal
     environment:
-      GRAPHLODE_MIGRATOR_DSN: postgresql://${POSTGRES_USER:-graphlode_migrator}:${POSTGRES_PASSWORD:-}@db-vlan:5432/${POSTGRES_DB:-graphlode}?sslmode=require
+      GRAPHLODE_MIGRATOR_DSN: ${GRAPHLODE_MIGRATOR_DSN:-}
+      GRAPHLODE_MIGRATOR_DSN_FILE: ${GRAPHLODE_MIGRATOR_DSN_FILE:-}
+      GRAPHLODE_PG_HOST: db-vlan
+      GRAPHLODE_PG_PORT: "5432"
+      GRAPHLODE_PG_SSLMODE: ${GRAPHLODE_PG_SSLMODE:-require}
+      GRAPHLODE_PG_SSLROOTCERT: ${GRAPHLODE_PG_SSLROOTCERT:-}
+      POSTGRES_USER: ${POSTGRES_USER:-graphlode_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD_FILE: ${POSTGRES_PASSWORD_FILE:-}
+      POSTGRES_DB: ${POSTGRES_DB:-graphlode}
       GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-}
+      GRAPHLODE_APP_PASSWORD_FILE: ${GRAPHLODE_APP_PASSWORD_FILE:-}
       GRAPHLODE_CONTROL_PASSWORD: ${GRAPHLODE_CONTROL_PASSWORD:-}
-    volumes:
-      - ./sql/migrations:/app/sql/migrations:ro
+      GRAPHLODE_CONTROL_PASSWORD_FILE: ${GRAPHLODE_CONTROL_PASSWORD_FILE:-}
 
+  # Web/API service holds strictly graphlode_app (NO GRAPHLODE_CONTROL_DSN/PASSWORD — TRIZ-06 privilege split)
   sandbox-vlan:
     <<: *app-hardened-common
+    restart: unless-stopped
     profiles: ["private-vlan"]
     depends_on:
       db-vlan:
@@ -138,11 +192,27 @@ services:
     networks:
       - graphlode_internal
     environment:
-      GRAPHLODE_APP_DSN: postgresql://graphlode_app:${GRAPHLODE_APP_PASSWORD:-}@db-vlan:5432/${POSTGRES_DB:-graphlode}?sslmode=require
-      GRAPHLODE_CONTROL_DSN: postgresql://graphlode_control:${GRAPHLODE_CONTROL_PASSWORD:-}@db-vlan:5432/${POSTGRES_DB:-graphlode}?sslmode=require
+      GRAPHLODE_APP_DSN: ${GRAPHLODE_APP_DSN:-}
+      GRAPHLODE_APP_DSN_FILE: ${GRAPHLODE_APP_DSN_FILE:-}
+      GRAPHLODE_PG_HOST: db-vlan
+      GRAPHLODE_PG_PORT: "5432"
+      GRAPHLODE_PG_SSLMODE: ${GRAPHLODE_PG_SSLMODE:-require}
+      GRAPHLODE_PG_SSLROOTCERT: ${GRAPHLODE_PG_SSLROOTCERT:-}
+      POSTGRES_DB: ${POSTGRES_DB:-graphlode}
+      GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-}
+      GRAPHLODE_APP_PASSWORD_FILE: ${GRAPHLODE_APP_PASSWORD_FILE:-}
       GRAPHLODE_RUNTIME_DIR: /var/lib/graphlode
       GRAPHLODE_OUTBOX_GRACE_SECONDS: ${GRAPHLODE_OUTBOX_GRACE_SECONDS:-60}
       GRAPHLODE_INTERNAL_RPC_TOKEN: ${GRAPHLODE_INTERNAL_RPC_TOKEN:-}
+      GRAPHLODE_INTERNAL_RPC_TOKEN_FILE: ${GRAPHLODE_INTERNAL_RPC_TOKEN_FILE:-}
+      GRAPHLODE_WORKBENCH_OPERATORS_JSON: ${GRAPHLODE_WORKBENCH_OPERATORS_JSON:-}
+      GRAPHLODE_WORKBENCH_OPERATORS_JSON_FILE: ${GRAPHLODE_WORKBENCH_OPERATORS_JSON_FILE:-}
+      GRAPHLODE_WORKBENCH_ADMIN_USERNAME: ${GRAPHLODE_WORKBENCH_ADMIN_USERNAME:-sdm_admin}
+      GRAPHLODE_WORKBENCH_ADMIN_PASSWORD: ${GRAPHLODE_WORKBENCH_ADMIN_PASSWORD:-}
+      GRAPHLODE_WORKBENCH_ADMIN_PASSWORD_FILE: ${GRAPHLODE_WORKBENCH_ADMIN_PASSWORD_FILE:-}
+      GRAPHLODE_WORKBENCH_DISABLE_RPC_TOKEN_LOGIN: ${GRAPHLODE_WORKBENCH_DISABLE_RPC_TOKEN_LOGIN:-0}
+      GRAPHLODE_WORKBENCH_SESSION_SECRET: ${GRAPHLODE_WORKBENCH_SESSION_SECRET:-}
+      GRAPHLODE_WORKBENCH_SESSION_SECRET_FILE: ${GRAPHLODE_WORKBENCH_SESSION_SECRET_FILE:-}
       GRAPHLODE_WB_SESSION_TTL_SECONDS: ${GRAPHLODE_WB_SESSION_TTL_SECONDS:-3600}
       GRAPHLODE_TRUST_X_FORWARDED_PROTO: ${GRAPHLODE_TRUST_X_FORWARDED_PROTO:-0}
       GRAPHLODE_MAX_UNDO_WINDOW_SECONDS: ${GRAPHLODE_MAX_UNDO_WINDOW_SECONDS:-}
@@ -153,29 +223,71 @@ services:
       GRAPHLODE_ODOO_DB: ${GRAPHLODE_ODOO_DB:-}
       GRAPHLODE_ODOO_UID: ${GRAPHLODE_ODOO_UID:-}
       GRAPHLODE_ODOO_API_KEY: ${GRAPHLODE_ODOO_API_KEY:-}
+      GRAPHLODE_ODOO_API_KEY_FILE: ${GRAPHLODE_ODOO_API_KEY_FILE:-}
       GRAPHLODE_ODOO_CA_BUNDLE: ${GRAPHLODE_ODOO_CA_BUNDLE:-}
       GRAPHLODE_VLLM_ALLOWED_ORIGINS: ${GRAPHLODE_VLLM_ALLOWED_ORIGINS:-}
       GRAPHLODE_VLLM_BASE_URL: ${GRAPHLODE_VLLM_BASE_URL:-}
       GRAPHLODE_VLLM_UDS: ${GRAPHLODE_VLLM_UDS:-}
       GRAPHLODE_VLLM_API_KEY: ${GRAPHLODE_VLLM_API_KEY:-}
+      GRAPHLODE_VLLM_API_KEY_FILE: ${GRAPHLODE_VLLM_API_KEY_FILE:-}
       GRAPHLODE_VLLM_CHAT_MODEL: ${GRAPHLODE_VLLM_CHAT_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}
       GRAPHLODE_VLLM_EMBED_MODEL: ${GRAPHLODE_VLLM_EMBED_MODEL:-bge-m3}
       GRAPHLODE_VLLM_CA_BUNDLE: ${GRAPHLODE_VLLM_CA_BUNDLE:-}
     volumes:
       - graphlode_runtime_vlan:/var/lib/graphlode
-    command: ["python", "-m", "graphlode.sandbox.api", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["graphlode-api", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
       test:
         - CMD
-        - python
-        - -m
-        - graphlode.sandbox.api
+        - graphlode-api
         - --check-health
         - --url
         - http://127.0.0.1:8000/rpc/v1/sandbox/health
       interval: 2s
       timeout: 3s
+      start_period: 10s
       retries: 20
+
+  # Background worker service (TRIZ-06): drains outbox_queue & holds GRAPHLODE_CONTROL_DSN for offboard CLI
+  worker-vlan:
+    <<: *app-hardened-common
+    restart: unless-stopped
+    profiles: ["private-vlan"]
+    depends_on:
+      db-vlan:
+        condition: service_healthy
+      migrator-vlan:
+        condition: service_completed_successfully
+    networks:
+      - graphlode_internal
+    environment:
+      GRAPHLODE_APP_DSN: ${GRAPHLODE_APP_DSN:-}
+      GRAPHLODE_APP_DSN_FILE: ${GRAPHLODE_APP_DSN_FILE:-}
+      GRAPHLODE_CONTROL_DSN: ${GRAPHLODE_CONTROL_DSN:-}
+      GRAPHLODE_CONTROL_DSN_FILE: ${GRAPHLODE_CONTROL_DSN_FILE:-}
+      GRAPHLODE_PG_HOST: db-vlan
+      GRAPHLODE_PG_PORT: "5432"
+      GRAPHLODE_PG_SSLMODE: ${GRAPHLODE_PG_SSLMODE:-require}
+      GRAPHLODE_PG_SSLROOTCERT: ${GRAPHLODE_PG_SSLROOTCERT:-}
+      POSTGRES_DB: ${POSTGRES_DB:-graphlode}
+      GRAPHLODE_APP_PASSWORD: ${GRAPHLODE_APP_PASSWORD:-}
+      GRAPHLODE_APP_PASSWORD_FILE: ${GRAPHLODE_APP_PASSWORD_FILE:-}
+      GRAPHLODE_CONTROL_PASSWORD: ${GRAPHLODE_CONTROL_PASSWORD:-}
+      GRAPHLODE_CONTROL_PASSWORD_FILE: ${GRAPHLODE_CONTROL_PASSWORD_FILE:-}
+      GRAPHLODE_RUNTIME_DIR: /var/lib/graphlode
+      GRAPHLODE_WORKER_POLL_SECONDS: ${GRAPHLODE_WORKER_POLL_SECONDS:-5}
+      GRAPHLODE_WORKER_BATCH_LIMIT: ${GRAPHLODE_WORKER_BATCH_LIMIT:-25}
+      GRAPHLODE_ODOO_ALLOWED_ORIGINS: ${GRAPHLODE_ODOO_ALLOWED_ORIGINS:-}
+      GRAPHLODE_ODOO_BASE_URL: ${GRAPHLODE_ODOO_BASE_URL:-}
+      GRAPHLODE_ODOO_PROTOCOL: ${GRAPHLODE_ODOO_PROTOCOL:-json2}
+      GRAPHLODE_ODOO_DB: ${GRAPHLODE_ODOO_DB:-}
+      GRAPHLODE_ODOO_UID: ${GRAPHLODE_ODOO_UID:-}
+      GRAPHLODE_ODOO_API_KEY: ${GRAPHLODE_ODOO_API_KEY:-}
+      GRAPHLODE_ODOO_API_KEY_FILE: ${GRAPHLODE_ODOO_API_KEY_FILE:-}
+      GRAPHLODE_ODOO_CA_BUNDLE: ${GRAPHLODE_ODOO_CA_BUNDLE:-}
+    volumes:
+      - graphlode_runtime_vlan:/var/lib/graphlode
+    command: ["graphlode-worker"]
 
 networks:
   graphlode_internal:
@@ -185,6 +297,8 @@ networks:
 volumes:
   graphlode_pgdata_archive:
   graphlode_pgdata_vlan:
+  graphlode_tls_archive:
+  graphlode_tls_vlan:
   graphlode_pgsock:
   graphlode_runtime_archive:
   graphlode_runtime_vlan:

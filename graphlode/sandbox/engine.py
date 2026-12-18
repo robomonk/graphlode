@@ -1,10 +1,9 @@
-"""Zero-dependency LifoQueue connection pool and SAVEPOINT speculative dry-run engine."""
+"""Connection pool (psycopg_pool) and SAVEPOINT speculative dry-run engine."""
 
 from __future__ import annotations
 
 import json
-import queue
-import threading
+import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,9 +14,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import pq
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from graphlode.db.errors import (
     ConstraintDetail,
+    CypherInjectionError,
     EntitlementMismatchError,
     GraphlodeConstraintError,
     map_psycopg_error,
@@ -66,7 +67,7 @@ RETURNING entry_id, economic_value;
 
 
 class ConnectionCheckoutPool:
-    """Bounded thread-safe LifoQueue of pre-warmed psycopg3 graphlode_app connections."""
+    """Bounded thread-safe psycopg_pool wrapper with TCP keepalives and max_lifetime."""
 
     def __init__(
         self,
@@ -75,6 +76,8 @@ class ConnectionCheckoutPool:
         min_size: int = 2,
         max_size: int = 8,
         checkout_timeout_sec: float = 5.0,
+        max_lifetime_sec: float = 1800.0,
+        connect_timeout_sec: int = 5,
     ) -> None:
         if min_size < 0 or max_size < 1 or min_size > max_size:
             raise ValueError(
@@ -83,76 +86,78 @@ class ConnectionCheckoutPool:
         self._dsn = dsn
         self._max_size = max_size
         self._timeout = checkout_timeout_sec
-        self._pool: queue.LifoQueue[psycopg.Connection[Any]] = queue.LifoQueue(maxsize=max_size)
-        self._sem = threading.BoundedSemaphore(max_size)
         self._closed = False
-        self._lock = threading.Lock()
-
-        prewarmed: list[psycopg.Connection[Any]] = []
-        for _ in range(min_size):
-            self._sem.acquire()
-            prewarmed.append(psycopg.connect(self._dsn, autocommit=False))
-        for conn in prewarmed:
-            self._pool.put_nowait(conn)
-            self._sem.release()
+        conn_kwargs: dict[str, Any] = {
+            "autocommit": False,
+            "connect_timeout": max(1, int(connect_timeout_sec)),
+        }
+        # TCP keepalives only apply to TCP sockets (libpq ignores or warns on Unix sockets)
+        if "host=/" not in dsn:
+            conn_kwargs.update(
+                {
+                    "keepalives": 1,
+                    "keepalives_idle": 30,
+                    "keepalives_interval": 10,
+                    "keepalives_count": 3,
+                }
+            )
+        self._pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
+            conninfo=dsn,
+            min_size=min_size,
+            max_size=max_size,
+            timeout=checkout_timeout_sec,
+            max_lifetime=max_lifetime_sec,
+            max_idle=300.0,
+            kwargs=conn_kwargs,
+            open=True,
+        )
+        if min_size > 0:
+            self._pool.wait(timeout=max(checkout_timeout_sec, 10.0))
 
     @property
     def dsn(self) -> str:
         return self._dsn
 
     def _is_closed(self) -> bool:
-        return self._closed
+        return self._closed or self._pool.closed
 
     @contextmanager
     def connection(self) -> Iterator[psycopg.Connection[Any]]:
-        """Check out a clean IDLE connection and rollback any uncommitted state before return."""
-        with self._lock:
-            if self._is_closed():
-                raise RuntimeError("ConnectionCheckoutPool is closed")
-
-        if not self._sem.acquire(timeout=self._timeout):
-            raise TimeoutError("Timed out waiting for psycopg3 connection from pool")
-
-        conn: psycopg.Connection[Any] | None = None
+        """Check out a live IDLE connection and rollback any uncommitted state before return."""
+        if self._is_closed():
+            raise RuntimeError("ConnectionCheckoutPool is closed")
         try:
-            try:
-                candidate = self._pool.get_nowait()
-                if candidate.closed or candidate.broken:
-                    candidate.close()
-                    conn = psycopg.connect(self._dsn, autocommit=False)
-                else:
-                    conn = candidate
-            except queue.Empty:
-                conn = psycopg.connect(self._dsn, autocommit=False)
-
-            yield conn
-        finally:
-            if conn is not None:
+            with self._pool.connection(timeout=self._timeout) as conn:
                 try:
-                    if not conn.closed and not conn.broken:
-                        if conn.info.transaction_status != pq.TransactionStatus.IDLE:
-                            conn.rollback()
-                        with self._lock:
-                            if self._is_closed():
-                                conn.close()
-                            else:
-                                self._pool.put_nowait(conn)
-                    else:
-                        conn.close()
-                except Exception:
-                    conn.close()
-            self._sem.release()
+                    yield conn
+                finally:
+                    if (
+                        not conn.closed
+                        and not conn.broken
+                        and conn.info.transaction_status != pq.TransactionStatus.IDLE
+                    ):
+                        conn.rollback()
+        except PoolTimeout as exc:
+            raise TimeoutError("Timed out waiting for psycopg3 connection from pool") from exc
 
     def close(self) -> None:
-        """Close all idle pooled connections."""
-        with self._lock:
-            self._closed = True
-        while True:
-            try:
-                conn = self._pool.get_nowait()
-            except queue.Empty:
-                break
-            conn.close()
+        """Close all idle pooled connections cleanly."""
+        self._closed = True
+        self._pool.close()
+
+
+def resolve_pool_bounds(
+    default_min: int = 2,
+    default_max: int = 8,
+) -> tuple[int, int]:
+    """Read optional GRAPHLODE_DB_POOL_MIN / GRAPHLODE_DB_POOL_MAX env bounds."""
+    raw_min = os.environ.get("GRAPHLODE_DB_POOL_MIN", "").strip()
+    raw_max = os.environ.get("GRAPHLODE_DB_POOL_MAX", "").strip()
+    min_sz = int(raw_min) if raw_min else default_min
+    max_sz = int(raw_max) if raw_max else default_max
+    if min_sz < 0 or max_sz < 1 or min_sz > max_sz:
+        raise ValueError(f"Invalid GRAPHLODE_DB_POOL_MIN={min_sz} / GRAPHLODE_DB_POOL_MAX={max_sz}")
+    return min_sz, max_sz
 
 
 class SandboxEngine:
@@ -166,12 +171,14 @@ class SandboxEngine:
         default_grace_seconds: int = 60,
         require_timesheets_on_commit: bool = False,
         forbid_commit_domain_entities: bool = False,
+        forbid_cypher_calls: bool = False,
     ) -> None:
         self._pool = pool
         self._trajectory_sink = trajectory_sink
         self._default_grace_seconds = default_grace_seconds
         self._require_timesheets_on_commit = require_timesheets_on_commit
         self._forbid_commit_domain_entities = forbid_commit_domain_entities
+        self._forbid_cypher_calls = forbid_cypher_calls
 
     @staticmethod
     def _serialize_action_payload(request: DryRunRequest) -> dict[str, Any]:
@@ -301,8 +308,12 @@ class SandboxEngine:
                         prepare=True,
                     )
                     ret_rows = cur.fetchall()
-                    cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
-                    cur.execute("SET CONSTRAINTS ALL DEFERRED;")
+                    # Speculative commit=False branch: validate GL001-GL010 without firing
+                    # deferred commit-time hash-chain sealing (zero production ledger lock!).
+                    cur.execute(
+                        "SET CONSTRAINTS graphlode.trg_verify_conservation_batch IMMEDIATE;"
+                    )
+                    cur.execute("SET CONSTRAINTS graphlode.trg_verify_conservation_batch DEFERRED;")
                     cur.execute("ROLLBACK TO SAVEPOINT sp_branch;")
                     cur.execute("RELEASE SAVEPOINT sp_branch;")
                 savepoint_opened = False
@@ -399,6 +410,23 @@ class SandboxEngine:
                         ),
                     )
                     inserted_entities.append(ent_uid)
+
+                if request.cypher_calls and (
+                    self._forbid_cypher_calls
+                    or (request.commit and self._forbid_commit_domain_entities)
+                ):
+                    raise CypherInjectionError(
+                        ConstraintDetail(
+                            code="GL008",
+                            error="CypherInjectionError",
+                            tenant_id=tid,
+                            tx_batch_id=request.tx_batch_id,
+                            context={
+                                "cypher_calls_count": len(request.cypher_calls),
+                                "reason": "untrusted_cypher_calls_forbidden",
+                            },
+                        )
+                    )
 
                 for cypher in request.cypher_calls:
                     cur.execute(
@@ -522,8 +550,14 @@ class SandboxEngine:
                     )
                     queued_outbox.append(obx_id)
 
-                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
-                cur.execute("SET CONSTRAINTS ALL DEFERRED;")
+                if request.commit:
+                    cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+                    cur.execute("SET CONSTRAINTS ALL DEFERRED;")
+                else:
+                    cur.execute(
+                        "SET CONSTRAINTS graphlode.trg_verify_conservation_batch IMMEDIATE;"
+                    )
+                    cur.execute("SET CONSTRAINTS graphlode.trg_verify_conservation_batch DEFERRED;")
 
                 if request.commit and self._require_timesheets_on_commit:
                     src_net_by_event: dict[UUID, Decimal] = {}

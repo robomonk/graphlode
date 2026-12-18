@@ -4,17 +4,25 @@ build-backend = "hatchling.build"
 
 [project]
 name = "graphlode"
-version = "0.2.0"
+version = "0.2.1"
 description = "Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [
     "psycopg[binary]==3.3.9",
+    "psycopg-pool==3.3.4",
     "pydantic==2.14.4",
     "fastapi==0.165.2",
     "uvicorn==0.56.0",
     "pypdf==7.3.1",
+    "jinja2==3.1.6",
 ]
+
+[project.scripts]
+graphlode-migrate = "graphlode.db.migrate:main"
+graphlode-api = "graphlode.sandbox.api:main"
+graphlode-worker = "graphlode.sandbox.worker:main"
+graphlode-offboard = "graphlode.sandbox.worker:offboard_main"
 
 [project.optional-dependencies]
 dev = [
@@ -33,8 +41,9 @@ artifacts = [
     "graphlode/workbench/static/*.js",
 ]
 
-[tool.setuptools.package-data]
-"graphlode.workbench" = ["static/*.css", "static/*.js"]
+[tool.hatch.build.targets.wheel.force-include]
+"sql/migrations" = "graphlode/_sql/migrations"
+"sql/functions" = "graphlode/_sql/functions"
 
 [tool.mypy]
 python_version = "3.12"
@@ -49,18 +58,8 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
-[tool.ruff.format]
-# Exclude untouched v0.1.0 files outside the v0.1.1 43-file write allowlist (still linted & type-checked).
-exclude = [
-    "graphlode/sandbox/skill_store.py",
-    "graphlode/workbench/discovery.py",
-    "graphlode/workbench/scorecard.py",
-    "tests/adapters/test_sync_cursors_parser_and_chatter.py",
-    "tests/conftest.py",
-    "tests/db/test_calendars_and_diagnostics.py",
-    "tests/db/test_rls_and_age_isolation.py",
-    "tests/workbench/test_onboarding_triage_and_spike_guard.py",
-]
+[tool.ruff.lint.per-file-ignores]
+"graphlode/workbench/templates.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

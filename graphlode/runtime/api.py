@@ -24,6 +24,7 @@ from graphlode.runtime.egm_loop import (
     DeterministicGoldfishCritic,
     DeterministicRulePlanner,
     EgmRuntimeEngine,
+    HybridCascadingPlanner,
     PlannerBackend,
     VllmElephantPlanner,
     VllmGoldfishCritic,
@@ -473,17 +474,72 @@ def _resolve_triage_item(
             latency_us=max(1, int((time.perf_counter() - t0) * 1_000_000)),
         )
 
-    # 3. APPROVE on HARNESS2_RULE_PROPOSAL (ZERO outer connection checked out -> zero deadlock!)
+    # 3. APPROVE on HARNESS2_RULE_PROPOSAL with atomic OPEN -> PROMOTING claim (C-M04)
     if q_kind == "HARNESS2_RULE_PROPOSAL":
         rule_obj = CandidateRuleSpec.model_validate(proposed_payload["rule"])
-        prom = orchestrator.promote_rule(
-            RulePromoteRequest(
-                tenant_id=tid,
-                rule=rule_obj,
-                actor=request.actor,
+        # Atomically claim the row before releasing the DB connection so concurrent approvals
+        # cannot execute duplicate promote_rule calls!
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode_ops.triage_queue
+                       SET status = 'PROMOTING',
+                           updated_at = now()
+                     WHERE tenant_id = %s AND triage_id = %s AND status = 'OPEN'
+                    RETURNING triage_id;
+                    """,
+                    (tid, triage_id),
+                )
+                claimed = cur.fetchone()
+            if claimed is None:
+                conn.rollback()
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": "Triage row transitioned concurrently before promote_rule"},
+                )
+            conn.commit()
+
+        def _release_promoting_claim() -> None:
+            with pool.connection() as rconn:
+                with rconn.cursor() as rcur:
+                    rcur.execute("SET LOCAL lock_timeout = '250ms';")
+                    rcur.execute("SET LOCAL statement_timeout = '2s';")
+                    rcur.execute(
+                        "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                        (tid,),
+                    )
+                    rcur.execute(
+                        """
+                        UPDATE graphlode_ops.triage_queue
+                           SET status = 'OPEN',
+                               updated_at = now()
+                         WHERE tenant_id = %s AND triage_id = %s AND status = 'PROMOTING';
+                        """,
+                        (tid, triage_id),
+                    )
+                rconn.commit()
+
+        try:
+            prom = orchestrator.promote_rule(
+                RulePromoteRequest(
+                    tenant_id=tid,
+                    rule=rule_obj,
+                    actor=request.actor,
+                )
             )
-        )
+        except Exception:
+            _release_promoting_claim()
+            raise
+
         if not prom.promoted or prom.rule_entity_uid is None:
+            _release_promoting_claim()
             return JSONResponse(
                 status_code=409,
                 content={"detail": "Harness2 rule promotion rejected by 50-ticket probe gate"},
@@ -505,7 +561,7 @@ def _resolve_triage_item(
                            resolved_rule_entity_uid = %s,
                            updated_at = now(),
                            resolved_at = now()
-                     WHERE tenant_id = %s AND triage_id = %s AND status = 'OPEN'
+                     WHERE tenant_id = %s AND triage_id = %s AND status = 'PROMOTING'
                     RETURNING triage_id;
                     """,
                     (request.actor, request.notes, prom.rule_entity_uid, tid, triage_id),
@@ -638,6 +694,7 @@ def create_runtime_router(
     vllm_client: VllmInferenceClient | None = None,
     internal_rpc_token: str | None = None,
     allow_unauthenticated: bool = False,
+    max_undo_window_seconds: int | None = None,
 ) -> APIRouter:
     """Build composable /rpc/v1/runtime/* FastAPI router for standalone or Module 05 mounting."""
     token_dep = build_internal_token_guard(
@@ -649,7 +706,9 @@ def create_runtime_router(
     resolved_sink = trajectory_sink or TrajectorySink(runtime_dir=runtime_dir)
     resolved_skills = skill_store or SkillProjectionStore(runtime_dir=runtime_dir)
     planner: PlannerBackend = (
-        VllmElephantPlanner(vllm_client) if vllm_client is not None else DeterministicRulePlanner()
+        HybridCascadingPlanner(vllm_planner=VllmElephantPlanner(vllm_client))
+        if vllm_client is not None
+        else DeterministicRulePlanner()
     )
     critic: CriticBackend = (
         VllmGoldfishCritic(vllm_client)
@@ -696,6 +755,7 @@ def create_runtime_router(
                     pool=p_inst,
                     probe_runner=prb,
                     skill_store=resolved_skills,
+                    max_undo_window_seconds=max_undo_window_seconds,
                 )
                 fc_svc = FastCardService(
                     p_inst,
@@ -976,64 +1036,15 @@ def retrieve_context(
 
                 rem_pool: Decimal | None = None
                 if str(a_row[2]) == "PREPAID_BLOCK" and cap_dec > Decimal("0.00"):
-                    if ref_service_ts is not None and cadence_str == "MONTHLY":
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
-                              FROM graphlode.conservation_ledger cl
-                              JOIN graphlode.work_events we2
-                                ON we2.tenant_id = cl.tenant_id
-                               AND we2.event_id = cl.event_id
-                             WHERE cl.tenant_id = %s
-                               AND cl.agreement_id = %s
-                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
-                               AND we2.service_timestamp >= (
-                                   pg_catalog.date_trunc(
-                                       'month',
-                                       %s::timestamptz AT TIME ZONE %s
-                                   ) AT TIME ZONE %s
-                               )
-                               AND we2.service_timestamp <= %s::timestamptz;
-                            """,
-                            (
-                                tid,
-                                a_uid,
-                                ref_service_ts,
-                                timezone_iana,
-                                timezone_iana,
-                                ref_service_ts,
-                            ),
-                        )
-                    elif ref_service_ts is not None:
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
-                              FROM graphlode.conservation_ledger cl
-                              JOIN graphlode.work_events we2
-                                ON we2.tenant_id = cl.tenant_id
-                               AND we2.event_id = cl.event_id
-                             WHERE cl.tenant_id = %s
-                               AND cl.agreement_id = %s
-                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
-                               AND we2.service_timestamp <= %s::timestamptz;
-                            """,
-                            (tid, a_uid, ref_service_ts),
-                        )
-                    else:
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
-                              FROM graphlode.conservation_ledger cl
-                             WHERE cl.tenant_id = %s
-                               AND cl.agreement_id = %s
-                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN';
-                            """,
-                            (tid, a_uid),
-                        )
+                    cur.execute(
+                        "SELECT graphlode.compute_prepaid_burndown("
+                        "%s, %s, COALESCE(%s::timestamptz, now()), NULL, false);",
+                        (tid, a_uid, ref_service_ts),
+                    )
                     used_row = cur.fetchone()
                     used_hrs = (
                         Decimal(str(used_row[0])).quantize(_TWO_DEC)
-                        if used_row is not None
+                        if used_row is not None and used_row[0] is not None
                         else Decimal("0.00")
                     )
                     rem_pool = max(Decimal("0.00"), cap_dec - max(Decimal("0.00"), used_hrs))

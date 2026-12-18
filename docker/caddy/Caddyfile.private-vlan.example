@@ -1,0 +1,14 @@
+# Reference Private-VLAN LAN TLS Reverse-Proxy Configuration (Caddy, Apache-2.0)
+# Mounted read-only at /etc/caddy/Caddyfile by docker-compose.private-vlan.override.yml.example.
+# Never expose to 0.0.0.0/0 public internet; bind host port strictly to Node 1's private VLAN IP.
+{
+    auto_https off
+    admin off
+}
+
+:8443 {
+    tls /etc/caddy/workbench.crt /etc/caddy/workbench.key
+    reverse_proxy sandbox-vlan:8000 {
+        header_up X-Forwarded-Proto https
+    }
+}

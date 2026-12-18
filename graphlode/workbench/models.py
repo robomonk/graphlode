@@ -54,6 +54,10 @@ _ALLOWED_SOP_OPS: frozenset[str] = frozenset(
         "field_truthy",
         "engineer_has_tag",
         "within_maintenance_window_hours",
+        "ts_diff_hours",
+        "field_cmp_field",
+        "array_any_match",
+        "coalesce_field",
     }
 )
 _ALLOWED_SOP_SOURCES: frozenset[str] = frozenset(
@@ -286,6 +290,58 @@ def validate_sop_condition_ast_py(node: Any, *, depth: int = 0) -> int:
                 raise ValueError(f"Invalid maintenance window direction: {d_str!r}")
         return 1
 
+    if op == "ts_diff_hours":
+        k_str = str(node.get("key") or "").strip()
+        if not _SOP_KEY_RE.fullmatch(k_str):
+            raise ValueError(f"ts_diff_hours requires valid key, got {k_str!r}")
+        raw_h = node.get("max_hours") if node.get("max_hours") is not None else node.get("hours")
+        if (
+            raw_h is None
+            or isinstance(raw_h, (bool, dict, list))
+            or not _SOP_POS_HOURS_RE.fullmatch(str(raw_h).strip())
+            or Decimal(str(raw_h).strip()) <= Decimal("0")
+        ):
+            raise ValueError("ts_diff_hours requires positive finite numeric max_hours/hours")
+        d_str = str(node.get("direction") or "").strip() or "after"
+        if d_str not in {"after", "before", "abs"}:
+            raise ValueError(f"Invalid ts_diff_hours direction: {d_str!r}")
+        return 1
+
+    if op == "field_cmp_field":
+        cmp_op = str(node.get("cmp") or "").strip()
+        if cmp_op not in {"eq", "ne", "gt", "gte", "lt", "lte"}:
+            raise ValueError(f"field_cmp_field requires valid cmp, got {cmp_op!r}")
+        for side in ("left_key", "right_key"):
+            k_str = str(node.get(side) or "").strip()
+            if not _SOP_KEY_RE.fullmatch(k_str):
+                raise ValueError(f"Invalid field_cmp_field {side}: {k_str!r}")
+        return 1
+
+    if op == "array_any_match":
+        k_str = str(node.get("key") or "").strip()
+        if not _SOP_KEY_RE.fullmatch(k_str):
+            raise ValueError(f"Invalid array_any_match key: {k_str!r}")
+        mode_str = str(node.get("match_mode") or "").strip() or "exact"
+        if mode_str not in {"exact", "prefix"}:
+            raise ValueError(f"Invalid array_any_match match_mode: {mode_str!r}")
+        arr = node.get("values")
+        if arr is None and "prefix" in node:
+            arr = [node.get("prefix")]
+        if not isinstance(arr, list) or len(arr) < 1 or len(arr) > 64:
+            raise ValueError("array_any_match requires non-empty values array (1..64) or prefix")
+        return 1
+
+    if op == "coalesce_field":
+        keys = node.get("keys")
+        if not isinstance(keys, list) or len(keys) < 1 or len(keys) > 8:
+            raise ValueError("coalesce_field requires non-empty keys array (1..8)")
+        for item in keys:
+            if not isinstance(item, str) or not _SOP_KEY_RE.fullmatch(item):
+                raise ValueError("coalesce_field keys entries must be valid key strings")
+        if "value" not in node and "values" not in node:
+            raise ValueError("coalesce_field requires scalar value or values array")
+        return 1
+
     raise ValueError(f"Unsupported condition_ast operator: {op!r}")
 
 
@@ -299,13 +355,26 @@ def _validate_non_empty_actor(value: str) -> str:
     return value
 
 
+WorkbenchOperatorRole = Literal["SDM_ADMIN", "AUDITOR"]
+
+
 class WorkbenchSessionLoginRequest(_StrictModel):
-    token: str = Field(min_length=1)
+    token: str | None = Field(default=None, min_length=1)
+    username: str | None = Field(default=None, min_length=1, max_length=128)
+    password: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _require_credentials(self) -> WorkbenchSessionLoginRequest:
+        if self.token is None and (self.username is None or self.password is None):
+            raise ValueError("Provide either token or username + password")
+        return self
 
 
 class WorkbenchSessionResponse(_StrictModel):
     authenticated: bool
     auth_required: bool
+    actor: str = "sdm"
+    role: WorkbenchOperatorRole = "SDM_ADMIN"
     expires_at: UtcDatetime | None = None
 
 
@@ -428,10 +497,13 @@ class DualColumnScorecardResponse(_StrictModel):
     meets_3x_guarantee: bool | None = None
     covered_ayce_net_hours: Decimal
     prepaid_burndown_net_hours: Decimal
+    covered_delivery_salaried_memo_value: Decimal = Decimal("0.00")
+    covered_delivery_salaried_memo_hours: Decimal = Decimal("0.00")
     agreements: list[AgreementEhrSummary] = Field(default_factory=list)
     column_a_items: list[ScorecardLineItem] = Field(default_factory=list)
     column_b1_items: list[ScorecardLineItem] = Field(default_factory=list)
     column_b2_items: list[ScorecardLineItem] = Field(default_factory=list)
+    covered_delivery_salaried_items: list[ScorecardLineItem] = Field(default_factory=list)
     chain_proof: ChainIntegrityProof
     generated_at: UtcDatetime
     latency_us: int
@@ -544,6 +616,11 @@ class SopPredicateUpsertRequest(_StrictModel):
             req_b = str(raw_req_b or "").strip()
             if req_b not in _ALLOWED_SOP_BUCKETS:
                 raise ValueError("REQUIRE_BUCKET requires valid effect_params.required_bucket")
+            if self.applies_to_buckets == [req_b]:
+                raise ValueError(
+                    "Tautological REQUIRE_BUCKET predicate: applies_to_buckets contains only "
+                    "required_bucket; scope applies_to_buckets to forbidden/competing buckets"
+                )
         elif self.effect == "REQUIRE_REALIZATION_CLASS":
             raw_req_rc = (
                 ep.get("required_realization_class")
@@ -606,6 +683,7 @@ class SopPredicateMutationResponse(_StrictModel):
     demoted_to_draft: bool = False
     already_in_target_status: bool = False
     audit_entity_uid: UUID | None = None
+    impact_probe: dict[str, Any] | None = None
     latency_us: int
 
 

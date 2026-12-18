@@ -801,9 +801,7 @@ def test_mode_aware_spike_guard_pool1_batch_triage_idempotent_undo_and_outbox_dr
         # Inspect UndoableRuleSummary: active_batch_count == 1 (via outbox_queue join!) & countdown
         st_before_undo = wb.get_triage_workbench_state(tid_live)
         assert len(st_before_undo.undoable_rules) >= 1
-        top_rule = next(
-            r for r in st_before_undo.undoable_rules if r.rule_entity_uid == v2_uid
-        )
+        top_rule = next(r for r in st_before_undo.undoable_rules if r.rule_entity_uid == v2_uid)
         assert top_rule.active_batch_count == 1
         assert top_rule.pending_outbox_count == 1
         assert top_rule.min_seconds_until_dispatch is not None

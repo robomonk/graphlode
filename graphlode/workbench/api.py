@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
-import fcntl
+import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+import psycopg
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -26,6 +30,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from graphlode.adapters.embeddings import EmbeddingProvider
 from graphlode.adapters.models import StudioMappingSpec
 from graphlode.db.errors import GraphlodeConstraintError
+from graphlode.db.tx import audit_log, read_env_or_file
 from graphlode.runtime.models import RunbookUpsertSpec, TriageQueueStatus
 from graphlode.runtime.vllm_client import VllmInferenceClient, VllmOriginSecurityError
 from graphlode.sandbox.engine import ConnectionCheckoutPool
@@ -45,11 +50,12 @@ from graphlode.workbench.models import (
     SopPredicateRevokeRequest,
     SopPredicateStatus,
     SopPredicateUpsertRequest,
+    WorkbenchOperatorRole,
     WorkbenchSessionLoginRequest,
     WorkbenchSessionResponse,
     WorkbenchUndoRequest,
 )
-from graphlode.workbench.scorecard import ScorecardService
+from graphlode.workbench.scorecard import QBR_REPORT_STYLE_SHA256_B64, ScorecardService
 from graphlode.workbench.service import WorkbenchService
 from graphlode.workbench.templates import (
     render_directory_page,
@@ -59,12 +65,15 @@ from graphlode.workbench.templates import (
     render_triage_page,
 )
 
+_LOGGER = logging.getLogger("graphlode.workbench")
+
 SESSION_COOKIE_NAME = "graphlode_wb_session"
 SESSION_MAX_AGE_SECONDS = 3600
-_COOKIE_KDF_DOMAIN = b"graphlode-wb-session-v2"
+_COOKIE_KDF_DOMAIN = b"graphlode-wb-session-v3"
 _MAX_JSON_BODY_BYTES = 600_000
 _MAX_REVOKED_JTI_ENTRIES = 4_096
 _JTI_RE = re.compile(r"^[0-9a-f]{32}$")
+_VALID_OPERATOR_ROLES: frozenset[str] = frozenset({"SDM_ADMIN", "AUDITOR"})
 
 WORKBENCH_HTML_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -72,7 +81,7 @@ WORKBENCH_HTML_CSP = (
     "form-action 'none'; frame-ancestors 'none'"
 )
 QBR_EXPORT_HTML_CSP = (
-    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+    f"default-src 'none'; style-src 'sha256-{QBR_REPORT_STYLE_SHA256_B64}'; img-src data:; "
     "script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 
@@ -80,134 +89,263 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _STATIC_ALLOWLIST: dict[str, str] = {
     "workbench.css": "text/css; charset=utf-8",
     "workbench.js": "application/javascript; charset=utf-8",
+    "htmx.min.js": "application/javascript; charset=utf-8",
 }
-_VALID_TRIAGE_STATUSES: frozenset[str] = frozenset({"OPEN", "APPROVED", "REJECTED"})
+_VALID_TRIAGE_STATUSES: frozenset[str] = frozenset(
+    {"OPEN", "PROMOTING", "AUTO_COMMITTED", "APPROVED", "REJECTED", "SUPERSEDED"}
+)
 _VALID_SOP_STATUSES: frozenset[str] = frozenset({"DRAFT", "SDM_SIGNED_OFF", "REVOKED"})
 _RUNBOOK_LIST_ADAPTER: TypeAdapter[list[RunbookUpsertSpec]] = TypeAdapter(list[RunbookUpsertSpec])
 
 
-class _RevokedSessionStore:
-    """File-backed 0600 jti revocation store with microsecond watermark & cross-instance reload."""
+@dataclass(frozen=True)
+class _OperatorIdentity:
+    actor: str
+    role: WorkbenchOperatorRole
+    is_named_operator: bool = False
 
-    def __init__(self, runtime_dir: Path) -> None:
-        self._dir = runtime_dir / ".graphlode" / "runtime"
-        self._path = self._dir / "wb_revoked_sessions.json"
-        self._lock_path = self._dir / ".wb_revoked_sessions.lock"
+
+@dataclass(frozen=True)
+class _OperatorCredential:
+    username: str
+    role: WorkbenchOperatorRole
+    password_plain: str | None = None
+    password_sha256: str | None = None
+    password_pbkdf2: str | None = None
+
+
+def _verify_operator_password(cred: _OperatorCredential, supplied: str) -> bool:
+    if cred.password_pbkdf2:
+        parts = cred.password_pbkdf2.split("$")
+        if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+            try:
+                iters = int(parts[1])
+                salt = bytes.fromhex(parts[2])
+                expected = bytes.fromhex(parts[3])
+            except ValueError:
+                return False
+            derived = hashlib.pbkdf2_hmac("sha256", supplied.encode("utf-8"), salt, iters)
+            return hmac.compare_digest(derived, expected)
+        return False
+    if cred.password_sha256:
+        digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(
+            digest.encode("ascii"), cred.password_sha256.lower().encode("ascii")
+        )
+    if cred.password_plain is not None:
+        return hmac.compare_digest(supplied.encode("utf-8"), cred.password_plain.encode("utf-8"))
+    return False
+
+
+def _load_workbench_operators(
+    explicit_operators: list[dict[str, Any]] | None = None,
+) -> dict[str, _OperatorCredential]:
+    """Load Workbench operators from explicit config or GRAPHLODE_WORKBENCH_OPERATORS_JSON."""
+    raw_items: list[dict[str, Any]] = []
+    if explicit_operators is not None:
+        raw_items.extend(explicit_operators)
+    else:
+        raw_json = read_env_or_file("GRAPHLODE_WORKBENCH_OPERATORS_JSON", "")
+        if raw_json:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, list):
+                raise ValueError("GRAPHLODE_WORKBENCH_OPERATORS_JSON must be a JSON array")
+            raw_items.extend(parsed)
+        admin_pw = read_env_or_file("GRAPHLODE_WORKBENCH_ADMIN_PASSWORD", "")
+        if admin_pw:
+            admin_user = os.environ.get("GRAPHLODE_WORKBENCH_ADMIN_USERNAME", "sdm_admin").strip()
+            raw_items.append(
+                {
+                    "username": admin_user or "sdm_admin",
+                    "password": admin_pw,
+                    "role": "SDM_ADMIN",
+                }
+            )
+
+    result: dict[str, _OperatorCredential] = {}
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            raise ValueError("Workbench operator entry must be a JSON object")
+        uname = str(entry.get("username") or "").strip()
+        if not uname or len(uname) > 128 or "\n" in uname or "\r" in uname:
+            raise ValueError(f"Invalid Workbench operator username: {uname!r}")
+        role_raw = str(entry.get("role") or "SDM_ADMIN").strip().upper()
+        if role_raw not in _VALID_OPERATOR_ROLES:
+            raise ValueError(f"Invalid Workbench operator role for {uname!r}: {role_raw!r}")
+        pw_pbkdf2 = str(entry.get("password_pbkdf2") or "").strip() or None
+        pw_sha = str(entry.get("password_sha256") or "").strip() or None
+        pw_plain = str(entry["password"]) if entry.get("password") is not None else None
+        if pw_pbkdf2 is None and pw_sha is None and not pw_plain:
+            raise ValueError(
+                f"Operator {uname!r} must configure password, password_sha256, or password_pbkdf2"
+            )
+        result[uname] = _OperatorCredential(
+            username=uname,
+            role=cast(WorkbenchOperatorRole, role_raw),
+            password_plain=pw_plain,
+            password_sha256=pw_sha,
+            password_pbkdf2=pw_pbkdf2,
+        )
+    return result
+
+
+class _LoginRateLimiter:
+    """Thread-safe sliding-window per-IP login failure rate limiter (Retry-After seconds)."""
+
+    def __init__(self, *, max_attempts: int = 10, window_seconds: int = 60) -> None:
+        self._max_attempts = max(1, max_attempts)
+        self._window_seconds = max(1, window_seconds)
         self._lock = threading.Lock()
-        self._stat_sig: tuple[int, int] | None = None
-        self._min_valid_issued_us: int = 0
-        self._revoked: dict[str, tuple[int, int]] = {}
+        self._failures: dict[str, deque[float]] = {}
 
-    def _refresh_unlocked(self) -> None:
-        try:
-            st = os.stat(self._path)
-        except FileNotFoundError:
-            self._stat_sig = None
-            self._min_valid_issued_us = 0
-            self._revoked = {}
-            return
-        sig = (st.st_ino, st.st_mtime_ns)
-        if sig == self._stat_sig:
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return
-        if not isinstance(raw, dict):
-            return
-        min_us = int(raw.get("min_valid_issued_us") or 0)
-        rev_raw = raw.get("revoked")
-        parsed_rev: dict[str, tuple[int, int]] = {}
-        if isinstance(rev_raw, dict):
-            for k, pair in rev_raw.items():
-                if (
-                    isinstance(k, str)
-                    and isinstance(pair, list)
-                    and len(pair) == 2
-                    and isinstance(pair[0], int)
-                    and isinstance(pair[1], int)
-                ):
-                    parsed_rev[k] = (pair[0], pair[1])
-        self._min_valid_issued_us = max(0, min_us)
-        self._revoked = parsed_rev
-        self._stat_sig = sig
+    def check_retry_after(self, client_key: str) -> int | None:
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            dq = self._failures.get(client_key)
+            if not dq:
+                return None
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._failures.pop(client_key, None)
+                return None
+            if len(dq) >= self._max_attempts:
+                retry_sec = max(1, int(self._window_seconds - (now - dq[0])) + 1)
+                return retry_sec
+            return None
+
+    def record_failure(self, client_key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            if len(self._failures) > 4096:
+                stale = [k for k, v in self._failures.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._failures.pop(k, None)
+            dq = self._failures.setdefault(client_key, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+
+    def clear(self, client_key: str) -> None:
+        with self._lock:
+            self._failures.pop(client_key, None)
+
+
+class _DbRevokedSessionStore:
+    """PostgreSQL-backed fail-closed jti revocation store shared across all worker processes."""
+
+    def __init__(
+        self,
+        pool: ConnectionCheckoutPool | Callable[[], ConnectionCheckoutPool],
+    ) -> None:
+        self._pool = pool
+
+    def _get_pool(self) -> ConnectionCheckoutPool:
+        return self._pool() if callable(self._pool) else self._pool
 
     def min_valid_issued_us(self) -> int:
-        with self._lock:
-            self._refresh_unlocked()
-            return self._min_valid_issued_us
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '1s';")
+                cur.execute(
+                    "SELECT min_valid_issued_us FROM graphlode_ops.wb_session_watermark "
+                    "WHERE id = 1;"
+                )
+                row = cur.fetchone()
+                conn.rollback()
+                return max(0, int(row[0])) if row is not None else 0
+        except Exception:
+            _LOGGER.exception(
+                "Failed reading wb_session_watermark; using current microsecond floor"
+            )
+            return time.time_ns() // 1_000
 
     def is_revoked_or_watermarked(self, jti: str, issued_us: int) -> bool:
-        with self._lock:
-            self._refresh_unlocked()
-            if issued_us <= self._min_valid_issued_us:
-                return True
-            return jti in self._revoked
+        try:
+            with self._get_pool().connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '1s';")
+                cur.execute(
+                    """
+                    SELECT
+                        COALESCE(
+                            (SELECT min_valid_issued_us
+                               FROM graphlode_ops.wb_session_watermark
+                              WHERE id = 1),
+                            0
+                        ) AS min_us,
+                        EXISTS(
+                            SELECT 1
+                              FROM graphlode_ops.wb_revoked_sessions
+                             WHERE jti = %s
+                               AND expires_at >= now()
+                        ) AS is_revoked;
+                    """,
+                    (jti,),
+                )
+                row = cur.fetchone()
+                conn.rollback()
+                if row is None:
+                    return True
+                min_us = max(0, int(row[0]))
+                if issued_us <= min_us:
+                    return True
+                return bool(row[1])
+        except Exception:
+            # Fail closed on DB error so a transient DB outage never bypasses logout revocation!
+            _LOGGER.exception(
+                "Session revocation DB check failed; failing closed (session rejected)"
+            )
+            return True
 
     def revoke(self, jti: str, *, issued_us: int, exp_ts: int) -> None:
-        now_ts = int(time.time())
-        with self._lock:
-            self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(self._dir, 0o700)
-            lock_fd = os.open(
-                self._lock_path,
-                os.O_CREAT | os.O_RDWR,
-                0o600,
-            )
-            try:
-                os.fchmod(lock_fd, 0o600)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                self._stat_sig = None
-                self._refresh_unlocked()
-
-                min_us = self._min_valid_issued_us
-                active: dict[str, tuple[int, int]] = {
-                    k: v for k, v in self._revoked.items() if v[1] >= now_ts
-                }
-                if exp_ts >= now_ts:
-                    active[jti] = (issued_us, exp_ts)
-
-                if len(active) > _MAX_REVOKED_JTI_ENTRIES:
-                    ordered = sorted(active.items(), key=lambda kv: (kv[1][0], kv[0]))
-                    overflow = len(ordered) - _MAX_REVOKED_JTI_ENTRIES
-                    for _, (ev_issued_us, _) in ordered[:overflow]:
-                        if ev_issued_us > min_us:
-                            min_us = ev_issued_us
-                    active = {k: v for k, v in ordered[overflow:] if v[0] > min_us}
-
-                payload_bytes = (
-                    json.dumps(
-                        {
-                            "min_valid_issued_us": min_us,
-                            "revoked": {k: [v[0], v[1]] for k, v in sorted(active.items())},
-                        },
-                        sort_keys=True,
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                tmp_file = self._dir / f".wb_revoked_{secrets.token_hex(8)}.tmp"
-                tmp_fd = os.open(
-                    tmp_file,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                    0o600,
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=UTC)
+        with self._get_pool().connection() as conn, conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout = '500ms';")
+            cur.execute("SET LOCAL statement_timeout = '2s';")
+            cur.execute("DELETE FROM graphlode_ops.wb_revoked_sessions WHERE expires_at < now();")
+            if exp_ts >= int(time.time()):
+                cur.execute(
+                    """
+                    INSERT INTO graphlode_ops.wb_revoked_sessions (jti, issued_us, expires_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (jti) DO NOTHING;
+                    """,
+                    (jti, issued_us, exp_dt),
                 )
-                try:
-                    os.fchmod(tmp_fd, 0o600)
-                    os.write(tmp_fd, payload_bytes)
-                    os.fsync(tmp_fd)
-                finally:
-                    os.close(tmp_fd)
-                os.replace(tmp_file, self._path)
-                os.chmod(self._path, 0o600)
-                st = os.stat(self._path)
-                self._min_valid_issued_us = min_us
-                self._revoked = active
-                self._stat_sig = (st.st_ino, st.st_mtime_ns)
-            finally:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(lock_fd)
+            cur.execute("SELECT COUNT(*)::int FROM graphlode_ops.wb_revoked_sessions;")
+            cnt_row = cur.fetchone()
+            total = int(cnt_row[0]) if cnt_row is not None else 0
+            if total > _MAX_REVOKED_JTI_ENTRIES:
+                overflow = total - _MAX_REVOKED_JTI_ENTRIES
+                cur.execute(
+                    """
+                    WITH victims AS (
+                        SELECT jti, issued_us
+                          FROM graphlode_ops.wb_revoked_sessions
+                         ORDER BY issued_us ASC, jti ASC
+                         LIMIT %s
+                    ),
+                    max_v AS (
+                        SELECT COALESCE(MAX(issued_us), 0) AS new_min_us FROM victims
+                    ),
+                    upd_wm AS (
+                        UPDATE graphlode_ops.wb_session_watermark
+                           SET min_valid_issued_us = GREATEST(
+                                   min_valid_issued_us,
+                                   (SELECT new_min_us FROM max_v)
+                               ),
+                               updated_at = now()
+                         WHERE id = 1
+                        RETURNING min_valid_issued_us
+                    )
+                    DELETE FROM graphlode_ops.wb_revoked_sessions
+                     WHERE issued_us <= (SELECT min_valid_issued_us FROM upd_wm);
+                    """,
+                    (overflow,),
+                )
+            conn.commit()
 
 
 def _resolve_session_ttl(explicit_ttl: int | None) -> int:
@@ -219,13 +357,30 @@ def _resolve_session_ttl(explicit_ttl: int | None) -> int:
     return max(300, min(28800, raw))
 
 
-def _derive_cookie_key(token: str) -> bytes:
-    return hmac.new(_COOKIE_KDF_DOMAIN, token.encode("utf-8"), hashlib.sha256).digest()
+def _derive_cookie_key(secret: str) -> bytes:
+    return hmac.new(_COOKIE_KDF_DOMAIN, secret.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _b64url_encode(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(encoded: str) -> str | None:
+    if not encoded or len(encoded) > 256:
+        return None
+    pad = "=" * ((4 - (len(encoded) % 4)) % 4)
+    try:
+        return base64.urlsafe_b64decode(encoded + pad).decode("utf-8")
+    except Exception:
+        return None
 
 
 def _mint_session_cookie(
-    token: str,
+    signing_secret: str,
     *,
+    actor: str = "sdm_rpc_admin",
+    role: WorkbenchOperatorRole = "SDM_ADMIN",
+    is_named_operator: bool = False,
     now_ts: int | None = None,
     ttl_seconds: int = SESSION_MAX_AGE_SECONDS,
     min_valid_issued_us: int = 0,
@@ -235,32 +390,46 @@ def _mint_session_cookie(
     issued_us = max(raw_us, min_valid_issued_us + 1)
     exp_ts = base_ts + ttl_seconds
     jti = secrets.token_hex(16)
-    key = _derive_cookie_key(token)
-    msg = f"{SESSION_COOKIE_NAME}:{issued_us}:{exp_ts}:{jti}".encode("ascii")
+    named_flag = "1" if is_named_operator else "0"
+    actor_b64 = _b64url_encode(actor)
+    key = _derive_cookie_key(signing_secret)
+    msg = (
+        f"{SESSION_COOKIE_NAME}:v3:{issued_us}:{exp_ts}:{jti}:{role}:{named_flag}:{actor_b64}"
+    ).encode("ascii")
     sig_hex = hmac.new(key, msg, hashlib.sha256).hexdigest()
-    return f"{issued_us}.{exp_ts}.{jti}.{sig_hex}", datetime.fromtimestamp(exp_ts, tz=UTC)
+    return (
+        f"v3.{issued_us}.{exp_ts}.{jti}.{role}.{named_flag}.{actor_b64}.{sig_hex}",
+        datetime.fromtimestamp(exp_ts, tz=UTC),
+    )
 
 
 def _verify_and_parse_session_cookie(
     cookie_value: str | None,
-    token: str,
+    signing_secret: str,
     *,
-    revoked_store: _RevokedSessionStore | None = None,
-) -> tuple[int, int, str] | None:
-    if not cookie_value or not token:
+    revoked_store: _DbRevokedSessionStore | None = None,
+) -> tuple[int, int, str, _OperatorIdentity] | None:
+    if not cookie_value or not signing_secret:
         return None
     parts = cookie_value.split(".")
-    if len(parts) != 4:
+    if len(parts) != 8 or parts[0] != "v3":
         return None
-    issued_raw, exp_raw, jti, sig_hex = parts
+    _ver, issued_raw, exp_raw, jti, role_raw, named_raw, actor_b64, sig_hex = parts
     if (
         not (issued_raw.isdigit() and exp_raw.isdigit())
         or not _JTI_RE.fullmatch(jti)
+        or role_raw not in _VALID_OPERATOR_ROLES
+        or named_raw not in {"0", "1"}
         or len(sig_hex) != 64
     ):
         return None
-    key = _derive_cookie_key(token)
-    msg = f"{SESSION_COOKIE_NAME}:{issued_raw}:{exp_raw}:{jti}".encode("ascii")
+    actor = _b64url_decode(actor_b64)
+    if not actor or not actor.strip():
+        return None
+    key = _derive_cookie_key(signing_secret)
+    msg = (
+        f"{SESSION_COOKIE_NAME}:v3:{issued_raw}:{exp_raw}:{jti}:{role_raw}:{named_raw}:{actor_b64}"
+    ).encode("ascii")
     expected_hex = hmac.new(key, msg, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig_hex.encode("ascii"), expected_hex.encode("ascii")):
         return None
@@ -270,23 +439,41 @@ def _verify_and_parse_session_cookie(
         return None
     if revoked_store is not None and revoked_store.is_revoked_or_watermarked(jti, issued_us):
         return None
-    return (issued_us, exp_ts, jti)
-
-
-def _verify_session_cookie(
-    cookie_value: str | None,
-    token: str,
-    *,
-    revoked_store: _RevokedSessionStore | None = None,
-) -> bool:
     return (
-        _verify_and_parse_session_cookie(
-            cookie_value,
-            token,
+        issued_us,
+        exp_ts,
+        jti,
+        _OperatorIdentity(
+            actor=actor,
+            role=cast(WorkbenchOperatorRole, role_raw),
+            is_named_operator=(named_raw == "1"),
+        ),
+    )
+
+
+def _resolve_request_identity(
+    request: Request,
+    resolved_token: str | None,
+    signing_secret: str | None,
+    *,
+    allow_unauthenticated: bool = False,
+    revoked_store: _DbRevokedSessionStore | None = None,
+) -> tuple[_OperatorIdentity | None, bool]:
+    """Resolve authenticated identity and whether request used direct header-token auth."""
+    if _has_valid_header_token(request, resolved_token):
+        return _OperatorIdentity(actor="rpc_admin", role="SDM_ADMIN", is_named_operator=False), True
+    if signing_secret:
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        parsed = _verify_and_parse_session_cookie(
+            cookie_val,
+            signing_secret,
             revoked_store=revoked_store,
         )
-        is not None
-    )
+        if parsed is not None:
+            return parsed[3], False
+    if resolved_token is None and signing_secret is None and allow_unauthenticated:
+        return _OperatorIdentity(actor="uds_dev", role="SDM_ADMIN", is_named_operator=False), False
+    return None, False
 
 
 def _is_https_request(request: Request, *, trust_forwarded_proto: bool = False) -> bool:
@@ -311,21 +498,6 @@ def _has_valid_header_token(request: Request, resolved_token: str | None) -> boo
     )
 
 
-def _is_authenticated(
-    request: Request,
-    resolved_token: str | None,
-    *,
-    allow_unauthenticated: bool = False,
-    revoked_store: _RevokedSessionStore | None = None,
-) -> bool:
-    if not resolved_token:
-        return allow_unauthenticated
-    if _has_valid_header_token(request, resolved_token):
-        return True
-    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
-    return _verify_session_cookie(cookie_val, resolved_token, revoked_store=revoked_store)
-
-
 def _has_csrf_header(request: Request) -> bool:
     return request.headers.get("x-graphlode-request", "").strip() == "1"
 
@@ -333,34 +505,35 @@ def _has_csrf_header(request: Request) -> bool:
 def _authorize_rpc_request(
     request: Request,
     resolved_token: str | None,
+    signing_secret: str | None,
     *,
     mutating: bool,
     allow_unauthenticated: bool = False,
-    revoked_store: _RevokedSessionStore | None = None,
-) -> JSONResponse | None:
-    if resolved_token is None and not allow_unauthenticated:
-        return JSONResponse(
+    revoked_store: _DbRevokedSessionStore | None = None,
+) -> tuple[_OperatorIdentity | None, JSONResponse | None]:
+    identity, header_authed = _resolve_request_identity(
+        request,
+        resolved_token,
+        signing_secret,
+        allow_unauthenticated=allow_unauthenticated,
+        revoked_store=revoked_store,
+    )
+    if identity is None:
+        return None, JSONResponse(
             status_code=401,
             content={"detail": "Invalid or missing Workbench authentication"},
         )
-    header_authed = _has_valid_header_token(request, resolved_token)
-    if resolved_token and not header_authed:
-        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
-        if not _verify_session_cookie(
-            cookie_val,
-            resolved_token,
-            revoked_store=revoked_store,
-        ):
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Invalid or missing Workbench authentication"},
-            )
     if mutating and not header_authed and not _has_csrf_header(request):
-        return JSONResponse(
+        return None, JSONResponse(
             status_code=403,
             content={"detail": "Missing required X-Graphlode-Request: 1 CSRF header"},
         )
-    return None
+    if mutating and identity.role != "SDM_ADMIN":
+        return None, JSONResponse(
+            status_code=403,
+            content={"detail": "Forbidden: AUDITOR role is read-only; SDM_ADMIN role required"},
+        )
+    return identity, None
 
 
 def _html_response(html_body: str, *, status_code: int = 200) -> HTMLResponse:
@@ -371,6 +544,7 @@ def _html_response(html_body: str, *, status_code: int = 200) -> HTMLResponse:
             "Content-Security-Policy": WORKBENCH_HTML_CSP,
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
+            "Cross-Origin-Opener-Policy": "same-origin",
             "Referrer-Policy": "no-referrer",
             "Cache-Control": "no-store",
         },
@@ -466,9 +640,25 @@ def create_workbench_router(
     trust_forwarded_proto: bool | None = None,
     session_max_age_seconds: int | None = None,
     max_undo_window_seconds: int | None = None,
+    workbench_operators: list[dict[str, Any]] | None = None,
+    workbench_session_secret: str | None = None,
+    login_rate_limit_max_attempts: int = 10,
+    login_rate_limit_window_seconds: int = 60,
 ) -> APIRouter:
     """Create composable FastAPI router serving /workbench/* SSR UI and /rpc/v1/workbench/* APIs."""
     resolved_token = (internal_rpc_token or "").strip() or None
+    env_session_secret = (
+        workbench_session_secret
+        if workbench_session_secret is not None
+        else read_env_or_file("GRAPHLODE_WORKBENCH_SESSION_SECRET", "")
+    ).strip()
+    operators_map = _load_workbench_operators(workbench_operators)
+    signing_secret: str | None = env_session_secret or resolved_token
+    if signing_secret is None and operators_map:
+        signing_secret = secrets.token_hex(32)
+    disable_token_login = os.environ.get(
+        "GRAPHLODE_WORKBENCH_DISABLE_RPC_TOKEN_LOGIN", ""
+    ).strip().lower() in {"1", "true", "yes"}
     resolved_trust_proto = (
         trust_forwarded_proto
         if trust_forwarded_proto is not None
@@ -478,7 +668,11 @@ def create_workbench_router(
         )
     )
     resolved_ttl = _resolve_session_ttl(session_max_age_seconds)
-    revoked_store = _RevokedSessionStore(runtime_dir)
+    revoked_store = _DbRevokedSessionStore(pool)
+    rate_limiter = _LoginRateLimiter(
+        max_attempts=login_rate_limit_max_attempts,
+        window_seconds=login_rate_limit_window_seconds,
+    )
 
     wb_service = WorkbenchService(
         pool,
@@ -494,12 +688,15 @@ def create_workbench_router(
     scorecard_service = ScorecardService(pool)
     discovery_miner = ProcessDiscoveryMiner(
         pool,
-        runtime_dir=runtime_dir,
-        trajectory_sink=trajectory_sink,
         vllm_client=vllm_client,
     )
 
     router = APIRouter(tags=["workbench"])
+
+    def _effective_actor(identity: _OperatorIdentity, supplied_actor: str) -> str:
+        if identity.is_named_operator:
+            return identity.actor
+        return supplied_actor.strip() or identity.actor
 
     @router.get("/workbench/static/{asset_name}")
     async def get_static_asset(asset_name: str) -> Response:
@@ -516,6 +713,8 @@ def create_workbench_router(
             media_type=media_type,
             headers={
                 "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Cross-Origin-Opener-Policy": "same-origin",
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
             },
@@ -526,32 +725,88 @@ def create_workbench_router(
         header_authed = _has_valid_header_token(request, resolved_token)
         if not header_authed and not _has_csrf_header(request):
             return _json_error(403, "Missing required X-Graphlode-Request: 1 CSRF header")
+        client_ip = request.client.host if request.client else "unknown"
+        retry_after = rate_limiter.check_retry_after(client_ip)
+        if retry_after is not None:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many failed Workbench login attempts; retry later"},
+                headers={"Retry-After": str(retry_after)},
+            )
         try:
             body = await _parse_json_body(request)
             login_req = WorkbenchSessionLoginRequest.model_validate(body)
         except (ValidationError, ValueError) as exc:
             return _json_error(400, str(exc))
 
-        if resolved_token is None:
+        if signing_secret is None and resolved_token is None and not operators_map:
             if not allow_unauthenticated:
                 return _json_error(401, "Invalid or missing Workbench authentication")
-            resp_obj = WorkbenchSessionResponse(authenticated=True, auth_required=False)
+            resp_obj = WorkbenchSessionResponse(
+                authenticated=True,
+                auth_required=False,
+                actor="uds_dev",
+                role="SDM_ADMIN",
+            )
             return JSONResponse(status_code=200, content=resp_obj.model_dump(mode="json"))
 
-        if not hmac.compare_digest(
-            login_req.token.encode("utf-8"),
-            resolved_token.encode("utf-8"),
+        authed_identity: _OperatorIdentity | None = None
+        if login_req.username is not None and login_req.password is not None:
+            cred = operators_map.get(login_req.username.strip())
+            if cred is not None and _verify_operator_password(cred, login_req.password):
+                authed_identity = _OperatorIdentity(
+                    actor=cred.username,
+                    role=cred.role,
+                    is_named_operator=True,
+                )
+        elif (
+            login_req.token is not None
+            and not disable_token_login
+            and resolved_token is not None
+            and hmac.compare_digest(
+                login_req.token.encode("utf-8"),
+                resolved_token.encode("utf-8"),
+            )
         ):
-            return _json_error(401, "Invalid internal RPC token")
+            authed_identity = _OperatorIdentity(
+                actor="sdm_rpc_admin",
+                role="SDM_ADMIN",
+                is_named_operator=False,
+            )
 
+        if authed_identity is None:
+            rate_limiter.record_failure(client_ip)
+            audit_log(
+                _LOGGER,
+                "workbench_login_failed",
+                client_ip=client_ip,
+                username=login_req.username or "<token>",
+            )
+            return _json_error(401, "Invalid Workbench credentials or internal RPC token")
+
+        rate_limiter.clear(client_ip)
+        assert signing_secret is not None
+        min_us = await run_in_threadpool(revoked_store.min_valid_issued_us)
         cookie_val, exp_dt = _mint_session_cookie(
-            resolved_token,
+            signing_secret,
+            actor=authed_identity.actor,
+            role=authed_identity.role,
+            is_named_operator=authed_identity.is_named_operator,
             ttl_seconds=resolved_ttl,
-            min_valid_issued_us=revoked_store.min_valid_issued_us(),
+            min_valid_issued_us=min_us,
+        )
+        audit_log(
+            _LOGGER,
+            "workbench_login_success",
+            actor=authed_identity.actor,
+            role=authed_identity.role,
+            client_ip=client_ip,
         )
         resp_obj = WorkbenchSessionResponse(
             authenticated=True,
             auth_required=True,
+            actor=authed_identity.actor,
+            role=authed_identity.role,
             expires_at=exp_dt,
         )
         response = JSONResponse(status_code=200, content=resp_obj.model_dump(mode="json"))
@@ -571,25 +826,30 @@ def create_workbench_router(
         header_authed = _has_valid_header_token(request, resolved_token)
         if not header_authed and not _has_csrf_header(request):
             return _json_error(403, "Missing required X-Graphlode-Request: 1 CSRF header")
-        if resolved_token is not None:
+        if signing_secret is not None:
             presented = request.cookies.get(SESSION_COOKIE_NAME)
             parsed_cookie = _verify_and_parse_session_cookie(
                 presented,
-                resolved_token,
+                signing_secret,
                 revoked_store=None,
             )
             if parsed_cookie is not None:
-                c_issued_us, c_exp_ts, c_jti = parsed_cookie
-                await run_in_threadpool(
-                    lambda: revoked_store.revoke(
-                        c_jti,
-                        issued_us=c_issued_us,
-                        exp_ts=c_exp_ts,
+                c_issued_us, c_exp_ts, c_jti, c_ident = parsed_cookie
+                try:
+                    await run_in_threadpool(
+                        lambda: revoked_store.revoke(
+                            c_jti,
+                            issued_us=c_issued_us,
+                            exp_ts=c_exp_ts,
+                        )
                     )
-                )
+                    audit_log(_LOGGER, "workbench_logout", actor=c_ident.actor, role=c_ident.role)
+                except psycopg.Error:
+                    _LOGGER.exception("Failed persisting revoked session jti during logout")
+                    return _json_error(503, "Session revocation store temporarily unavailable")
         resp_obj = WorkbenchSessionResponse(
             authenticated=False,
-            auth_required=(resolved_token is not None) or (not allow_unauthenticated),
+            auth_required=(signing_secret is not None) or (not allow_unauthenticated),
         )
         response = JSONResponse(status_code=200, content=resp_obj.model_dump(mode="json"))
         response.set_cookie(
@@ -607,19 +867,22 @@ def create_workbench_router(
         request: Request,
         *,
         mutating: bool,
-        work: Callable[[], Awaitable[BaseModel | Response]],
+        work: Callable[[_OperatorIdentity], Awaitable[BaseModel | Response]],
     ) -> Response:
-        denied = _authorize_rpc_request(
-            request,
-            resolved_token,
-            mutating=mutating,
-            allow_unauthenticated=allow_unauthenticated,
-            revoked_store=revoked_store,
+        identity, denied = await run_in_threadpool(
+            lambda: _authorize_rpc_request(
+                request,
+                resolved_token,
+                signing_secret,
+                mutating=mutating,
+                allow_unauthenticated=allow_unauthenticated,
+                revoked_store=revoked_store,
+            )
         )
-        if denied is not None:
-            return denied
+        if denied is not None or identity is None:
+            return denied or _json_error(401, "Invalid or missing Workbench authentication")
         try:
-            result = await work()
+            result = await work(identity)
             if isinstance(result, Response):
                 return result
             return JSONResponse(status_code=200, content=result.model_dump(mode="json"))
@@ -628,19 +891,24 @@ def create_workbench_router(
 
     async def _exec_ssr(
         request: Request,
-        render_fn: Callable[[bool], str],
+        render_fn: Callable[[bool, _OperatorIdentity], str],
     ) -> Response:
-        if not _is_authenticated(
-            request,
-            resolved_token,
-            allow_unauthenticated=allow_unauthenticated,
-            revoked_store=revoked_store,
-        ):
+        identity, _ = await run_in_threadpool(
+            lambda: _resolve_request_identity(
+                request,
+                resolved_token,
+                signing_secret,
+                allow_unauthenticated=allow_unauthenticated,
+                revoked_store=revoked_store,
+            )
+        )
+        if identity is None:
             return _html_response(render_login_page(next_path=request.url.path))
         try:
             html_body = await run_in_threadpool(
                 render_fn,
-                (resolved_token is not None) or (not allow_unauthenticated),
+                (signing_secret is not None) or (not allow_unauthenticated),
+                identity,
             )
             return _html_response(html_body)
         except Exception as exc:
@@ -651,12 +919,12 @@ def create_workbench_router(
         return await _exec_rpc(
             request,
             mutating=False,
-            work=lambda: run_in_threadpool(wb_service.list_tenants),
+            work=lambda _id: run_in_threadpool(wb_service.list_tenants),
         )
 
     @router.get("/rpc/v1/workbench/tenants/{tenant_id}/scorecard")
     async def get_tenant_scorecard(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             query = _build_scorecard_query(tenant_id, request)
             return await run_in_threadpool(scorecard_service.compute_scorecard, query)
 
@@ -664,7 +932,7 @@ def create_workbench_router(
 
     @router.get("/rpc/v1/workbench/tenants/{tenant_id}/qbr_pack.json")
     async def get_qbr_pack_json(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             query = _build_scorecard_query(tenant_id, request)
             return await run_in_threadpool(scorecard_service.build_qbr_json_pack, query)
 
@@ -672,7 +940,7 @@ def create_workbench_router(
 
     @router.get("/rpc/v1/workbench/tenants/{tenant_id}/qbr_pack.html")
     async def get_qbr_pack_html(tenant_id: str, request: Request) -> Response:
-        async def _work() -> Response:
+        async def _work(_id: _OperatorIdentity) -> Response:
             query = _build_scorecard_query(tenant_id, request)
 
             def _build_html() -> tuple[str, str]:
@@ -688,6 +956,7 @@ def create_workbench_router(
                     "Content-Disposition": f'attachment; filename="qbr_pack_{clean_tid}.html"',
                     "X-Content-Type-Options": "nosniff",
                     "X-Frame-Options": "DENY",
+                    "Cross-Origin-Opener-Policy": "same-origin",
                     "Referrer-Policy": "no-referrer",
                     "Cache-Control": "no-store",
                 },
@@ -700,12 +969,12 @@ def create_workbench_router(
         return await _exec_rpc(
             request,
             mutating=False,
-            work=lambda: run_in_threadpool(wb_service.get_onboarding_state, tenant_id),
+            work=lambda _id: run_in_threadpool(wb_service.get_onboarding_state, tenant_id),
         )
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/riders")
     async def post_contract_rider(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             req = ContractRiderUploadRequest.model_validate(await _parse_json_body(request))
             return await run_in_threadpool(wb_service.upload_contract_rider, tenant_id, req)
 
@@ -713,7 +982,7 @@ def create_workbench_router(
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/diagnostics/dismiss")
     async def post_dismiss_diagnostics(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             req = DiagnosticDismissRequest.model_validate(await _parse_json_body(request))
             return await run_in_threadpool(wb_service.dismiss_diagnostics, tenant_id, req)
 
@@ -721,7 +990,7 @@ def create_workbench_router(
 
     @router.put("/rpc/v1/workbench/tenants/{tenant_id}/studio_mapping")
     async def put_studio_mapping(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             spec = StudioMappingSpec.model_validate(await _parse_json_body(request))
             return await run_in_threadpool(wb_service.upsert_studio_mapping, tenant_id, spec)
 
@@ -729,7 +998,7 @@ def create_workbench_router(
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/runbooks")
     async def post_runbooks(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             body = await _parse_json_body(request)
             if not isinstance(body, list) or not (1 <= len(body) <= 200):
                 raise ValueError("Runbook upload body must be a JSON array of 1..200 items")
@@ -744,15 +1013,24 @@ def create_workbench_router(
         agreement_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             agr_uuid = _parse_uuid_param(agreement_id, "agreement_id")
             req = AgreementSignOffRequest.model_validate(await _parse_json_body(request))
-            return await run_in_threadpool(
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
+            res = await run_in_threadpool(
                 wb_service.sign_off_agreement,
                 tenant_id,
                 agr_uuid,
                 req,
             )
+            audit_log(
+                _LOGGER,
+                "agreement_sign_off",
+                tenant_id=tenant_id,
+                agreement_id=str(agr_uuid),
+                actor=req.actor,
+            )
+            return res
 
         return await _exec_rpc(request, mutating=True, work=_work)
 
@@ -762,15 +1040,24 @@ def create_workbench_router(
         agreement_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             agr_uuid = _parse_uuid_param(agreement_id, "agreement_id")
             req = AgreementTermsUpdateRequest.model_validate(await _parse_json_body(request))
-            return await run_in_threadpool(
+            res = await run_in_threadpool(
                 wb_service.update_agreement_terms,
                 tenant_id,
                 agr_uuid,
                 req,
             )
+            audit_log(
+                _LOGGER,
+                "agreement_terms_updated",
+                tenant_id=tenant_id,
+                agreement_id=str(agr_uuid),
+                actor=identity.actor,
+                sign_off_demoted=res.sign_off_demoted,
+            )
+            return res
 
         return await _exec_rpc(request, mutating=True, work=_work)
 
@@ -801,7 +1088,7 @@ def create_workbench_router(
 
     @router.get("/rpc/v1/workbench/tenants/{tenant_id}/sop_predicates")
     async def get_workbench_sop_predicates(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             status_val, agr_uuid = _parse_sop_filters(request)
             return await run_in_threadpool(
                 lambda: wb_service.list_sop_predicates(
@@ -815,7 +1102,7 @@ def create_workbench_router(
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/sop_predicates")
     async def post_workbench_sop_predicate(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             body = await _parse_json_body(request)
             if (
                 isinstance(body, dict)
@@ -834,7 +1121,7 @@ def create_workbench_router(
         predicate_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
             body = await _parse_json_body(request)
             if (
@@ -844,12 +1131,21 @@ def create_workbench_router(
             ):
                 raise ValueError("Body tenant_id does not match path tenant_id")
             req = SopPredicateApproveRequest.model_validate(body)
-            return await run_in_threadpool(
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
+            res = await run_in_threadpool(
                 wb_service.approve_sop_predicate,
                 tenant_id,
                 pred_uuid,
                 req,
             )
+            audit_log(
+                _LOGGER,
+                "sop_predicate_approved",
+                tenant_id=tenant_id,
+                predicate_id=str(pred_uuid),
+                actor=req.actor,
+            )
+            return res
 
         return await _exec_rpc(request, mutating=True, work=_work)
 
@@ -859,7 +1155,7 @@ def create_workbench_router(
         predicate_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
             body = await _parse_json_body(request)
             if (
@@ -869,18 +1165,27 @@ def create_workbench_router(
             ):
                 raise ValueError("Body tenant_id does not match path tenant_id")
             req = SopPredicateRevokeRequest.model_validate(body)
-            return await run_in_threadpool(
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
+            res = await run_in_threadpool(
                 wb_service.revoke_sop_predicate,
                 tenant_id,
                 pred_uuid,
                 req,
             )
+            audit_log(
+                _LOGGER,
+                "sop_predicate_revoked",
+                tenant_id=tenant_id,
+                predicate_id=str(pred_uuid),
+                actor=req.actor,
+            )
+            return res
 
         return await _exec_rpc(request, mutating=True, work=_work)
 
     @router.get("/rpc/v1/onboarding/sop_predicates")
     async def get_onboarding_sop_predicates(request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             tid = _resolve_onboarding_tenant_id(request)
             status_val, agr_uuid = _parse_sop_filters(request)
             return await run_in_threadpool(
@@ -895,7 +1200,7 @@ def create_workbench_router(
 
     @router.post("/rpc/v1/onboarding/sop_predicates")
     async def post_onboarding_sop_predicate(request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             body = await _parse_json_body(request)
             tid = _resolve_onboarding_tenant_id(request, body)
             req = SopPredicateUpsertRequest.model_validate(body)
@@ -908,11 +1213,12 @@ def create_workbench_router(
         predicate_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
             body = await _parse_json_body(request)
             tid = _resolve_onboarding_tenant_id(request, body)
             req = SopPredicateApproveRequest.model_validate(body)
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
             return await run_in_threadpool(
                 wb_service.approve_sop_predicate,
                 tid,
@@ -927,11 +1233,12 @@ def create_workbench_router(
         predicate_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             pred_uuid = _parse_uuid_param(predicate_id, "predicate_id")
             body = await _parse_json_body(request)
             tid = _resolve_onboarding_tenant_id(request, body)
             req = SopPredicateRevokeRequest.model_validate(body)
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
             return await run_in_threadpool(
                 wb_service.revoke_sop_predicate,
                 tid,
@@ -946,7 +1253,7 @@ def create_workbench_router(
         agreement_id: str,
         request: Request,
     ) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             agr_uuid = _parse_uuid_param(agreement_id, "agreement_id")
             body = await _parse_json_body(request)
             tid = _resolve_onboarding_tenant_id(request, body)
@@ -964,7 +1271,7 @@ def create_workbench_router(
 
     @router.get("/rpc/v1/workbench/tenants/{tenant_id}/triage")
     async def get_tenant_triage(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             raw_status = request.query_params.get("status", "OPEN")
             status_val: TriageQueueStatus | None
             if raw_status == "" or raw_status.upper() == "ALL":
@@ -986,15 +1293,26 @@ def create_workbench_router(
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/triage/batch_resolve")
     async def post_batch_resolve_triage(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             req = BatchTriageResolveRequest.model_validate(await _parse_json_body(request))
-            return await run_in_threadpool(wb_service.batch_resolve_triage, tenant_id, req)
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
+            res = await run_in_threadpool(wb_service.batch_resolve_triage, tenant_id, req)
+            audit_log(
+                _LOGGER,
+                "triage_batch_resolved",
+                tenant_id=tenant_id,
+                actor=req.actor,
+                action=req.action,
+                succeeded=res.succeeded_count,
+                failed=res.failed_count,
+            )
+            return res
 
         return await _exec_rpc(request, mutating=True, work=_work)
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/discovery/mine")
     async def post_discovery_mine(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             req = ProcessDiscoveryRequest.model_validate(await _parse_json_body(request))
             return await run_in_threadpool(discovery_miner.mine_proposals, tenant_id, req)
 
@@ -1002,20 +1320,29 @@ def create_workbench_router(
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/rules/{rule_slug}/undo")
     async def post_undo_rule(tenant_id: str, rule_slug: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
             req = WorkbenchUndoRequest.model_validate(await _parse_json_body(request))
-            return await run_in_threadpool(
+            req = req.model_copy(update={"actor": _effective_actor(identity, req.actor)})
+            res = await run_in_threadpool(
                 wb_service.undo_promoted_rule,
                 tenant_id,
                 rule_slug,
                 req,
             )
+            audit_log(
+                _LOGGER,
+                "rule_undone",
+                tenant_id=tenant_id,
+                rule_slug=rule_slug,
+                actor=req.actor,
+            )
+            return res
 
         return await _exec_rpc(request, mutating=True, work=_work)
 
     @router.post("/rpc/v1/workbench/tenants/{tenant_id}/outbox/drain")
     async def post_drain_outbox(tenant_id: str, request: Request) -> Response:
-        async def _work() -> BaseModel:
+        async def _work(_id: _OperatorIdentity) -> BaseModel:
             limit_val = _parse_int_query(request, "limit", default=25, minimum=1, maximum=100)
             return await run_in_threadpool(
                 lambda: wb_service.drain_outbox(tenant_id, limit=limit_val)
@@ -1031,9 +1358,11 @@ def create_workbench_router(
     async def view_directory(request: Request) -> Response:
         return await _exec_ssr(
             request,
-            lambda auth_req: render_directory_page(
+            lambda auth_req, ident: render_directory_page(
                 wb_service.list_tenants(),
                 auth_required=auth_req,
+                operator_actor=ident.actor if ident.is_named_operator else None,
+                operator_role=ident.role,
             ),
         )
 
@@ -1041,9 +1370,11 @@ def create_workbench_router(
     async def view_scorecard(tenant_id: str, request: Request) -> Response:
         return await _exec_ssr(
             request,
-            lambda auth_req: render_scorecard_page(
+            lambda auth_req, ident: render_scorecard_page(
                 scorecard_service.compute_scorecard(_build_scorecard_query(tenant_id, request)),
                 auth_required=auth_req,
+                operator_actor=ident.actor if ident.is_named_operator else None,
+                operator_role=ident.role,
             ),
         )
 
@@ -1051,9 +1382,11 @@ def create_workbench_router(
     async def view_onboarding(tenant_id: str, request: Request) -> Response:
         return await _exec_ssr(
             request,
-            lambda auth_req: render_onboarding_page(
+            lambda auth_req, ident: render_onboarding_page(
                 wb_service.get_onboarding_state(tenant_id),
                 auth_required=auth_req,
+                operator_actor=ident.actor if ident.is_named_operator else None,
+                operator_role=ident.role,
             ),
         )
 
@@ -1061,9 +1394,11 @@ def create_workbench_router(
     async def view_triage(tenant_id: str, request: Request) -> Response:
         return await _exec_ssr(
             request,
-            lambda auth_req: render_triage_page(
+            lambda auth_req, ident: render_triage_page(
                 wb_service.get_triage_workbench_state(tenant_id),
                 auth_required=auth_req,
+                operator_actor=ident.actor if ident.is_named_operator else None,
+                operator_role=ident.role,
             ),
         )
 

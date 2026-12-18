@@ -5,13 +5,20 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from graphlode.runtime.api import create_runtime_router
+    from graphlode.runtime.api import (
+        create_context_router,
+        create_runtime_router,
+        list_triage_queue,
+        resolve_triage_item,
+        retrieve_context,
+    )
 
 from graphlode.runtime.egm_loop import (
     CriticBackend,
     DeterministicGoldfishCritic,
     DeterministicRulePlanner,
     EgmRuntimeEngine,
+    HybridCascadingPlanner,
     PlannerBackend,
     VllmElephantPlanner,
     VllmGoldfishCritic,
@@ -22,6 +29,13 @@ from graphlode.runtime.fast_cards import FastCardService
 from graphlode.runtime.harness2 import Harness2Compiler
 from graphlode.runtime.models import (
     ClearedResponderSummary,
+    ContextAgreementSummary,
+    ContextClauseSummary,
+    ContextRetrieveRequest,
+    ContextRetrieveResponse,
+    ContextSopPredicateSummary,
+    ContextWaiverSummary,
+    ContextWorkEventSummary,
     ElephantProposal,
     FastCardRequest,
     FastCardResponse,
@@ -62,6 +76,13 @@ from graphlode.runtime.vllm_client import (
 
 __all__ = [
     "ClearedResponderSummary",
+    "ContextAgreementSummary",
+    "ContextClauseSummary",
+    "ContextRetrieveRequest",
+    "ContextRetrieveResponse",
+    "ContextSopPredicateSummary",
+    "ContextWaiverSummary",
+    "ContextWorkEventSummary",
     "CriticBackend",
     "DeterministicGoldfishCritic",
     "DeterministicRulePlanner",
@@ -75,6 +96,7 @@ __all__ = [
     "Harness2CompileRequest",
     "Harness2CompileResponse",
     "Harness2Compiler",
+    "HybridCascadingPlanner",
     "MatchedRunbookSummary",
     "PlannerBackend",
     "ProposedSinkLegSpec",
@@ -106,14 +128,28 @@ __all__ = [
     "VllmOriginSecurityError",
     "VllmTransportError",
     "compute_unsettled_by_engineer",
+    "create_context_router",
     "create_runtime_router",
     "escape_untrusted_evidence",
+    "list_triage_queue",
+    "resolve_triage_item",
+    "retrieve_context",
 ]
+
+_LAZY_API_EXPORTS = frozenset(
+    {
+        "create_context_router",
+        "create_runtime_router",
+        "list_triage_queue",
+        "resolve_triage_item",
+        "retrieve_context",
+    }
+)
 
 
 def __getattr__(name: str) -> Any:
-    if name == "create_runtime_router":
-        from graphlode.runtime.api import create_runtime_router
+    if name in _LAZY_API_EXPORTS:
+        from graphlode.runtime import api as _api
 
-        return create_runtime_router
+        return getattr(_api, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -148,7 +148,15 @@ def test_schema_invariants_and_gl_error_explanations(db_endpoints: DbEndpoints) 
             """
         )
         ops_tables = [str(r[0]) for r in cur.fetchall()]
-        assert ops_tables == ["outbox_queue", "sync_cursors", "triage_queue"]
+        assert ops_tables == [
+            "chain_checkpoints",
+            "outbox_queue",
+            "schema_functions",
+            "sync_cursors",
+            "triage_queue",
+            "wb_revoked_sessions",
+            "wb_session_watermark",
+        ]
 
         cur.execute(
             """
@@ -172,12 +180,12 @@ def test_schema_invariants_and_gl_error_explanations(db_endpoints: DbEndpoints) 
                        'tenant_sop_predicates'
                    ))
                 OR (n.nspname = 'graphlode_ops' AND c.relname IN (
-                       'outbox_queue', 'sync_cursors', 'triage_queue'
+                       'outbox_queue', 'sync_cursors', 'triage_queue', 'chain_checkpoints'
                    ));
             """
         )
         rls_rows = cur.fetchall()
-        assert len(rls_rows) == 10
+        assert len(rls_rows) == 11
         for relname, relrls, relforce in rls_rows:
             assert relrls is True, f"RLS disabled on {relname}"
             assert relforce is True, f"FORCE RLS disabled on {relname}"
@@ -2444,7 +2452,7 @@ def test_v0_1_2_defect_2026_005_set_constraints_immediate_cannot_bypass_trigger(
                 pcur.execute("ROLLBACK TO SAVEPOINT sp_probe_imm; RELEASE SAVEPOINT sp_probe_imm;")
 
         _ = probe
-        assert graphlode.__version__ == "0.2.0"
+        assert graphlode.__version__ == "0.2.1"
     finally:
         pool.close()
         _cleanup_tenant(db_endpoints.control_dsn, tid)

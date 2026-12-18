@@ -1,8 +1,11 @@
 # 04: Sub-150ms Chat-Free P1/P2 Fast Runbook Cards, Zero-Lock Elephant-Goldfish Runtime & 2-Layer Harness² Compiler (`04_runtime_egm_and_fast_cards`)
 
 *   **Author:** rsabawi
-*   **Status:** Approved
+*   **Status:** Approved (Amended in `v0.2.1` — see [10_v0_2_0_sop_savepoint_and_commercial_engine.md](./10_v0_2_0_sop_savepoint_and_commercial_engine.md))
 *   **Date:** 2026-12-09
+
+> [!NOTE]
+> **v0.2.1 Errata:** `custom_fields` are wrapped inside `<UNTRUSTED_EVIDENCE>` XML escaping; `OutboxNoteInput.note_body_md` renders from deterministic server templates; `HybridCascadingPlanner` + `GL010` repair handlers extend the planner; HNSW lookups filter strictly by `(canonical_payload->>'embedding_model') = model_id`; `vllm_client.py` uses a bounded shared DNS executor (`max_workers=4`); `resolve_triage_item` uses atomic `OPEN -> PROMOTING` claims; `GET`/`POST /rpc/v1/context/retrieve` added in `v0.2.0`.
 
 --------------------------------------------------------------------------------
 

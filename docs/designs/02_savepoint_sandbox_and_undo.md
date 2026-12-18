@@ -1,8 +1,11 @@
 # 02: Speculative Savepoint Sandbox, Behavioral-Contrast Probe, 60-Second Undo & `mail.mt_note` Outbox (`02_savepoint_sandbox_and_undo`)
 
 *   **Author:** rsabawi
-*   **Status:** Approved
+*   **Status:** Approved (Amended in `v0.2.1` — see [10_v0_2_0_sop_savepoint_and_commercial_engine.md](./10_v0_2_0_sop_savepoint_and_commercial_engine.md))
 *   **Date:** 2026-12-08
+
+> [!NOTE]
+> **v0.2.1 Errata:** Connection pooling migrated from hand-rolled `LifoQueue` to `psycopg-pool==3.3.4` (`7 / 24` SBOM); caller `cypher_calls` on `/rpc/v1/sandbox/dry_run` are rejected (`forbid_cypher_calls=True`); ledger sealing moved to `DEFERRABLE INITIALLY DEFERRED` `trg_99` with partitioned advisory locks (`1 -> 0 -> 2`) and $O(\Delta)$ `chain_checkpoints`; `OutboxWorker` uses `>= 45s` `IN_FLIGHT` leases, `UNDO_REQUESTED` crash reconciliation, and dedicated `worker-vlan` (`graphlode-worker`) execution; `verify_chain_integrity()` was removed from the hot Undo commit path.
 
 --------------------------------------------------------------------------------
 

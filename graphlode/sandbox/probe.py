@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -15,6 +15,7 @@ import psycopg
 from psycopg import pq
 
 from graphlode.db.errors import map_psycopg_error
+from graphlode.db.tx import LOCK_DOMAIN_METADATA
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.models import (
     BehavioralContrastReport,
@@ -134,7 +135,7 @@ eng_slices AS (
             pg_catalog.jsonb_build_object(
                 'engineer_id', cl3.engineer_id,
                 'net_hours', cl3.eng_net_hours::NUMERIC(10,2)::TEXT,
-                'loaded_hourly_cost', COALESCE(ca3.loaded_hourly_cost, 0.00)::NUMERIC(10,2)::TEXT
+                'loaded_hourly_cost', '0.00'
             )
             ORDER BY cl3.engineer_id ASC
         ) AS engineer_slices
@@ -150,8 +151,6 @@ eng_slices AS (
            GROUP BY cl_s.event_id, cl_s.engineer_id
           HAVING SUM(cl_s.credit_hours - cl_s.debit_hours) > 0
       ) cl3
-      LEFT JOIN graphlode.capacity_allocations ca3
-        ON ca3.engineer_id = cl3.engineer_id
      GROUP BY cl3.event_id
 )
 SELECT
@@ -166,7 +165,7 @@ SELECT
     er.rate_tier,
     er.net_source_hours,
     er.baseline_engineer_id,
-    COALESCE(ca.loaded_hourly_cost, 0.00) AS loaded_hourly_cost,
+    0.00::NUMERIC(10,2) AS loaded_hourly_cost,
     er.baseline_prepaid_net_hours,
     er.baseline_hard_cash,
     er.baseline_salaried_hours,
@@ -177,8 +176,6 @@ SELECT
     er.external_agreement_ref,
     er.service_timestamp
   FROM event_rollup er
-  LEFT JOIN graphlode.capacity_allocations ca
-    ON ca.engineer_id = er.baseline_engineer_id
   LEFT JOIN bucket_set bs
     ON bs.event_id = er.event_id
   LEFT JOIN eng_slices es
@@ -378,52 +375,6 @@ class BehavioralProbeRunner:
         )
 
     @staticmethod
-    def _compute_candidate_value(
-        snap: SettledTicketSnapshot,
-        rule: CandidateRuleSpec,
-        *,
-        clause_rate_overrides: Mapping[str, Any] | None = None,
-    ) -> Decimal:
-        if rule.target_realization_class in ("HARD_EXTERNAL_CASH", "QBR_GOODWILL_MEMO"):
-            unit_rate: Decimal | None = None
-            if clause_rate_overrides is not None:
-                ov = clause_rate_overrides.get(snap.rate_tier) or clause_rate_overrides.get(
-                    "STANDARD"
-                )
-                if ov is not None:
-                    unit_rate = Decimal(str(ov))
-            if unit_rate is None:
-                raw_rate = snap.rate_card_matrix.get(
-                    snap.rate_tier,
-                    snap.rate_card_matrix.get("STANDARD", 0),
-                )
-                unit_rate = Decimal(str(raw_rate))
-            slices = snap.engineer_slices or (
-                (snap.baseline_engineer_id, snap.net_hours, snap.loaded_hourly_cost),
-            )
-            return sum(
-                (
-                    (hrs * unit_rate * rule.rate_multiplier).quantize(
-                        _TWO_DEC, rounding=ROUND_HALF_UP
-                    )
-                    for _eng, hrs, _cost in slices
-                ),
-                Decimal("0.00"),
-            )
-        if rule.target_realization_class == "INTERCEPTED_SALARIED_HOURS":
-            slices = snap.engineer_slices or (
-                (snap.baseline_engineer_id, snap.net_hours, snap.loaded_hourly_cost),
-            )
-            return sum(
-                (
-                    (hrs * cost * rule.rate_multiplier).quantize(_TWO_DEC, rounding=ROUND_HALF_UP)
-                    for _eng, hrs, cost in slices
-                ),
-                Decimal("0.00"),
-            )
-        return Decimal("0.00")
-
-    @staticmethod
     def _verify_step_c_on_conn(
         conn: psycopg.Connection[Any],
         *,
@@ -456,6 +407,12 @@ class BehavioralProbeRunner:
                 cur.execute(
                     "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
                     (tenant_id,),
+                )
+                # Acquire canonical metadata lock BEFORE updating domain_entities inside the
+                # rolled-back SAVEPOINT to eliminate row-lock deadlocks with promote/undo (C-B11).
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tenant_id, LOCK_DOMAIN_METADATA),
                 )
                 # Supersede any active rule_revision sharing rule_slug inside this rolled-back tx
                 cur.execute(

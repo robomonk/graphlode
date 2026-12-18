@@ -1,0 +1,97 @@
+# Official Private-VLAN Deployment Override Template (ESC-06 Option A)
+#
+# Core `docker-compose.yml` keeps `db-vlan`, `sandbox-vlan`, and `worker-vlan` strictly on
+# `graphlode_internal` (`internal: true`, zero host ports).
+#
+# Copy this file to `docker-compose.override.yml` on customer Node 1 and customize IPs/certs to:
+#   1. Mount customer-CA-signed :ro TLS certs into PostgreSQL (`SAN=DNS:db-vlan`) and enforce
+#      `sslmode=verify-full` across migrator-vlan, sandbox-vlan, and worker-vlan via discrete PG
+#      variables (safe for special-character passwords and `*_PASSWORD_FILE` Docker secrets).
+#   2. Terminate LAN HTTPS for SDM browsers via a minimal Apache-2.0 Caddy reverse-proxy sidecar
+#      using a mounted Caddyfile (`docker/caddy/Caddyfile.private-vlan.example`), dual-homed on
+#      `graphlode_internal` + `graphlode_lan_ingress` and bound strictly to Node 1's private VLAN IP.
+#   3. Route outbound RPC strictly to the customer's internal External-Odoo & Node 2 vLLM IPs
+#      using a host firewall / VLAN allowlist network (`graphlode_vlan_egress`).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml --profile private-vlan up -d
+
+services:
+  db-vlan:
+    volumes:
+      - ./certs/db-server.crt:/var/lib/postgresql/tls/server.crt:ro
+      - ./certs/db-server.key:/var/lib/postgresql/tls/server.key:ro
+
+  migrator-vlan:
+    environment:
+      GRAPHLODE_PG_SSLMODE: verify-full
+      GRAPHLODE_PG_SSLROOTCERT: /etc/ssl/certs/graphlode-ca.crt
+    volumes:
+      - ./certs/ca.crt:/etc/ssl/certs/graphlode-ca.crt:ro
+
+  sandbox-vlan:
+    networks:
+      - graphlode_internal
+      - graphlode_vlan_egress
+    environment:
+      GRAPHLODE_PG_SSLMODE: verify-full
+      GRAPHLODE_PG_SSLROOTCERT: /etc/ssl/certs/graphlode-ca.crt
+      GRAPHLODE_TRUST_X_FORWARDED_PROTO: "1"
+    volumes:
+      - ./certs/ca.crt:/etc/ssl/certs/graphlode-ca.crt:ro
+
+  worker-vlan:
+    networks:
+      - graphlode_internal
+      - graphlode_vlan_egress
+    environment:
+      GRAPHLODE_PG_SSLMODE: verify-full
+      GRAPHLODE_PG_SSLROOTCERT: /etc/ssl/certs/graphlode-ca.crt
+    volumes:
+      - ./certs/ca.crt:/etc/ssl/certs/graphlode-ca.crt:ro
+
+  # Minimal permissive (Apache-2.0) LAN TLS reverse-proxy terminating HTTPS for /workbench.
+  # Replace 10.10.20.10 with Node 1's private VLAN IP (NEVER bind to 0.0.0.0 / public internet).
+  ingress-tls-vlan:
+    image: caddy:2.9.1-alpine@sha256:cf1bd22f2415bc99b785ece1df2c49d32985ac4ac42d84df335be17350593693
+    profiles: ["private-vlan"]
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /data:rw,noexec,nosuid,size=16m
+      - /config:rw,noexec,nosuid,size=16m
+    networks:
+      - graphlode_internal
+      - graphlode_lan_ingress
+    ports:
+      - "10.10.20.10:443:8443"
+    volumes:
+      - ./docker/caddy/Caddyfile.private-vlan.example:/etc/caddy/Caddyfile:ro
+      - ./certs/workbench.crt:/etc/caddy/workbench.crt:ro
+      - ./certs/workbench.key:/etc/caddy/workbench.key:ro
+    command:
+      - caddy
+      - run
+      - --config
+      - /etc/caddy/Caddyfile
+      - --adapter
+      - caddyfile
+
+networks:
+  # Non-internal bridge required by Docker to forward host port `10.10.20.10:443 -> 8443`.
+  # Host firewall / nftables MUST restrict inbound access strictly to the customer SDM LAN CIDR.
+  graphlode_lan_ingress:
+    driver: bridge
+  # Host firewall / nftables MUST restrict egress from this bridge strictly to:
+  #   - Customer External-Odoo IP:443
+  #   - Node 2 Private vLLM IP:8000 (or TLS port)
+  #   - Zero 0.0.0.0/0 internet route
+  graphlode_vlan_egress:
+    driver: bridge

@@ -134,9 +134,7 @@ def build_bilingual_test_pdf(
         "/CMapType 2 def\n"
         "1 begincodespacerange\n"
         "<0000> <FFFF>\n"
-        "endcodespacerange\n"
-        + "\n".join(bfchar_lines)
-        + "\nendcmap\n"
+        "endcodespacerange\n" + "\n".join(bfchar_lines) + "\nendcmap\n"
         "CMapName currentdict /CMap defineresource pop\n"
         "end\n"
         "end\n"
@@ -530,9 +528,10 @@ def test_deterministic_hash_embedding_provider_l2_norm_and_zero_norm_fallback() 
         assert math.isclose(norm, 1.0, rel_tol=1e-6)
 
     # Repeat call is deterministic
-    assert provider.embed_texts(["Clause 4.2 Out of Scope: Active Directory schema migration"])[
-        0
-    ] == vecs[0]
+    assert (
+        provider.embed_texts(["Clause 4.2 Out of Scope: Active Directory schema migration"])[0]
+        == vecs[0]
+    )
 
     # Empty / whitespace input falls back to unit basis vector [1.0, 0.0, ...]
     assert vecs[2][0] == 1.0

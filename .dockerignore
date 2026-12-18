@@ -1,14 +1,20 @@
+# Exclude non-runtime files from Docker build contexts (C-N03)
 .git/
+.gitignore
 .venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.hypothesis/
-.vscode/
 .env
 .env.*
-!.env.example
-.graphlode/
 artifacts/
+docs/
+founder/
+scripts/
+tests/
+*.md
+*.tar.gz
+*.sha256
 __pycache__/
 *.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/

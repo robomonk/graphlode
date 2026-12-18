@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -19,9 +21,26 @@ from graphlode.db.errors import (
     TenantContextError,
     map_psycopg_error,
 )
+from graphlode.db.tx import audit_log, configure_json_logging
 from graphlode.sandbox.models import OutboxClaimedItem, OutboxDrainResponse, OutboxNoteInput
 
 _TENANT_RE = re.compile(r"^[a-z0-9_]{3,48}$")
+_outbox_logger = configure_json_logging()
+_DEFAULT_SPOOL_MAX_BYTES = 16 * 1024 * 1024
+_DEFAULT_SPOOL_MAX_FILES = 8
+_DEFAULT_LEASE_SECONDS = 45
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Loop os.write() until all bytes are written, preventing short-write JSONL truncation."""
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write (0 bytes) while appending to outbox spool")
+        written += n
 
 
 def validate_tenant_slug(tenant_id: str) -> str:
@@ -120,10 +139,46 @@ class CompositeOutboxTransport:
 
 
 class LocalSpoolTransport:
-    """Offline archive-pov spool writing JSONL receipts under .graphlode/runtime/outbox_spool."""
+    """Offline archive-pov spool writing bounded, flock-locked JSONL receipts."""
 
-    def __init__(self, runtime_dir: Path) -> None:
+    def __init__(
+        self,
+        runtime_dir: Path,
+        *,
+        max_bytes_per_file: int | None = None,
+        max_rotated_files: int | None = None,
+    ) -> None:
         self._runtime_dir = runtime_dir
+        raw_mb = os.environ.get("GRAPHLODE_OUTBOX_SPOOL_MAX_BYTES", "").strip()
+        raw_mf = os.environ.get("GRAPHLODE_OUTBOX_SPOOL_MAX_FILES", "").strip()
+        self._max_bytes = (
+            max_bytes_per_file
+            if max_bytes_per_file is not None
+            else (int(raw_mb) if raw_mb else _DEFAULT_SPOOL_MAX_BYTES)
+        )
+        self._max_files = (
+            max_rotated_files
+            if max_rotated_files is not None
+            else (int(raw_mf) if raw_mf else _DEFAULT_SPOOL_MAX_FILES)
+        )
+
+    def _rotate_if_needed(self, spool_file: Path, incoming_len: int) -> None:
+        if not spool_file.exists():
+            return
+        if spool_file.stat().st_size + incoming_len <= self._max_bytes:
+            return
+        for idx in range(self._max_files - 1, 0, -1):
+            src = spool_file.with_name(f"notes.{idx}.jsonl")
+            dst = spool_file.with_name(f"notes.{idx + 1}.jsonl")
+            if src.exists():
+                if idx + 1 > self._max_files:
+                    src.unlink(missing_ok=True)
+                else:
+                    os.replace(src, dst)
+        if self._max_files >= 1:
+            os.replace(spool_file, spool_file.with_name("notes.1.jsonl"))
+        else:
+            spool_file.unlink(missing_ok=True)
 
     def deliver(self, item: OutboxClaimedItem) -> str:
         assert_internal_chatter_safe(item)
@@ -133,6 +188,7 @@ class LocalSpoolTransport:
         os.chmod(spool_dir, 0o700)
 
         spool_file = spool_dir / "notes.jsonl"
+        lock_file = spool_dir / ".notes.lock"
         receipt = f"spool://{tid}/{item.outbox_id}"
         payload = {
             "receipt": receipt,
@@ -154,13 +210,23 @@ class LocalSpoolTransport:
             "note_body_md": item.note_body_md,
         }
         line = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-        fd = os.open(spool_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, line)
-            os.fsync(fd)
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            self._rotate_if_needed(spool_file, len(line))
+            fd = os.open(spool_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all_fd(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         finally:
-            os.close(fd)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
         return receipt
 
 
@@ -251,13 +317,25 @@ def insert_outbox_note_on_cursor(
 class OutboxService:
     """Stages internal mail.mt_note rows into graphlode_ops.outbox_queue."""
 
-    def __init__(self, app_dsn: str, *, default_grace_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        app_dsn: str,
+        *,
+        default_grace_seconds: int = 60,
+        pool: Any | None = None,
+    ) -> None:
         self._app_dsn = app_dsn
         self._default_grace_seconds = default_grace_seconds
+        self._pool = pool
 
     @property
     def default_grace_seconds(self) -> int:
         return self._default_grace_seconds
+
+    def _borrow_connection(self) -> Any:
+        if self._pool is not None:
+            return self._pool.connection()
+        return psycopg.connect(self._app_dsn, autocommit=False, connect_timeout=5)
 
     def enqueue_note(
         self,
@@ -285,7 +363,7 @@ class OutboxService:
                 )
 
         try:
-            with psycopg.connect(self._app_dsn, autocommit=False) as owned_conn:
+            with self._borrow_connection() as owned_conn:
                 with owned_conn.cursor() as cur:
                     cur.execute("SET LOCAL lock_timeout = '250ms';")
                     cur.execute("SET LOCAL statement_timeout = '2s';")
@@ -310,15 +388,102 @@ class OutboxService:
 
 
 class OutboxWorker:
-    """Three-phase lease-based outbox drain holding zero DB connections across transport I/O."""
+    """Three-phase lease-based outbox drain with crash-safe IN_FLIGHT/UNDO_REQUESTED & pooling."""
 
-    def __init__(self, app_dsn: str, transport: OutboxTransport) -> None:
+    def __init__(
+        self,
+        app_dsn: str,
+        transport: OutboxTransport,
+        *,
+        pool: Any | None = None,
+        lease_seconds: int = _DEFAULT_LEASE_SECONDS,
+    ) -> None:
         self._app_dsn = app_dsn
         self._transport = transport
+        self._pool = pool
+        self._lease_seconds = max(45, int(lease_seconds))
+
+    def _borrow_connection(self) -> Any:
+        if self._pool is not None:
+            return self._pool.connection()
+        return psycopg.connect(self._app_dsn, autocommit=False, connect_timeout=5)
+
+    def _reconcile_expired_undo_requests(self, tenant_id: str) -> int:
+        """Sweep crashed UNDO_REQUESTED IN_FLIGHT rows past lease_expires_at and retract."""
+        retracted = 0
+        with self._borrow_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tenant_id,),
+                )
+                cur.execute(
+                    """
+                    SELECT outbox_id, event_id, agreement_id, target_system,
+                           target_model, target_record_ref, external_receipt_ref
+                      FROM graphlode_ops.outbox_queue
+                     WHERE tenant_id = %s
+                       AND status = 'UNDO_REQUESTED'
+                       AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                     FOR UPDATE SKIP LOCKED;
+                    """,
+                    (tenant_id,),
+                )
+                rows = cur.fetchall()
+                for r in rows:
+                    obx_id, ev_id, agr_id, tgt_sys, tgt_mod, tgt_ref, ext_rcpt = r
+                    cur.execute(
+                        """
+                        UPDATE graphlode_ops.outbox_queue
+                           SET status = 'CANCELLED_BY_UNDO',
+                               cancelled_at = COALESCE(cancelled_at, now()),
+                               lease_expires_at = NULL
+                         WHERE outbox_id = %s;
+                        """,
+                        (obx_id,),
+                    )
+                    retract_body = build_undo_retraction_body(
+                        original_outbox_id=obx_id
+                        if isinstance(obx_id, UUID)
+                        else UUID(str(obx_id)),
+                        external_receipt_ref=str(ext_rcpt or "crash_reconciled"),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode_ops.outbox_queue (
+                            tenant_id, event_id, agreement_id, tx_batch_id, rule_entity_uid,
+                            supersedes_outbox_id, idempotency_key, target_system, target_model,
+                            target_record_ref, subtype_xmlid, is_internal,
+                            recipient_partner_ids, email_to, note_body_md, deliver_after
+                        ) VALUES (
+                            %s, %s, %s, NULL, NULL,
+                            %s, %s, %s, %s,
+                            %s, 'mail.mt_note', true,
+                            '{}'::bigint[], NULL, %s, now()
+                        )
+                        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;
+                        """,
+                        (
+                            tenant_id,
+                            ev_id,
+                            agr_id,
+                            obx_id,
+                            f"undo:{obx_id}",
+                            tgt_sys,
+                            tgt_mod,
+                            tgt_ref,
+                            retract_body,
+                        ),
+                    )
+                    retracted += 1
+            conn.commit()
+        return retracted
 
     def _claim_due_items(self, tenant_id: str, limit: int) -> list[OutboxClaimedItem]:
         try:
-            with psycopg.connect(self._app_dsn, autocommit=False) as conn:
+            with self._borrow_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SET LOCAL lock_timeout = '250ms';")
                     cur.execute("SET LOCAL statement_timeout = '2s';")
@@ -332,16 +497,27 @@ class OutboxWorker:
                             SELECT outbox_id
                               FROM graphlode_ops.outbox_queue
                              WHERE tenant_id = %s
-                               AND status = 'PENDING'
-                               AND deliver_after <= now()
+                               AND (
+                                   (status = 'PENDING' AND deliver_after <= now())
+                                   OR (
+                                       status = 'IN_FLIGHT'
+                                       AND lease_expires_at IS NOT NULL
+                                       AND lease_expires_at <= now()
+                                   )
+                               )
                              ORDER BY deliver_after ASC, created_at ASC
                              LIMIT %s
                              FOR UPDATE SKIP LOCKED
                         )
                         UPDATE graphlode_ops.outbox_queue oq
-                           SET attempt_count = oq.attempt_count + 1,
+                           SET status = 'IN_FLIGHT',
+                               attempt_count = oq.attempt_count + 1,
+                               lease_expires_at = now() + make_interval(secs => %s),
                                deliver_after = now() + make_interval(
-                                   secs => least(300, (5 * (2 ^ oq.attempt_count))::int)
+                                   secs => greatest(
+                                       %s,
+                                       least(300, (5 * (2 ^ least(oq.attempt_count, 10)))::int)
+                                   )
                                )
                           FROM due
                          WHERE oq.outbox_id = due.outbox_id
@@ -364,7 +540,7 @@ class OutboxWorker:
                             oq.attempt_count,
                             oq.max_attempts;
                         """,
-                        (tenant_id, limit),
+                        (tenant_id, limit, self._lease_seconds, self._lease_seconds),
                     )
                     rows = cur.fetchall()
                 conn.commit()
@@ -404,9 +580,11 @@ class OutboxWorker:
         receipt: str | None,
         error_msg: str | None,
         permanent_failure: bool = False,
+        conn: psycopg.Connection[Any] | None = None,
     ) -> str:
-        with psycopg.connect(self._app_dsn, autocommit=False) as conn:
-            with conn.cursor() as cur:
+        ctx = nullcontext(conn) if conn is not None else self._borrow_connection()
+        with ctx as active_conn:
+            with active_conn.cursor() as cur:
                 cur.execute("SET LOCAL lock_timeout = '250ms';")
                 cur.execute("SET LOCAL statement_timeout = '2s';")
                 cur.execute(
@@ -426,24 +604,28 @@ class OutboxWorker:
                 current_status = str(status_row[0]) if status_row else "MISSING"
 
                 if receipt is not None:
-                    if current_status == "PENDING":
+                    if current_status in ("PENDING", "IN_FLIGHT"):
                         cur.execute(
                             """
                             UPDATE graphlode_ops.outbox_queue
                                SET status = 'DISPATCHED',
                                    external_receipt_ref = %s,
                                    dispatched_at = now(),
+                                   lease_expires_at = NULL,
                                    last_error = NULL
                              WHERE outbox_id = %s;
                             """,
                             (receipt, item.outbox_id),
                         )
                         outcome = "dispatched"
-                    elif current_status == "CANCELLED_BY_UNDO":
+                    elif current_status in ("CANCELLED_BY_UNDO", "UNDO_REQUESTED"):
                         cur.execute(
                             """
                             UPDATE graphlode_ops.outbox_queue
-                               SET external_receipt_ref = %s
+                               SET status = 'CANCELLED_BY_UNDO',
+                                   external_receipt_ref = %s,
+                                   cancelled_at = COALESCE(cancelled_at, now()),
+                                   lease_expires_at = NULL
                              WHERE outbox_id = %s;
                             """,
                             (receipt, item.outbox_id),
@@ -484,7 +666,7 @@ class OutboxWorker:
                         outcome = "noop"
                 else:
                     sanitized = (error_msg or "transport_delivery_error")[:500]
-                    if current_status == "PENDING":
+                    if current_status in ("PENDING", "IN_FLIGHT"):
                         next_status = (
                             "DEAD_LETTER"
                             if (permanent_failure or item.attempt_count >= item.max_attempts)
@@ -494,25 +676,50 @@ class OutboxWorker:
                             """
                             UPDATE graphlode_ops.outbox_queue
                                SET status = %s,
+                                   lease_expires_at = NULL,
                                    last_error = %s
                              WHERE outbox_id = %s;
                             """,
                             (next_status, sanitized, item.outbox_id),
                         )
+                        if next_status == "DEAD_LETTER":
+                            audit_log(
+                                _outbox_logger,
+                                "outbox.dead_lettered",
+                                tenant_id=item.tenant_id,
+                                outbox_id=str(item.outbox_id),
+                                attempt_count=item.attempt_count,
+                                error=sanitized,
+                            )
                         outcome = "dead_lettered" if next_status == "DEAD_LETTER" else "retried"
+                    elif current_status == "UNDO_REQUESTED":
+                        cur.execute(
+                            """
+                            UPDATE graphlode_ops.outbox_queue
+                               SET status = 'CANCELLED_BY_UNDO',
+                                   cancelled_at = COALESCE(cancelled_at, now()),
+                                   lease_expires_at = NULL,
+                                   last_error = %s
+                             WHERE outbox_id = %s;
+                            """,
+                            (sanitized, item.outbox_id),
+                        )
+                        outcome = "noop"
                     else:
                         outcome = "noop"
-            conn.commit()
+            if conn is None:
+                active_conn.commit()
             return outcome
 
     def drain_tenant_batch(self, tenant_id: str, limit: int = 25) -> OutboxDrainResponse:
-        """Execute Phase A (claim), Phase B (lock-free deliver), and Phase C (finalize)."""
+        """Execute Phase A (claim), Phase B (lock-free deliver), and Phase C (batched finalize)."""
         tid = validate_tenant_slug(tenant_id)
+        retracted_race = self._reconcile_expired_undo_requests(tid)
         claimed = self._claim_due_items(tid, limit)
         dispatched = 0
         dead_lettered = 0
-        retracted_race = 0
 
+        results: list[tuple[OutboxClaimedItem, str | None, str | None, bool]] = []
         for item in claimed:
             receipt: str | None = None
             err_msg: str | None = None
@@ -524,19 +731,25 @@ class OutboxWorker:
                 err_msg = f"{type(exc).__name__}: {exc}"
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
+            results.append((item, receipt, err_msg, permanent))
 
-            outcome = self._finalize_item(
-                item,
-                receipt=receipt,
-                error_msg=err_msg,
-                permanent_failure=permanent,
-            )
-            if outcome == "dispatched":
-                dispatched += 1
-            elif outcome == "dead_lettered":
-                dead_lettered += 1
-            elif outcome == "retracted_race":
-                retracted_race += 1
+        if results:
+            with self._borrow_connection() as conn:
+                for item, receipt, err_msg, permanent in results:
+                    outcome = self._finalize_item(
+                        item,
+                        receipt=receipt,
+                        error_msg=err_msg,
+                        permanent_failure=permanent,
+                        conn=conn,
+                    )
+                    if outcome == "dispatched":
+                        dispatched += 1
+                    elif outcome == "dead_lettered":
+                        dead_lettered += 1
+                    elif outcome == "retracted_race":
+                        retracted_race += 1
+                conn.commit()
 
         return OutboxDrainResponse(
             tenant_id=tid,
@@ -545,3 +758,118 @@ class OutboxWorker:
             dead_lettered_count=dead_lettered,
             retracted_race_count=retracted_race,
         )
+
+    def list_dead_letters(self, tenant_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """List DEAD_LETTER outbox rows for Zero-SSH operator inspection (C-B07)."""
+        tid = validate_tenant_slug(tenant_id)
+        with self._borrow_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    SELECT outbox_id, event_id, agreement_id, idempotency_key,
+                           target_system, target_model, target_record_ref,
+                           attempt_count, max_attempts, last_error, created_at
+                      FROM graphlode_ops.outbox_queue
+                     WHERE tenant_id = %s
+                       AND status = 'DEAD_LETTER'
+                     ORDER BY created_at DESC
+                     LIMIT %s;
+                    """,
+                    (tid, max(1, min(limit, 500))),
+                )
+                rows = cur.fetchall()
+            conn.rollback()
+        return [
+            {
+                "outbox_id": str(r[0]),
+                "event_id": str(r[1]),
+                "agreement_id": str(r[2]),
+                "idempotency_key": str(r[3]),
+                "target_system": str(r[4]),
+                "target_model": str(r[5]),
+                "target_record_ref": str(r[6]),
+                "attempt_count": int(r[7]),
+                "max_attempts": int(r[8]),
+                "last_error": str(r[9]) if r[9] is not None else None,
+                "created_at": r[10].isoformat() if r[10] is not None else None,
+            }
+            for r in rows
+        ]
+
+    def requeue_dead_letter(self, tenant_id: str, outbox_id: UUID) -> bool:
+        """Reset a DEAD_LETTER item back to PENDING with attempt_count = 0 (C-B07)."""
+        tid = validate_tenant_slug(tenant_id)
+        with self._borrow_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode_ops.outbox_queue
+                       SET status = 'PENDING',
+                           attempt_count = 0,
+                           deliver_after = now(),
+                           lease_expires_at = NULL,
+                           last_error = NULL
+                     WHERE tenant_id = %s
+                       AND outbox_id = %s
+                       AND status = 'DEAD_LETTER'
+                    RETURNING outbox_id;
+                    """,
+                    (tid, outbox_id),
+                )
+                updated = cur.fetchone() is not None
+            conn.commit()
+        if updated:
+            audit_log(
+                _outbox_logger,
+                "outbox.dead_letter_requeued",
+                tenant_id=tid,
+                outbox_id=str(outbox_id),
+            )
+        return updated
+
+    def dismiss_dead_letter(self, tenant_id: str, outbox_id: UUID) -> bool:
+        """Dismiss a DEAD_LETTER item (`CANCELLED_BY_UNDO`) to restore healthy status (C-B07)."""
+        tid = validate_tenant_slug(tenant_id)
+        with self._borrow_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '250ms';")
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
+                    (tid,),
+                )
+                cur.execute(
+                    """
+                    UPDATE graphlode_ops.outbox_queue
+                       SET status = 'CANCELLED_BY_UNDO',
+                           cancelled_at = now(),
+                           lease_expires_at = NULL
+                     WHERE tenant_id = %s
+                       AND outbox_id = %s
+                       AND status = 'DEAD_LETTER'
+                    RETURNING outbox_id;
+                    """,
+                    (tid, outbox_id),
+                )
+                updated = cur.fetchone() is not None
+            conn.commit()
+        if updated:
+            audit_log(
+                _outbox_logger,
+                "outbox.dead_letter_dismissed",
+                tenant_id=tid,
+                outbox_id=str(outbox_id),
+            )
+        return updated

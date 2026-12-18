@@ -1209,9 +1209,16 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
             assert cl_rows[0][1] is True and cl_rows[0][2] is True
             assert cl_rows[1][1] is False and cl_rows[1][2] is True
 
-            # Verify every domain_entities row maps to 1 vertex in ag_<tid> (0 shadow vertices)
-            vcur.execute("SELECT entity_uid FROM graphlode.domain_entities;")
-            for (e_uid,) in vcur.fetchall():
+            # Verify multi-hop ontology rows map 1:1 to AGE vertices, while pruned leaf types
+            # (timesheet_entry, chatter_message, etc. per TRIZ-05 / C-M08) have 0 AGE vertices.
+            pruned_leaves = {
+                "timesheet_entry",
+                "chatter_message",
+                "x_studio_mapping",
+                "ingestion_diagnostic_report",
+            }
+            vcur.execute("SELECT entity_uid, entity_type FROM graphlode.domain_entities;")
+            for e_uid, e_type in vcur.fetchall():
                 vcur.execute(
                     """
                     SELECT * FROM graphlode.exec_cypher(
@@ -1222,7 +1229,8 @@ def test_ingestion_coordinator_four_role_microbatch_fk_guard_supersession_and_bi
                     (json.dumps({"uid": str(e_uid)}),),
                 )
                 cnt_row = vcur.fetchone()
-                assert cnt_row is not None and int(str(cnt_row[0])) == 1
+                expected_cnt = 0 if e_type in pruned_leaves else 1
+                assert cnt_row is not None and int(str(cnt_row[0])) == expected_cnt
 
             # Verify 0 ContractClause vertices have null/missing entity_uid
             vcur.execute(

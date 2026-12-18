@@ -1115,7 +1115,10 @@ def test_defect_2026_014_scrub_only_non_customer_entities_and_odoo_export(tmp_pa
     with zipfile.ZipFile(out_zip) as zf:
         names = set(zf.namelist())
         assert "scrub_entities.jsonl" not in names
-        msa = zf.read("contracts/msa.txt").decode("utf-8")
+        assert "contracts/msa.txt" not in names
+        doc_contracts = [n for n in names if n.startswith("contracts/DOC_") and n.endswith(".txt")]
+        assert len(doc_contracts) == 1
+        msa = zf.read(doc_contracts[0]).decode("utf-8")
         chatter_txt = zf.read("chatter.jsonl").decode("utf-8")
     for pii in (
         "Quokka Synth MSP Pty Ltd",

@@ -247,6 +247,7 @@ class GroundedEntityRecord:
     payload: dict[str, Any]
     in_service_window: bool
     author_is_internal_staff: bool | None
+    clause_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +259,7 @@ class GroundedEngineerRecord:
     shift_minutes_free: int
     loaded_hourly_cost: Decimal
     is_cleared: bool
+    skill_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -426,6 +428,188 @@ class DeterministicRulePlanner:
             f"rate_tier={snapshot.rate_tier} unsettled={snapshot.total_unsettled_hours}h"
         )
 
+        # Helper to derive expected realization_class from agreement routing / engineer skill_tags
+        def _resolve_variation_rc(eng_id: str) -> RealizationClass:
+            for pf in reversed(prior_failures):
+                if pf.gl_code == "GL005" and pf.detail is not None:
+                    ctx = pf.detail.get("context", {})
+                    if (
+                        isinstance(ctx, Mapping)
+                        and ctx.get("reason") == "engagement_realization_mismatch"
+                        and str(ctx.get("engineer_id") or "") in ("", eng_id)
+                    ):
+                        exp_rc = str(ctx.get("expected_realization_class") or "")
+                        if exp_rc in (
+                            "HARD_EXTERNAL_CASH",
+                            "INTERCEPTED_SALARIED_HOURS",
+                            "QBR_GOODWILL_MEMO",
+                        ):
+                            return cast(RealizationClass, exp_rc)
+                if pf.gl_code == "GL010" and pf.detail is not None:
+                    ctx = pf.detail.get("context", {})
+                    if (
+                        isinstance(ctx, Mapping)
+                        and ctx.get("effect") == "REQUIRE_REALIZATION_CLASS"
+                    ):
+                        ep = ctx.get("effect_params", {})
+                        if isinstance(ep, Mapping):
+                            req_rc = str(
+                                ep.get("required_realization_class")
+                                or ep.get("realization_class")
+                                or ""
+                            )
+                            if req_rc in (
+                                "HARD_EXTERNAL_CASH",
+                                "INTERCEPTED_SALARIED_HOURS",
+                                "QBR_GOODWILL_MEMO",
+                            ):
+                                return cast(RealizationClass, req_rc)
+            erec = snapshot.engineers_by_id.get(eng_id)
+            tags = erec.skill_tags if erec is not None else ()
+            if snapshot.realization_routing:
+                for rk, rv in sorted(
+                    snapshot.realization_routing.items(),
+                    key=lambda kv: (0 if kv[0].startswith("engagement:") else 1, kv[0]),
+                ):
+                    if rk in tags and rv in (
+                        "HARD_EXTERNAL_CASH",
+                        "INTERCEPTED_SALARIED_HOURS",
+                        "QBR_GOODWILL_MEMO",
+                    ):
+                        return cast(RealizationClass, rv)
+            elif (
+                snapshot.archetype == "TM"
+                and "engagement:salaried" in tags
+                and "engagement:subcontractor" not in tags
+            ):
+                return "INTERCEPTED_SALARIED_HOURS"
+            return "HARD_EXTERNAL_CASH"
+
+        # 0. Structured v0.2.0/v0.2.1 backtrack recovery (GL004 waiver, GL005 role, GL010 SOP)
+        if prior_failures:
+            last_pf = prior_failures[-1]
+            last_ctx = (
+                last_pf.detail.get("context", {}) if isinstance(last_pf.detail, Mapping) else {}
+            )
+            if isinstance(last_ctx, Mapping):
+                # GL004 active_waiver_supersedes_billing -> pivot to QBR_GOODWILL_LEDGER
+                if (
+                    last_pf.gl_code == "GL004"
+                    and last_ctx.get("reason") == "active_waiver_supersedes_billing"
+                    and last_ctx.get("waiver_entity_uid")
+                ):
+                    wav_uid = UUID(str(last_ctx["waiver_entity_uid"]))
+                    return ElephantProposal(
+                        sink_legs=[
+                            ProposedSinkLegSpec(
+                                engineer_id=eng_id,
+                                bucket="QBR_GOODWILL_LEDGER",
+                                realization_class="QBR_GOODWILL_MEMO",
+                                hours=hrs,
+                                provenance_entity_uid=wav_uid,
+                            )
+                            for eng_id, hrs in sorted(effective_hours.items())
+                        ],
+                        note_body_md=(
+                            f"### [GRAPHLODE INTERNAL DRAFT] {snapshot.external_event_ref}\n"
+                            f"Backtracked on GL004 active waiver `{wav_uid}` -> "
+                            "`QBR_GOODWILL_LEDGER`."
+                        ),
+                        syntax_grounding=syntax_grounding,
+                        error_analysis=error_analysis,
+                        backtrack_decision=(
+                            f"Pivoted to QBR_GOODWILL_LEDGER citing active waiver {wav_uid}"
+                        ),
+                    )
+
+                # GL005 clause_role_mismatch -> switch provenance to BILLABLE_VARIATION clause
+                if (
+                    last_pf.gl_code == "GL005"
+                    and last_ctx.get("reason") == "clause_role_mismatch"
+                    and isinstance(last_ctx.get("billable_variation_clause_uids"), list)
+                    and last_ctx["billable_variation_clause_uids"]
+                ):
+                    new_cl_uid = UUID(str(last_ctx["billable_variation_clause_uids"][0]))
+                    return ElephantProposal(
+                        sink_legs=[
+                            ProposedSinkLegSpec(
+                                engineer_id=eng_id,
+                                bucket="VARIATION_DRAFT_OR_APPROVED",
+                                realization_class=_resolve_variation_rc(eng_id),
+                                hours=hrs,
+                                provenance_entity_uid=new_cl_uid,
+                            )
+                            for eng_id, hrs in sorted(effective_hours.items())
+                        ],
+                        note_body_md=(
+                            f"### [GRAPHLODE INTERNAL DRAFT] {snapshot.external_event_ref}\n"
+                            "Backtracked on GL005 clause_role_mismatch -> "
+                            f"BILLABLE_VARIATION `{new_cl_uid}`."
+                        ),
+                        syntax_grounding=syntax_grounding,
+                        error_analysis=error_analysis,
+                        backtrack_decision=(
+                            f"Re-grounded variation provenance to BILLABLE_VARIATION {new_cl_uid}"
+                        ),
+                    )
+
+                # GL010 SOP predicate backtrack (REQUIRE_BUCKET / FORBID_BUCKET / CAP_DEBIT_HOURS)
+                if last_pf.gl_code == "GL010":
+                    eff = str(last_ctx.get("effect") or "")
+                    ep = last_ctx.get("effect_params") or {}
+                    if eff == "REQUIRE_BUCKET" and isinstance(ep, Mapping):
+                        req_bkt = str(ep.get("required_bucket") or ep.get("bucket") or "")
+                        if req_bkt == "COVERED_AYCE_DELIVERY":
+                            sop_rc = last_ctx.get("sop_rule_code")
+                            return ElephantProposal(
+                                sink_legs=[
+                                    ProposedSinkLegSpec(
+                                        engineer_id=eng_id,
+                                        bucket="COVERED_AYCE_DELIVERY",
+                                        hours=hrs,
+                                    )
+                                    for eng_id, hrs in sorted(effective_hours.items())
+                                ],
+                                note_body_md=(
+                                    f"### [GRAPHLODE INTERNAL DRAFT] {snapshot.external_event_ref}"
+                                    f"\nBacktracked on GL010 SOP `{sop_rc}` -> "
+                                    "`COVERED_AYCE_DELIVERY`."
+                                ),
+                                syntax_grounding=syntax_grounding,
+                                error_analysis=error_analysis,
+                                backtrack_decision=f"Applied GL010 REQUIRE_BUCKET={req_bkt}",
+                            )
+                    elif (
+                        eff == "FORBID_BUCKET"
+                        and str(last_ctx.get("bucket") or "") == "VARIATION_DRAFT_OR_APPROVED"
+                    ):
+                        fallback_bkt: Literal["COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN"] = (
+                            "PREPAID_BLOCK_BURNDOWN"
+                            if snapshot.archetype == "PREPAID_BLOCK"
+                            else "COVERED_AYCE_DELIVERY"
+                        )
+                        sop_rc = last_ctx.get("sop_rule_code")
+                        return ElephantProposal(
+                            sink_legs=[
+                                ProposedSinkLegSpec(
+                                    engineer_id=eng_id,
+                                    bucket=fallback_bkt,
+                                    hours=hrs,
+                                )
+                                for eng_id, hrs in sorted(effective_hours.items())
+                            ],
+                            note_body_md=(
+                                f"### [GRAPHLODE INTERNAL DRAFT] {snapshot.external_event_ref}\n"
+                                f"Backtracked on GL010 FORBID_BUCKET `{sop_rc}` -> "
+                                f"`{fallback_bkt}`."
+                            ),
+                            syntax_grounding=syntax_grounding,
+                            error_analysis=error_analysis,
+                            backtrack_decision=(
+                                f"Applied GL010 FORBID_BUCKET fallback to {fallback_bkt}"
+                            ),
+                        )
+
         # 1. Specificity-ordered active promoted rule_revision match
         for gr in snapshot.active_rules:
             if gr.entity_uid in failed_rule_uids:
@@ -474,12 +658,15 @@ class DeterministicRulePlanner:
                 )
 
         # 2. Active in-window INTERNAL-STAFF waiver / chatter_promise -> QBR_GOODWILL_LEDGER
+        # Fail-closed: chatter_promise requires author_is_internal_staff is True (C-B14)
         internal_waivers = [
             w
             for w in snapshot.waivers_and_notes
-            if w.entity_type in ("waiver", "chatter_promise")
-            and w.in_service_window
-            and w.author_is_internal_staff is not False
+            if w.in_service_window
+            and (
+                (w.entity_type == "waiver" and w.author_is_internal_staff is not False)
+                or (w.entity_type == "chatter_promise" and w.author_is_internal_staff is True)
+            )
         ]
         if internal_waivers and "GL004" not in failed_gl_codes:
             wv = internal_waivers[0]
@@ -505,13 +692,16 @@ class DeterministicRulePlanner:
                 backtrack_decision=backtrack_decision,
             )
 
-        # Helper to pick an eligible variation clause
-        rate_or_excl_clauses = [
-            c
-            for c in snapshot.clauses
-            if c.in_service_window
-            and c.payload.get("clause_category") in _VARIATION_ELIGIBLE_CLAUSE_CATEGORIES
-        ]
+        # Helper to pick an eligible variation clause (preferring BILLABLE_VARIATION clause_role)
+        def _is_billable_clause(c: GroundedEntityRecord) -> bool:
+            if not c.in_service_window:
+                return False
+            role = c.clause_role or c.payload.get("clause_role")
+            if isinstance(role, str) and role and role != "ANY":
+                return role == "BILLABLE_VARIATION"
+            return c.payload.get("clause_category") in _VARIATION_ELIGIBLE_CLAUSE_CATEGORIES
+
+        rate_or_excl_clauses = [c for c in snapshot.clauses if _is_billable_clause(c)]
         rate_clauses = [
             c for c in rate_or_excl_clauses if c.payload.get("clause_category") == "rate_card"
         ]
@@ -575,7 +765,7 @@ class DeterministicRulePlanner:
                         ProposedSinkLegSpec(
                             engineer_id=eng_id,
                             bucket="VARIATION_DRAFT_OR_APPROVED",
-                            realization_class="HARD_EXTERNAL_CASH",
+                            realization_class=_resolve_variation_rc(eng_id),
                             hours=to_var,
                             provenance_entity_uid=var_prov,
                         )
@@ -608,7 +798,7 @@ class DeterministicRulePlanner:
                 ProposedSinkLegSpec(
                     engineer_id=eng_id,
                     bucket="VARIATION_DRAFT_OR_APPROVED",
-                    realization_class="HARD_EXTERNAL_CASH",
+                    realization_class=_resolve_variation_rc(eng_id),
                     hours=hrs,
                     provenance_entity_uid=tm_prov,
                 )
@@ -658,7 +848,7 @@ class DeterministicRulePlanner:
                     ProposedSinkLegSpec(
                         engineer_id=eng_id,
                         bucket="VARIATION_DRAFT_OR_APPROVED",
-                        realization_class="HARD_EXTERNAL_CASH",
+                        realization_class=_resolve_variation_rc(eng_id),
                         hours=hrs,
                         provenance_entity_uid=matched_excl.entity_uid,
                     )
@@ -696,6 +886,62 @@ class DeterministicRulePlanner:
         )
 
 
+class HybridCascadingPlanner:
+    """TRIZ-04 cascading planner: deterministic fast path -> vLLM -> deterministic brownout."""
+
+    def __init__(
+        self,
+        *,
+        deterministic: DeterministicRulePlanner | None = None,
+        vllm_planner: VllmElephantPlanner | None = None,
+    ) -> None:
+        self._det = deterministic or DeterministicRulePlanner()
+        self._vllm = vllm_planner
+
+    def propose_settlement(
+        self,
+        *,
+        snapshot: SyntaxGroundingSnapshot,
+        attempt_index: int,
+        prior_failures: Sequence[PriorAttemptFailure],
+    ) -> ElephantProposal:
+        # Unambiguous deterministic path (active promoted rule or no vLLM configured)
+        if self._vllm is None:
+            return self._det.propose_settlement(
+                snapshot=snapshot,
+                attempt_index=attempt_index,
+                prior_failures=prior_failures,
+            )
+        if attempt_index == 0 and snapshot.active_rules:
+            det_prop = self._det.propose_settlement(
+                snapshot=snapshot,
+                attempt_index=attempt_index,
+                prior_failures=prior_failures,
+            )
+            if det_prop.matched_rule_entity_uid is not None:
+                return det_prop
+        try:
+            return self._vllm.propose_settlement(
+                snapshot=snapshot,
+                attempt_index=attempt_index,
+                prior_failures=prior_failures,
+            )
+        except VllmTransportError as exc:
+            fallback = self._det.propose_settlement(
+                snapshot=snapshot,
+                attempt_index=attempt_index,
+                prior_failures=prior_failures,
+            )
+            return fallback.model_copy(
+                update={
+                    "backtrack_decision": (
+                        f"vLLM brownout fallback ({exc}); "
+                        f"{fallback.backtrack_decision or 'deterministic rule path'}"
+                    )
+                }
+            )
+
+
 class VllmElephantPlanner:
     """vLLM /v1/chat/completions Elephant planner with entity-escaped <UNTRUSTED_EVIDENCE>."""
 
@@ -723,6 +969,21 @@ class VllmElephantPlanner:
                 f'author_is_internal_staff="{author_attr}">\n'
                 f"{escape_untrusted_evidence(raw_txt, max_chars=1500)}\n"
                 f"</UNTRUSTED_EVIDENCE>"
+            )
+        # Fence custom_fields & sop_predicates inside <UNTRUSTED_EVIDENCE> (C-M01)
+        if snapshot.custom_fields:
+            cf_json = json.dumps(dict(snapshot.custom_fields), sort_keys=True)
+            evidence_blocks.append(
+                '<UNTRUSTED_EVIDENCE entity_type="work_event_custom_fields">\n'
+                f"{escape_untrusted_evidence(cf_json, max_chars=1500)}\n"
+                "</UNTRUSTED_EVIDENCE>"
+            )
+        if snapshot.sop_predicates:
+            sop_json = json.dumps(list(snapshot.sop_predicates), sort_keys=True)
+            evidence_blocks.append(
+                '<UNTRUSTED_EVIDENCE entity_type="tenant_sop_predicates">\n'
+                f"{escape_untrusted_evidence(sop_json, max_chars=2500)}\n"
+                "</UNTRUSTED_EVIDENCE>"
             )
 
         failures_summary = [
@@ -758,9 +1019,7 @@ class VllmElephantPlanner:
                     {"entity_uid": str(r.entity_uid), "rule_slug": r.rule_spec.rule_slug}
                     for r in snapshot.active_rules
                 ],
-                "custom_fields": dict(snapshot.custom_fields),
                 "realization_routing": dict(snapshot.realization_routing),
-                "sop_predicates": list(snapshot.sop_predicates),
                 "prior_failures": failures_summary,
                 "evidence_xml": "\n".join(evidence_blocks),
             },
@@ -811,6 +1070,27 @@ class DeterministicGoldfishCritic:
 
         for leg in sink_legs:
             if leg.bucket in ("COVERED_AYCE_DELIVERY", "PREPAID_BLOCK_BURNDOWN"):
+                if snapshot.archetype == "TM" and matched_rule is None:
+                    return GoldfishVerdict(
+                        verdict="CHECK_REQUIRED",
+                        rationale=(
+                            f"Bucket {leg.bucket} requires a promoted SDM rule under TM archetype"
+                        ),
+                    )
+                if leg.provenance_entity_uid is not None:
+                    cov_ent = snapshot.entities_by_uid.get(leg.provenance_entity_uid)
+                    if (
+                        cov_ent is not None
+                        and cov_ent.entity_type == "contract_clause"
+                        and cov_ent.payload.get("clause_category") == "scope_exclusion"
+                    ):
+                        return GoldfishVerdict(
+                            verdict="CHECK_REQUIRED",
+                            cited_entity_uids=[leg.provenance_entity_uid],
+                            rationale=(
+                                "Covered/prepaid leg cited an out-of-scope exclusion clause"
+                            ),
+                        )
                 continue
 
             prov_uid = leg.provenance_entity_uid
@@ -845,11 +1125,14 @@ class DeterministicGoldfishCritic:
                 )
 
             if ent.entity_type in ("waiver", "chatter_promise"):
-                if ent.author_is_internal_staff is False:
+                if ent.author_is_internal_staff is False or (
+                    ent.entity_type == "chatter_promise"
+                    and ent.author_is_internal_staff is not True
+                ):
                     return GoldfishVerdict(
                         verdict="CHECK_REQUIRED",
                         cited_entity_uids=[prov_uid],
-                        rationale="External client message cannot authorize a fee waiver",
+                        rationale="External or unverified message cannot authorize a fee waiver",
                     )
                 if leg.bucket != "QBR_GOODWILL_LEDGER":
                     return GoldfishVerdict(
@@ -859,9 +1142,19 @@ class DeterministicGoldfishCritic:
                     )
 
             if ent.entity_type == "contract_clause":
+                role = ent.clause_role or ent.payload.get("clause_role")
                 cat = ent.payload.get("clause_category")
                 if leg.bucket == "VARIATION_DRAFT_OR_APPROVED":
-                    if (
+                    if isinstance(role, str) and role and role != "ANY":
+                        if role != "BILLABLE_VARIATION":
+                            return GoldfishVerdict(
+                                verdict="CHECK_REQUIRED",
+                                cited_entity_uids=[prov_uid],
+                                rationale=(
+                                    f"Clause role {role!r} does not authorize billable variation"
+                                ),
+                            )
+                    elif (
                         isinstance(cat, str)
                         and cat
                         and cat not in _VARIATION_ELIGIBLE_CLAUSE_CATEGORIES
@@ -873,12 +1166,17 @@ class DeterministicGoldfishCritic:
                                 f"Clause category {cat!r} does not authorize billable variation"
                             ),
                         )
-                elif leg.bucket == "QBR_GOODWILL_LEDGER" and matched_rule is None:
+                elif (
+                    leg.bucket == "QBR_GOODWILL_LEDGER"
+                    and matched_rule is None
+                    and role != "GOODWILL_WAIVER"
+                ):
                     return GoldfishVerdict(
                         verdict="CHECK_REQUIRED",
                         cited_entity_uids=[prov_uid],
                         rationale=(
-                            "QBR_GOODWILL_LEDGER requires an internal waiver or promoted SDM rule"
+                            "QBR_GOODWILL_LEDGER requires an internal waiver or "
+                            "GOODWILL_WAIVER clause"
                         ),
                     )
 
@@ -998,6 +1296,21 @@ class VllmGoldfishCritic:
                 f"</UNTRUSTED_EVIDENCE>"
             )
 
+        if snapshot.custom_fields:
+            cf_json = json.dumps(dict(snapshot.custom_fields), sort_keys=True)
+            evidence_xml.append(
+                '<UNTRUSTED_EVIDENCE entity_type="work_event_custom_fields">\n'
+                f"{escape_untrusted_evidence(cf_json, max_chars=1500)}\n"
+                "</UNTRUSTED_EVIDENCE>"
+            )
+        if snapshot.sop_predicates:
+            sop_json = json.dumps(list(snapshot.sop_predicates), sort_keys=True)
+            evidence_xml.append(
+                '<UNTRUSTED_EVIDENCE entity_type="tenant_sop_predicates">\n'
+                f"{escape_untrusted_evidence(sop_json, max_chars=2500)}\n"
+                "</UNTRUSTED_EVIDENCE>"
+            )
+
         proposal_note_xml = (
             "<UNTRUSTED_PROPOSAL>\n"
             f"{escape_untrusted_evidence(proposal.note_body_md, max_chars=1500)}\n"
@@ -1023,7 +1336,6 @@ class VllmGoldfishCritic:
                     if proposal.matched_rule_entity_uid is not None
                     else None
                 ),
-                "sop_predicates": list(snapshot.sop_predicates),
                 "proposal_note_xml": proposal_note_xml,
                 "evidence_xml": "\n".join(evidence_xml),
             },
@@ -1534,6 +1846,32 @@ class EgmRuntimeEngine:
             if hrs > Decimal("0.00")
         ]
 
+        # Render outbound mail.mt_note strictly from deterministic server-side templates (C-M01)
+        leg_lines = [
+            (
+                f"- `{s.bucket}`"
+                + (f" ({s.realization_class})" if s.realization_class else "")
+                + f": `{s.debit_hours:.2f}h` by `{s.engineer_id}`"
+                + (
+                    f" [provenance `{s.provenance_entity_uid}`]"
+                    if s.provenance_entity_uid is not None
+                    else ""
+                )
+            )
+            for s in sink_entries
+        ]
+        rule_line = (
+            f"Promoted rule: `{matched_rule.rule_spec.rule_slug}` (`{matched_rule.entity_uid}`)\n"
+            if matched_rule is not None
+            else ""
+        )
+        deterministic_note_md = (
+            f"### [GRAPHLODE INTERNAL DRAFT] {snapshot.external_event_ref}\n"
+            f"Agreement `{snapshot.external_agreement_ref}` "
+            f"(`{snapshot.archetype}` / `{snapshot.rate_tier}`)\n"
+            f"{rule_line}" + "\n".join(leg_lines)
+        )
+
         target_sys: Literal["odoo_ext", "archive_spool"] = (
             "odoo_ext" if snapshot.external_system == "odoo_ext" else "archive_spool"
         )
@@ -1549,7 +1887,7 @@ class EgmRuntimeEngine:
             is_internal=True,
             recipient_partner_ids=[],
             email_to=None,
-            note_body_md=proposal.note_body_md,
+            note_body_md=deterministic_note_md,
         )
 
         trace = CognitiveTraceEnvelope(
@@ -1678,7 +2016,7 @@ class EgmRuntimeEngine:
                 realization_routing_map = {str(k): str(v) for k, v in rr_obj.items()}
                 prepaid_reset_cadence = str(ev_row[19] or "MONTHLY")
                 b1_value_covered_delivery = bool(ev_row[20])
-                timezone_iana = str(ev_row[21] or "UTC")
+                _timezone_iana = str(ev_row[21] or "UTC")
 
                 should_defer = (
                     defer_settlement
@@ -1714,54 +2052,10 @@ class EgmRuntimeEngine:
                         ex_row = cur.fetchone()
                         has_open_triage = bool(ex_row[0]) if ex_row is not None else False
                 else:
-                    if prepaid_reset_cadence == "MONTHLY":
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
-                              FROM graphlode.conservation_ledger cl
-                              JOIN graphlode.work_events we2
-                                ON we2.tenant_id = cl.tenant_id
-                               AND we2.event_id = cl.event_id
-                             WHERE cl.tenant_id = %s
-                               AND cl.agreement_id = %s
-                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
-                               AND we2.service_timestamp >= (
-                                   pg_catalog.date_trunc(
-                                       'month',
-                                       %s::timestamptz AT TIME ZONE %s
-                                   ) AT TIME ZONE %s
-                               )
-                               AND we2.service_timestamp < (
-                                   (
-                                       pg_catalog.date_trunc(
-                                           'month',
-                                           %s::timestamptz AT TIME ZONE %s
-                                       ) + INTERVAL '1 month'
-                                   ) AT TIME ZONE %s
-                               );
-                            """,
-                            (
-                                tenant_id,
-                                agr_id,
-                                service_ts,
-                                timezone_iana,
-                                timezone_iana,
-                                service_ts,
-                                timezone_iana,
-                                timezone_iana,
-                            ),
-                        )
-                    else:
-                        cur.execute(
-                            """
-                            SELECT COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0.00)
-                              FROM graphlode.conservation_ledger cl
-                             WHERE cl.tenant_id = %s
-                               AND cl.agreement_id = %s
-                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN';
-                            """,
-                            (tenant_id, agr_id),
-                        )
+                    cur.execute(
+                        "SELECT graphlode.compute_prepaid_burndown(%s, %s, %s, NULL, false);",
+                        (tenant_id, agr_id, service_ts),
+                    )
                     pb_row = cur.fetchone()
                     net_pb = (
                         Decimal(str(pb_row[0])).quantize(_TWO_DEC)
@@ -1810,7 +2104,8 @@ class EgmRuntimeEngine:
 
                     cur.execute(
                         """
-                        SELECT engineer_id, held_clearances, shift_minutes_free, loaded_hourly_cost
+                        SELECT engineer_id, held_clearances, shift_minutes_free,
+                               loaded_hourly_cost, COALESCE(skill_tags, '{}'::text[])
                           FROM graphlode.capacity_allocations
                          WHERE staff_role = 'ENGINEER'
                          ORDER BY shift_minutes_free DESC, engineer_id ASC;
@@ -1823,12 +2118,14 @@ class EgmRuntimeEngine:
                         eid = str(erow[0])
                         held = tuple(str(x) for x in (erow[1] or []))
                         is_cl = req_cl_set.issubset(set(held))
+                        stags = tuple(str(x) for x in (erow[4] or []))
                         erec = GroundedEngineerRecord(
                             engineer_id=eid,
                             held_clearances=held,
                             shift_minutes_free=int(erow[2]),
                             loaded_hourly_cost=Decimal(str(erow[3])).quantize(_TWO_DEC),
                             is_cleared=is_cl,
+                            skill_tags=stags,
                         )
                         engineers_by_id[eid] = erec
                         if is_cl:
@@ -1951,7 +2248,8 @@ class EgmRuntimeEngine:
                                    canonical_payload->>'embedding_model',
                                    'blake2b-hash-v1'
                                ),
-                               embedding IS NOT NULL
+                               embedding IS NOT NULL,
+                               COALESCE(clause_role, NULLIF(canonical_payload->>'clause_role', ''))
                           FROM graphlode.domain_entities
                          WHERE tenant_id = %s
                            AND entity_type = 'contract_clause'
@@ -1980,6 +2278,7 @@ class EgmRuntimeEngine:
                             payload=cpay,
                             in_service_window=bool(crow[3]),
                             author_is_internal_staff=True,
+                            clause_role=str(crow[6]) if crow[6] else None,
                         )
                         all_clauses.append(c_ent)
                         entities_by_uid[cuid] = c_ent
@@ -2019,20 +2318,7 @@ class EgmRuntimeEngine:
                                 author_is_internal_staff=pauth,
                             )
 
-                    cur.execute(
-                        """
-                        SELECT * FROM graphlode.exec_cypher(
-                            'MATCH (a:Agreement {agreement_id: $agr_id}) '
-                            'OPTIONAL MATCH (a)-[:GOVERNS]->(c:ContractClause) '
-                            'WITH a, c '
-                            'OPTIONAL MATCH (wv)-[r:WAIVES]->(c) '
-                            'RETURN {clause_uid: c.entity_uid, waiver_uid: wv.entity_uid}',
-                            %s::ag_catalog.agtype
-                        );
-                        """,
-                        (json.dumps({"agr_id": str(agr_id)}),),
-                    )
-                    graph_edges = tuple(_parse_agtype_dict(gr[0]) for gr in cur.fetchall())
+                    graph_edges: tuple[dict[str, Any], ...] = ()
             conn.rollback()
 
         if early_state is not None:
@@ -2172,10 +2458,14 @@ class EgmRuntimeEngine:
                                AND tx_superseded_at IS NULL
                                AND (%s::timestamptz <@ valid_window)
                                AND embedding IS NOT NULL
+                               AND COALESCE(
+                                   canonical_payload->>'embedding_model',
+                                   'blake2b-hash-v1'
+                               ) = %s
                              ORDER BY embedding <=> %s::extensions.vector(1024) ASC
                              LIMIT 8;
                             """,
-                            (tenant_id, service_ts, v_lit),
+                            (tenant_id, service_ts, self._embedder.model_id, v_lit),
                         )
                         ranked = [
                             by_uid[uid]

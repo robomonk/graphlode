@@ -1,7 +1,7 @@
 # 01: Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger (`01_substrate_and_ledger`)
 
 *   **Author:** rsabawi
-*   **Status:** Approved
+*   **Status:** Approved *(Amended by Specs `06`–`10` for `v0.2.1`: 7 ratified core tables, `sql/functions/*.sql`, `graphlode_graph_writer`, deferred commit-time chain sealing + `chain_checkpoints`)*
 *   **Date:** 2026-12-08
 
 --------------------------------------------------------------------------------
@@ -15,7 +15,7 @@ The substrate runs `PostgreSQL 17` (`postgres:17-bookworm`), `Apache AGE v1.7.0`
 *   `02_savepoint_sandbox_and_undo.md` — `SAVEPOINT` dry-run HTTP boundary, `[60-Second Undo Last Rule]` Git rollback orchestrator, and `mail.mt_note` Transactional Outbox worker.
 *   `03_odoo_adapter_and_scrubber.md` — External-Odoo RPC polling, offline archive bundle ingestion, PDF Master Services Agreement (MSA) / Statement of Work (SOW) OCR extraction, and `graphlode_scrub.py` pseudonymization.
 *   `04_runtime_egm_and_fast_cards.md` — Runtime *Elephant-Goldfish Model* (`EGM`, pairing a stateful *Elephant* planner with stateless *Goldfish* verifiers), `<150 ms` P1 runbook cards, live `<BACKTRACK>` branch rollback when PostgreSQL rejects a candidate transaction, and `Harness2` (offline/pre-activation replay engine running a `50-ticket behavioral-contrast probe` against 50 historical tickets inside one rolled-back `SAVEPOINT`).
-*   `05_workbench_and_scorecard.md` — Local-VPC Service Delivery Manager (`SDM`) Workbench and Dual-Column Executive Scorecard.
+*   `05_workbench_and_dual_scorecard.md` — Local-VPC Service Delivery Manager (`SDM`) Workbench and Dual-Column Executive Scorecard.
 
 Speculative transactions execute inside a single pinned `psycopg3` connection `SAVEPOINT` in `<1 ms` p95 per candidate branch and `<50 ms` p95 per 50-ticket regression probe on reference hardware (`Node 1`: `8 vCPU / 32 GB RAM / NVMe`).
 

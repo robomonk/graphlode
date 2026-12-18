@@ -10,7 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -41,7 +40,6 @@ from graphlode.sandbox.probe import (
     matches_candidate_rule,
 )
 from graphlode.sandbox.skill_store import parse_rule_from_domain_payload
-from graphlode.sandbox.trajectory import TrajectorySink
 from graphlode.workbench.models import (
     DiscoveredRuleOutcome,
     ProcessDiscoveryRequest,
@@ -98,9 +96,8 @@ def _is_covered_by_active_rules(
     for ar in active_rules:
         if ar.target_bucket != target_bucket:
             continue
-        ci_overlap = (
-            ar.required_ci_tags is None
-            or (ci_tag is not None and set(ar.required_ci_tags) == {ci_tag})
+        ci_overlap = ar.required_ci_tags is None or (
+            ci_tag is not None and set(ar.required_ci_tags) == {ci_tag}
         )
         esc_overlap = ar.escalation_tiers is None or bool(set(ar.escalation_tiers) & esc_set)
         if (
@@ -123,14 +120,10 @@ class ProcessDiscoveryMiner:
         pool: ConnectionCheckoutPool | Callable[[], ConnectionCheckoutPool],
         *,
         harness2_compiler: Harness2Compiler | None = None,
-        runtime_dir: Path | None = None,
-        trajectory_sink: TrajectorySink | None = None,
         vllm_client: VllmInferenceClient | None = None,
     ) -> None:
         self._pool = pool
         self._custom_compiler = harness2_compiler
-        self._runtime_dir = runtime_dir
-        self._trajectory_sink = trajectory_sink
         self._vllm_client = vllm_client
 
     def _get_pool(self) -> ConnectionCheckoutPool:
@@ -308,9 +301,7 @@ class ProcessDiscoveryMiner:
                 cited_prov_uids.add(spec.provenance_entity_uid)
 
         snap_by_event: dict[UUID, SettledTicketSnapshot] = {s.event_id: s for s in cohort}
-        covered_ayce_snaps = [
-            s for s in cohort if "COVERED_AYCE_DELIVERY" in s.baseline_buckets
-        ]
+        covered_ayce_snaps = [s for s in cohort if "COVERED_AYCE_DELIVERY" in s.baseline_buckets]
 
         # Group key: (archetype, bucket, realization_class, prov_uid, prov_label, ci_tag, esc_tier)
         ClusterKey = tuple[str, str, str | None, UUID, str, str | None, str]
@@ -376,9 +367,7 @@ class ProcessDiscoveryMiner:
             if has_conflict:
                 continue
 
-            slug_base = _sanitize_rule_slug(
-                f"auto_cluster_{p_lbl}_{ci_tag or 'any'}_{esc_tier}"
-            )
+            slug_base = _sanitize_rule_slug(f"auto_cluster_{p_lbl}_{ci_tag or 'any'}_{esc_tier}")
             slug = slug_base
             if slug in seen_slugs:
                 slug = _sanitize_rule_slug(f"{slug_base}_{str(p_uid)[:6]}")

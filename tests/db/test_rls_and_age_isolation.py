@@ -467,17 +467,13 @@ def test_age_privilege_revocation_exec_cypher_savepoint_and_deprovisioning(
                     "ROLLBACK TO SAVEPOINT sp_cypher_branch; RELEASE SAVEPOINT sp_cypher_branch;"
                 )
 
-                cur.execute(
-                    "SELECT * FROM graphlode.exec_cypher('MATCH (n) RETURN count(n)');"
-                )
+                cur.execute("SELECT * FROM graphlode.exec_cypher('MATCH (n) RETURN count(n)');")
                 count_a = cur.fetchone()
                 assert count_a is not None and int(str(count_a[0])) == 1
 
                 # Switch to tenant_b -> sees 0 vertices from tenant_a
                 set_tenant(cur, t_b)
-                cur.execute(
-                    "SELECT * FROM graphlode.exec_cypher('MATCH (n) RETURN count(n)');"
-                )
+                cur.execute("SELECT * FROM graphlode.exec_cypher('MATCH (n) RETURN count(n)');")
                 count_b = cur.fetchone()
                 assert count_b is not None and int(str(count_b[0])) == 0
             aconn.commit()
@@ -555,9 +551,7 @@ def test_hypothesis_exec_cypher_parameterized_adversarial_inputs_never_leak_or_b
     with app_conn.cursor() as cur:
         cur.execute("SAVEPOINT sp_hyp_age;")
         try:
-            cur.execute(
-                "SELECT count(*) FROM graphlode.tenants WHERE tenant_id = 'tenant_hyp_a';"
-            )
+            cur.execute("SELECT count(*) FROM graphlode.tenants WHERE tenant_id = 'tenant_hyp_a';")
             if cur.fetchone() == (0,):
                 seed_tenant(cur, tenant_id="tenant_hyp_a")
             else:
@@ -578,3 +572,164 @@ def test_hypothesis_exec_cypher_parameterized_adversarial_inputs_never_leak_or_b
             assert json.loads(str(row[0])) == adversarial_payload
         finally:
             cur.execute("ROLLBACK TO SAVEPOINT sp_hyp_age; RELEASE SAVEPOINT sp_hyp_age;")
+
+
+def test_exec_cypher_blocks_pg_function_escape_and_cross_tenant_destruction(
+    db_endpoints: DbEndpoints,
+) -> None:
+    """C-B01 regression: exec_cypher runs as graphlode_graph_writer and rejects PG calls."""
+    t_a = "tenant_cb01_a"
+    t_b = "tenant_cb01_b"
+    with psycopg.connect(db_endpoints.app_dsn, autocommit=False) as aconn:
+        try:
+            with aconn.cursor() as cur:
+                seed_tenant(cur, tenant_id=t_a)
+                seed_tenant(cur, tenant_id=t_b)
+                set_tenant(cur, t_a)
+                agr_a = seed_agreement(cur, tenant_id=t_a)
+                ev_a = seed_work_event(cur, tenant_id=t_a, agreement_id=agr_a)
+                rb_a = seed_domain_entity(cur, tenant_id=t_a, entity_type="runbook")
+            aconn.commit()
+
+            with aconn.cursor() as cur:
+                set_tenant(cur, t_a)
+                # Every PG function escape / destructive Cypher clause MUST fail with GL008
+                for attack in (
+                    f"RETURN ag_catalog.drop_graph('ag_{t_b}', true)",
+                    f"RETURN graphlode.deprovision_tenant_graph('{t_b}')",
+                    "RETURN pg_catalog.set_config('graphlode.tenant_id', 'tenant_cb01_b', true)",
+                    "RETURN pg_read_file('/etc/passwd')",
+                    "MATCH (n) DETACH DELETE n",
+                    "MATCH (n) DELETE n",
+                    "LOAD 'age'",
+                    "CALL ag_catalog.drop_graph('ag_x', true)",
+                    "// '\nMATCH (n) DETACH DELETE n RETURN count(n) // '",
+                    (
+                        '// "\nRETURN pg_catalog.query_to_xml('
+                        f"'SELECT id FROM ag_{t_b}.\"ContractClause\"', false, true, '') // \""
+                    ),
+                    "RETURN query_to_xml('SELECT 1', false, true, '')",
+                    "RETURN table_to_xml('graphlode.tenants', false, true, '')",
+                    "/* comment */ MATCH (n) RETURN count(n)",
+                    "RETURN `pg_catalog`.`query_to_xml`('SELECT 1', false, true, '')",
+                    "RETURN `query_to_xml`('SELECT 1', false, true, '')",
+                    "WITH 'a\n' AS x MATCH (n) DETACH DELETE n RETURN '\nb'",
+                    "WITH 1 AS `a'` MATCH (n) DETACH DELETE n RETURN `b'`",
+                    "MATCH (n) RETURN 'unclosed",
+                ):
+                    cur.execute("SAVEPOINT sp_cb01_atk;")
+                    with pytest.raises(psycopg.Error) as exc_atk:
+                        cur.execute("SELECT * FROM graphlode.exec_cypher(%s);", (attack,))
+                    mapped = map_psycopg_error(exc_atk.value)
+                    assert mapped is not None and mapped.detail.code == "GL008", (
+                        f"Expected GL008 for {attack!r}, got {mapped}"
+                    )
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_cb01_atk; RELEASE SAVEPOINT sp_cb01_atk;")
+
+                # Verify graphlode_graph_writer cannot access tables or drop_graph directly
+                cur.execute(
+                    """
+                    SELECT pg_catalog.has_table_privilege(
+                               'graphlode_graph_writer',
+                               'graphlode.conservation_ledger',
+                               'SELECT'
+                           ),
+                           pg_catalog.has_function_privilege(
+                               'graphlode_graph_writer',
+                               'ag_catalog.drop_graph(name, boolean)',
+                               'EXECUTE'
+                           ),
+                           pg_catalog.has_function_privilege(
+                               'graphlode_graph_writer',
+                               'graphlode.deprovision_tenant_graph(text)',
+                               'EXECUTE'
+                           );
+                    """
+                )
+                privs = cur.fetchone()
+                assert privs == (False, False, False)
+
+                # Fixed-SQL parameterized AGE stored procs work cleanly
+                cur.execute(
+                    "SELECT graphlode.age_upsert_entity_vertex(%s, %s, %s, %s::jsonb);",
+                    ("WorkEvent", "event_id", str(ev_a), json.dumps({"external_event_ref": "T-1"})),
+                )
+                eid1 = cur.fetchone()
+                assert eid1 is not None and isinstance(eid1[0], str) and len(eid1[0]) > 0
+
+                cur.execute(
+                    "SELECT * FROM graphlode.age_batch_upsert_entities(%s, %s, %s::jsonb);",
+                    (
+                        "CIAsset",
+                        "ci_ref",
+                        json.dumps([{"key_val": "CI-CORE-01", "props": {"ci_ref": "CI-CORE-01"}}]),
+                    ),
+                )
+                batch_rows = cur.fetchall()
+                assert len(batch_rows) == 1 and batch_rows[0][0] == "CI-CORE-01"
+
+                cur.execute(
+                    "SELECT graphlode.age_upsert_entity_vertex(%s, %s, %s, %s::jsonb);",
+                    ("Runbook", "entity_uid", str(rb_a), json.dumps({"title": "Restart VPN"})),
+                )
+                cur.execute(
+                    "SELECT graphlode.age_upsert_entity_vertex(%s, %s, %s, %s::jsonb);",
+                    ("Agreement", "agreement_id", str(agr_a), json.dumps({"archetype": "AYCE"})),
+                )
+                cur.execute(
+                    "SELECT graphlode.age_merge_edge(%s, %s, %s, %s, %s, %s, %s, %s::jsonb);",
+                    (
+                        "WorkEvent",
+                        "event_id",
+                        str(ev_a),
+                        "AFFECTS_CI",
+                        "CIAsset",
+                        "ci_ref",
+                        "CI-CORE-01",
+                        "{}",
+                    ),
+                )
+                cur.execute(
+                    "SELECT graphlode.age_merge_edge(%s, %s, %s, %s, %s, %s, %s, %s::jsonb);",
+                    (
+                        "Runbook",
+                        "entity_uid",
+                        str(rb_a),
+                        "AFFECTS_CI",
+                        "CIAsset",
+                        "ci_ref",
+                        "CI-CORE-01",
+                        "{}",
+                    ),
+                )
+                cur.execute(
+                    "SELECT graphlode.age_merge_edge(%s, %s, %s, %s, %s, %s, %s, %s::jsonb);",
+                    (
+                        "Agreement",
+                        "agreement_id",
+                        str(agr_a),
+                        "GOVERNS",
+                        "WorkEvent",
+                        "event_id",
+                        str(ev_a),
+                        "{}",
+                    ),
+                )
+
+                cur.execute("SELECT * FROM graphlode.age_fetch_work_event_ci_context(%s);", (ev_a,))
+                ci_rows = cur.fetchall()
+                assert ci_rows == [("CI-CORE-01", str(rb_a), str(agr_a))]
+
+                # Confirm tenant_b graph remained untouched!
+                set_tenant(cur, t_b)
+                cur.execute("SELECT * FROM graphlode.exec_cypher('MATCH (n) RETURN count(n)');")
+                cnt = cur.fetchone()
+                assert cnt is not None and int(str(cnt[0])) == 0
+            aconn.commit()
+        finally:
+            with (
+                psycopg.connect(db_endpoints.control_dsn, autocommit=True) as cconn,
+                cconn.cursor() as ccur,
+            ):
+                for tid in (t_a, t_b):
+                    ccur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))

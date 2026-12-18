@@ -31,16 +31,30 @@ from graphlode.workbench.models import (
     QbrAuditPackResponse,
     ScorecardLineItem,
     ScorecardQuery,
+    SopBucket,
+    SopPredicateApproveRequest,
+    SopPredicateEffect,
+    SopPredicateListResponse,
+    SopPredicateMutationResponse,
+    SopPredicateRevokeRequest,
+    SopPredicateStatus,
+    SopPredicateSummary,
+    SopPredicateUpsertRequest,
     TenantDirectoryItem,
     TenantDirectoryResponse,
     TriageWorkbenchStateResponse,
     UndoableRuleSummary,
     VolumeSpikeStatus,
+    WorkbenchOperatorRole,
     WorkbenchSessionLoginRequest,
     WorkbenchSessionResponse,
     WorkbenchUndoRequest,
 )
-from graphlode.workbench.scorecard import ScorecardService
+from graphlode.workbench.scorecard import (
+    QBR_REPORT_STYLE_CSS,
+    QBR_REPORT_STYLE_SHA256_B64,
+    ScorecardService,
+)
 from graphlode.workbench.service import WorkbenchService
 
 if TYPE_CHECKING:
@@ -56,6 +70,8 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "QBR_REPORT_STYLE_CSS",
+    "QBR_REPORT_STYLE_SHA256_B64",
     "AgreementEhrSummary",
     "AgreementSignOffRequest",
     "AgreementSignOffResponse",
@@ -83,11 +99,21 @@ __all__ = [
     "ScorecardLineItem",
     "ScorecardQuery",
     "ScorecardService",
+    "SopBucket",
+    "SopPredicateApproveRequest",
+    "SopPredicateEffect",
+    "SopPredicateListResponse",
+    "SopPredicateMutationResponse",
+    "SopPredicateRevokeRequest",
+    "SopPredicateStatus",
+    "SopPredicateSummary",
+    "SopPredicateUpsertRequest",
     "TenantDirectoryItem",
     "TenantDirectoryResponse",
     "TriageWorkbenchStateResponse",
     "UndoableRuleSummary",
     "VolumeSpikeStatus",
+    "WorkbenchOperatorRole",
     "WorkbenchService",
     "WorkbenchSessionLoginRequest",
     "WorkbenchSessionResponse",

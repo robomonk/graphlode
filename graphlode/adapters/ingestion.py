@@ -45,6 +45,7 @@ from graphlode.adapters.models import (
 from graphlode.adapters.odoo_rpc import ExternalOdooAdapter
 from graphlode.adapters.studio_mapper import load_tenant_mappings
 from graphlode.db.errors import ConstraintDetail, WaiverExpiredError, map_psycopg_error
+from graphlode.db.tx import LOCK_DOMAIN_METADATA
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
@@ -55,6 +56,15 @@ ENTITY_TYPE_TO_AGE_VLABEL: Final[dict[str, str]] = {
     "chatter_promise": "ChatterPromise",
     "runbook": "Runbook",
 }
+# High-volume leaf entity types stored solely in PostgreSQL JSONB (skip AGE mirroring, C-M08)
+_SKIP_AGE_MIRROR_ENTITY_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "timesheet_entry",
+        "chatter_message",
+        "x_studio_mapping",
+        "ingestion_diagnostic_report",
+    }
+)
 
 
 class AgreementWindowConflictError(Exception):
@@ -101,13 +111,15 @@ def compute_clause_terms_sha256(
     sanitized_text: str,
     rate_overrides: Mapping[str, Decimal | str | int | float],
     valid_window_utc: str,
+    clause_role: str | None = None,
+    rate_schedule: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
-    """Compute deterministic SHA-256 digest of material clause terms (no metadata/embeddings)."""
+    """Compute deterministic SHA-256 digest of material clause terms (aligned with SQL GL002)."""
     norm_overrides = [
         [str(k), str(Decimal(str(v)).quantize(Decimal("0.01")))]
         for k, v in sorted(rate_overrides.items(), key=lambda kv: str(kv[0]))
     ]
-    doc = {
+    doc: dict[str, Any] = {
         "clause_category": str(clause_category),
         "clause_code": str(clause_code),
         "language": str(language),
@@ -115,6 +127,10 @@ def compute_clause_terms_sha256(
         "sanitized_text": str(sanitized_text),
         "valid_window": valid_window_utc,
     }
+    if clause_role is not None:
+        doc["clause_role"] = str(clause_role)
+    if rate_schedule:
+        doc["rate_schedule"] = list(rate_schedule)
     return hashlib.sha256(
         json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -612,23 +628,72 @@ class IngestionCoordinator:
         cur.execute("SET LOCAL statement_timeout = '2s';")
         cur.execute("SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);", (tenant_id,))
         cur.execute(
-            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-            (tenant_id,),
+            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+            (tenant_id, LOCK_DOMAIN_METADATA),
         )
 
-    def _exec_cypher_id(
+    def _age_upsert_vertex(
         self,
         cur: psycopg.Cursor[Any],
-        cypher: str,
-        params: dict[str, Any],
+        *,
+        label: str,
+        key_name: str,
+        key_val: str,
+        props: Mapping[str, Any] | None = None,
     ) -> int:
         cur.execute(
-            "SELECT * FROM graphlode.exec_cypher(%s, %s::ag_catalog.agtype);",
-            (cypher, json.dumps(params)),
+            "SELECT graphlode.age_upsert_entity_vertex(%s, %s, %s, %s::jsonb);",
+            (label, key_name, key_val, json.dumps(dict(props or {}), sort_keys=True)),
         )
         row = cur.fetchone()
-        assert row is not None
+        assert row is not None and row[0] is not None
         return _parse_age_int(row[0])
+
+    def _age_merge_edge(
+        self,
+        cur: psycopg.Cursor[Any],
+        *,
+        src_label: str,
+        src_key: str,
+        src_val: str,
+        edge: str,
+        dst_label: str,
+        dst_key: str,
+        dst_val: str,
+        props: Mapping[str, Any] | None = None,
+    ) -> int:
+        cur.execute(
+            "SELECT graphlode.age_merge_edge(%s, %s, %s, %s, %s, %s, %s, %s::jsonb);",
+            (
+                src_label,
+                src_key,
+                src_val,
+                edge,
+                dst_label,
+                dst_key,
+                dst_val,
+                json.dumps(dict(props or {}), sort_keys=True),
+            ),
+        )
+        row = cur.fetchone()
+        assert row is not None and row[0] is not None
+        return _parse_age_int(row[0])
+
+    def _age_delete_edges(
+        self,
+        cur: psycopg.Cursor[Any],
+        *,
+        label: str,
+        key_name: str,
+        key_val: str,
+        edge: str,
+    ) -> int:
+        cur.execute(
+            "SELECT graphlode.age_delete_entity_edges(%s, %s, %s, %s);",
+            (label, key_name, key_val, edge),
+        )
+        row = cur.fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else 0
 
     def _embed_with_fallback(self, texts: Sequence[str]) -> tuple[list[list[float]], str]:
         if not texts:
@@ -654,7 +719,7 @@ class IngestionCoordinator:
         embedding_vec: list[float] | None,
         embedding_model_id: str | None = None,
         clause_role: str | None = None,
-    ) -> tuple[UUID, UUID | None, bool, int]:
+    ) -> tuple[UUID, UUID | None, bool, int | None]:
         content_sha = _compute_entity_content_sha256(
             payload,
             valid_from_iso=valid_from_iso,
@@ -691,7 +756,9 @@ class IngestionCoordinator:
             ex_uid = existing[0] if isinstance(existing[0], UUID) else UUID(str(existing[0]))
             ex_sha = existing[1]
             ex_age_id = int(existing[2]) if existing[2] is not None else None
-            if ex_sha == content_sha and ex_age_id is not None:
+            if ex_sha == content_sha and (
+                ex_age_id is not None or entity_type in _SKIP_AGE_MIRROR_ENTITY_TYPES
+            ):
                 if embedding_vec is not None:
                     ex_emb_model = str(existing[3])
                     ex_emb_is_null = bool(existing[4])
@@ -756,25 +823,26 @@ class IngestionCoordinator:
         assert ins_row is not None
         new_uid = ins_row[0] if isinstance(ins_row[0], UUID) else UUID(str(ins_row[0]))
 
+        if entity_type in _SKIP_AGE_MIRROR_ENTITY_TYPES:
+            return new_uid, superseded_uid, False, None
+
+        age_id = self._age_upsert_vertex(
+            cur,
+            label=vlabel,
+            key_name="entity_uid",
+            key_val=str(new_uid),
+            props={"entity_type": entity_type},
+        )
         if superseded_uid is not None:
-            age_id = self._exec_cypher_id(
+            self._age_merge_edge(
                 cur,
-                f"MERGE (cur:{vlabel} {{entity_uid: $new_uid}}) "
-                f"SET cur.entity_type = $etype "
-                f"MERGE (prev:{vlabel} {{entity_uid: $old_uid}}) "
-                f"MERGE (cur)-[:SUPERSEDES]->(prev) "
-                f"RETURN id(cur)",
-                {
-                    "new_uid": str(new_uid),
-                    "old_uid": str(superseded_uid),
-                    "etype": entity_type,
-                },
-            )
-        else:
-            age_id = self._exec_cypher_id(
-                cur,
-                f"MERGE (v:{vlabel} {{entity_uid: $uid}}) SET v.entity_type = $etype RETURN id(v)",
-                {"uid": str(new_uid), "etype": entity_type},
+                src_label=vlabel,
+                src_key="entity_uid",
+                src_val=str(new_uid),
+                edge="SUPERSEDES",
+                dst_label=vlabel,
+                dst_key="entity_uid",
+                dst_val=str(superseded_uid),
             )
 
         cur.execute(
@@ -876,21 +944,23 @@ class IngestionCoordinator:
                             else:
                                 upserted_count += 1
                                 if sup_uid is not None:
-                                    self._exec_cypher_id(
+                                    self._age_delete_edges(
                                         cur,
-                                        "MATCH (old:Runbook {entity_uid: $old_uid})"
-                                        "-[r:AFFECTS_CI]->() DELETE r RETURN count(r)",
-                                        {"old_uid": str(sup_uid)},
+                                        label="Runbook",
+                                        key_name="entity_uid",
+                                        key_val=str(sup_uid),
+                                        edge="AFFECTS_CI",
                                     )
                                 for ci_ref in ci_refs:
-                                    self._exec_cypher_id(
+                                    self._age_merge_edge(
                                         cur,
-                                        "MERGE (rb:Runbook {entity_uid: $uid}) "
-                                        "SET rb.entity_type = $etype "
-                                        "MERGE (ci:CIAsset {ci_ref: $ci_ref}) "
-                                        "MERGE (rb)-[:AFFECTS_CI]->(ci) "
-                                        "RETURN id(ci)",
-                                        {"uid": str(uid), "etype": "runbook", "ci_ref": ci_ref},
+                                        src_label="Runbook",
+                                        src_key="entity_uid",
+                                        src_val=str(uid),
+                                        edge="AFFECTS_CI",
+                                        dst_label="CIAsset",
+                                        dst_key="ci_ref",
+                                        dst_val=ci_ref,
                                     )
                     conn.commit()
         except psycopg.Error as exc:
@@ -1710,7 +1780,8 @@ class IngestionCoordinator:
                        realization_routing = %s::jsonb,
                        prepaid_reset_cadence = %s,
                        b1_value_covered_delivery = %s,
-                       b1_covered_salaried_rate = %s::numeric
+                       b1_covered_salaried_rate = %s::numeric,
+                       supersedes_agreement_id = COALESCE(%s, supersedes_agreement_id)
                  WHERE tenant_id = %s AND agreement_id = %s;
                 """,
                 (
@@ -1725,6 +1796,7 @@ class IngestionCoordinator:
                     agr.prepaid_reset_cadence,
                     agr.b1_value_covered_delivery,
                     agr.b1_covered_salaried_rate,
+                    agr.supersedes_agreement_id,
                     tenant_id,
                     agr_id,
                 ),
@@ -1737,13 +1809,13 @@ class IngestionCoordinator:
                     valid_window, monthly_mrr, target_ehr_floor, prepaid_hours_cap,
                     rate_card_matrix, rate_schedule, realization_routing,
                     prepaid_reset_cadence, b1_value_covered_delivery,
-                    b1_covered_salaried_rate, ruleset_status
+                    b1_covered_salaried_rate, supersedes_agreement_id, ruleset_status
                 ) VALUES (
                     %s, %s, %s, %s,
                     %s::tstzrange, %s::numeric, %s::numeric, %s::numeric,
                     %s::jsonb, %s::jsonb, %s::jsonb,
                     %s, %s,
-                    %s::numeric, 'DRAFT_UNVERIFIED'
+                    %s::numeric, %s, 'DRAFT_UNVERIFIED'
                 )
                 RETURNING agreement_id;
                 """,
@@ -1762,16 +1834,18 @@ class IngestionCoordinator:
                     agr.prepaid_reset_cadence,
                     agr.b1_value_covered_delivery,
                     agr.b1_covered_salaried_rate,
+                    agr.supersedes_agreement_id,
                 ),
             )
             ins = cur.fetchone()
             assert ins is not None
             agr_id = ins[0]
 
-        self._exec_cypher_id(
+        self._age_upsert_vertex(
             cur,
-            "MERGE (a:Agreement {agreement_id: $agr_id}) RETURN id(a)",
-            {"agr_id": str(agr_id)},
+            label="Agreement",
+            key_name="agreement_id",
+            key_val=str(agr_id),
         )
         return 1
 
@@ -1922,14 +1996,15 @@ class IngestionCoordinator:
             cl_obj.valid_from,
         )
         if agr_id is not None:
-            self._exec_cypher_id(
+            self._age_merge_edge(
                 cur,
-                "MERGE (a:Agreement {agreement_id: $agr_id}) "
-                "MERGE (c:ContractClause {entity_uid: $uid}) "
-                "SET c.entity_type = $etype "
-                "MERGE (a)-[:GOVERNS]->(c) "
-                "RETURN id(c)",
-                {"agr_id": str(agr_id), "uid": str(c_uid), "etype": "contract_clause"},
+                src_label="Agreement",
+                src_key="agreement_id",
+                src_val=str(agr_id),
+                edge="GOVERNS",
+                dst_label="ContractClause",
+                dst_key="entity_uid",
+                dst_val=str(c_uid),
             )
         return (1, 1 if sup_uid is not None else 0)
 
@@ -2023,22 +2098,26 @@ class IngestionCoordinator:
         assert res is not None
         ev_id, final_agr_id = res[0], res[1]
 
-        self._exec_cypher_id(
+        self._age_merge_edge(
             cur,
-            "MERGE (a:Agreement {agreement_id: $agr_id}) "
-            "MERGE (w:WorkEvent {event_id: $ev_id}) "
-            "MERGE (a)-[:GOVERNS]->(w) "
-            "RETURN id(w)",
-            {"agr_id": str(final_agr_id), "ev_id": str(ev_id)},
+            src_label="Agreement",
+            src_key="agreement_id",
+            src_val=str(final_agr_id),
+            edge="GOVERNS",
+            dst_label="WorkEvent",
+            dst_key="event_id",
+            dst_val=str(ev_id),
         )
         for ci_ref in ev.ci_asset_refs:
-            self._exec_cypher_id(
+            self._age_merge_edge(
                 cur,
-                "MERGE (w:WorkEvent {event_id: $ev_id}) "
-                "MERGE (ci:CIAsset {ci_ref: $ci_ref}) "
-                "MERGE (w)-[:AFFECTS_CI]->(ci) "
-                "RETURN id(ci)",
-                {"ev_id": str(ev_id), "ci_ref": ci_ref},
+                src_label="WorkEvent",
+                src_key="event_id",
+                src_val=str(ev_id),
+                edge="AFFECTS_CI",
+                dst_label="CIAsset",
+                dst_key="ci_ref",
+                dst_val=ci_ref,
             )
         return True
 
@@ -2093,7 +2172,7 @@ class IngestionCoordinator:
             "hours": str(ts.hours),
             "service_timestamp": ts.service_timestamp.isoformat(),
         }
-        ts_uid, _, _, _ = self._upsert_domain_entity(
+        self._upsert_domain_entity(
             cur,
             tenant_id=tenant_id,
             external_system=ts.external_system,
@@ -2104,15 +2183,6 @@ class IngestionCoordinator:
             valid_to_iso="infinity",
             valid_window_str=win_str,
             embedding_vec=None,
-        )
-        self._exec_cypher_id(
-            cur,
-            "MERGE (w:WorkEvent {event_id: $ev_id}) "
-            "MERGE (d:DomainEntity {entity_uid: $uid}) "
-            "SET d.entity_type = $etype "
-            "MERGE (w)-[:CITES_PROVENANCE]->(d) "
-            "RETURN id(d)",
-            {"ev_id": str(ev_id), "uid": str(ts_uid), "etype": "timesheet_entry"},
         )
         return 1
 
@@ -2151,7 +2221,10 @@ class IngestionCoordinator:
         )
         vlabel = _resolve_age_vlabel(note.entity_kind)
 
-        if note.external_event_ref is not None:
+        if (
+            note.entity_kind in {"waiver", "chatter_promise"}
+            and note.external_event_ref is not None
+        ):
             cur.execute(
                 """
                 SELECT event_id
@@ -2170,18 +2243,15 @@ class IngestionCoordinator:
             )
             ev_row = cur.fetchone()
             if ev_row is not None:
-                self._exec_cypher_id(
+                self._age_merge_edge(
                     cur,
-                    f"MERGE (w:WorkEvent {{event_id: $ev_id}}) "
-                    f"MERGE (d:{vlabel} {{entity_uid: $uid}}) "
-                    f"SET d.entity_type = $etype "
-                    f"MERGE (w)-[:CITES_PROVENANCE]->(d) "
-                    f"RETURN id(d)",
-                    {
-                        "ev_id": str(ev_row[0]),
-                        "uid": str(n_uid),
-                        "etype": note.entity_kind,
-                    },
+                    src_label="WorkEvent",
+                    src_key="event_id",
+                    src_val=str(ev_row[0]),
+                    edge="CITES_PROVENANCE",
+                    dst_label=vlabel,
+                    dst_key="entity_uid",
+                    dst_val=str(n_uid),
                 )
 
         # Guard [:WAIVES] on non-null waived_clause_ref resolving to an active ContractClause
@@ -2201,18 +2271,15 @@ class IngestionCoordinator:
             )
             cl_row = cur.fetchone()
             if cl_row is not None:
-                self._exec_cypher_id(
+                self._age_merge_edge(
                     cur,
-                    f"MERGE (wv:{vlabel} {{entity_uid: $w_uid}}) "
-                    f"SET wv.entity_type = $etype "
-                    f"MERGE (c:ContractClause {{entity_uid: $c_uid}}) "
-                    f"MERGE (wv)-[:WAIVES]->(c) "
-                    f"RETURN id(wv)",
-                    {
-                        "w_uid": str(n_uid),
-                        "c_uid": str(cl_row[0]),
-                        "etype": note.entity_kind,
-                    },
+                    src_label=vlabel,
+                    src_key="entity_uid",
+                    src_val=str(n_uid),
+                    edge="WAIVES",
+                    dst_label="ContractClause",
+                    dst_key="entity_uid",
+                    dst_val=str(cl_row[0]),
                 )
 
         return note.entity_kind in {"waiver", "chatter_promise"}
@@ -2226,9 +2293,26 @@ class IngestionCoordinator:
         if request.sync_engineers and not self._control_dsn:
             raise RuntimeError("control_dsn is required when sync_engineers=True")
 
-        # Short read-only transaction to read existing cursors, mappings & verified staff approvers
+        # Short read-only tx to read existing cursors, mappings, known_event_refs & approvers
+        known_event_refs: dict[str, list[str]] = {}
         with self._get_pool().connection() as conn:
             studio_mappings = load_tenant_mappings(conn, tid)
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);", (tid,)
+                )
+                cur.execute(
+                    """
+                    SELECT external_source_model, external_event_ref
+                      FROM graphlode.work_events
+                     WHERE tenant_id = %s
+                       AND external_system = 'odoo_ext';
+                    """,
+                    (tid,),
+                )
+                for src_m, ev_ref in cur.fetchall():
+                    known_event_refs.setdefault(str(src_m), []).append(str(ev_ref))
             conn.rollback()
         existing_cursors = {
             c.source_model: c
@@ -2248,6 +2332,7 @@ class IngestionCoordinator:
             existing_cursors=existing_cursors,
             studio_mappings=studio_mappings,
             verified_staff_approvers=verified_approvers,
+            known_event_refs=known_event_refs,
             page_size=request.page_size,
         )
         combined = delta_bundle.model_copy(update={"engineers": engineers})

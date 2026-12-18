@@ -626,6 +626,14 @@ class OdooDualProtocolStubServer:
                     if r["id"] in ids
                 ]
 
+            if method == "fields_get":
+                keys: set[str] = {"id"}
+                for r in rows:
+                    for k in r:
+                        if not k.startswith("_"):
+                            keys.add(k)
+                return {k: {"type": "char"} for k in sorted(keys)}
+
             if method == "search_read":
                 domain = kw_args.get("domain") or (pos_args[0] if pos_args else [])
                 fields = kw_args.get("fields")

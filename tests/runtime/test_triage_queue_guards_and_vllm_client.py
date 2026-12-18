@@ -973,13 +973,22 @@ def test_vllm_clients_ssrf_ipv6_uds_sun_path_tls_teardown_and_nonblocking_50ms_d
         ]
         cli_blocked = VllmEmbeddingProvider(
             VllmConfig(
-                base_url="http://vllm.vlan.internal:8000",
-                allowed_origins=frozenset({"http://vllm.vlan.internal:8000"}),
+                base_url="https://vllm.vlan.internal:8000",
+                allowed_origins=frozenset({"https://vllm.vlan.internal:8000"}),
             ),
             addrinfo_resolver=fake_res,
         )
         with pytest.raises(VllmOriginSecurityError):
             cli_blocked.embed_texts(["probe"])
+
+    # Cleartext http:// on non-loopback origin is rejected by default
+    with pytest.raises(VllmOriginSecurityError):
+        VllmEmbeddingProvider(
+            VllmConfig(
+                base_url="http://vllm.vlan.internal:8000",
+                allowed_origins=frozenset({"http://vllm.vlan.internal:8000"}),
+            )
+        )
 
     # 3. In-process HTTP stub testing chat_json, embed_texts, 302 block, overflow, NaN, bad dim
     state: dict[str, Any] = {"mode": "ok"}
@@ -1165,8 +1174,8 @@ def test_vllm_clients_ssrf_ipv6_uds_sun_path_tls_teardown_and_nonblocking_50ms_d
 
     slow_emb = VllmEmbeddingProvider(
         VllmConfig(
-            base_url="http://vllm.vlan.internal:8000",
-            allowed_origins=frozenset({"http://vllm.vlan.internal:8000"}),
+            base_url="https://vllm.vlan.internal:8000",
+            allowed_origins=frozenset({"https://vllm.vlan.internal:8000"}),
         ),
         addrinfo_resolver=_slow_dns,
     )
@@ -1279,8 +1288,8 @@ def test_vllm_uds_lexical_lstat_and_malformed_payload_error_branches() -> None:
         raise OSError("nxdomain")
 
     base_cfg = VllmConfig(
-        base_url="http://vllm.vlan.internal:8000",
-        allowed_origins=frozenset({"http://vllm.vlan.internal:8000"}),
+        base_url="https://vllm.vlan.internal:8000",
+        allowed_origins=frozenset({"https://vllm.vlan.internal:8000"}),
     )
     assert VllmEmbeddingProvider(base_cfg, addrinfo_resolver=empty_dns).embed_texts([]) == []
     with pytest.raises(VllmOriginSecurityError):

@@ -1,8 +1,11 @@
 # 06: v0.1.1 Enclave C Red-Team Hardening & Board-Gate Remediation (`06_v0_1_1_redteam_hardening`)
 
 *   **Author:** rsabawi
-*   **Status:** Approved
+*   **Status:** Approved (Historical `v0.1.1` baseline — amended by Specs `07`–`10`)
 *   **Date:** 2026-12-10
+
+> [!NOTE]
+> **v0.2.1 Errata:** File-backed `wb_revoked_jti.json` was superseded by PostgreSQL-backed `graphlode_ops.wb_revoked_sessions` / `wb_session_watermark`; the `6 + 3` table ceiling and `5 / 24` SBOM / `GL001`–`GL009` counts were formally amended to `7 + 7` tables, `7 / 24` hash-pinned SBOM (with codified `psycopg*` `LGPL-3.0-only` carve-out), and `GL001`–`GL010` in [10_v0_2_0_sop_savepoint_and_commercial_engine.md](./10_v0_2_0_sop_savepoint_and_commercial_engine.md).
 
 --------------------------------------------------------------------------------
 

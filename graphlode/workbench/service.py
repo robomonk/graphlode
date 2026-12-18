@@ -36,6 +36,7 @@ from graphlode.adapters.models import (
 )
 from graphlode.adapters.msa_parser import BilingualMsaParser
 from graphlode.db.errors import GraphlodeConstraintError, map_psycopg_error
+from graphlode.db.tx import LOCK_DOMAIN_METADATA
 from graphlode.runtime.api import list_triage_queue, resolve_triage_item
 from graphlode.runtime.egm_loop import (
     CriticBackend,
@@ -249,6 +250,322 @@ class WorkbenchService:
                 cached = (coord, sbx, orc, fc_svc, egm)
                 self._svc_cache[pid] = cached
         return (p_inst, *cached)
+
+    @staticmethod
+    def _demote_agreement_if_terms_changed(
+        cur: psycopg.Cursor[Any],
+        *,
+        tenant_id: str,
+        agreement_id: UUID,
+        prior_sha: str,
+    ) -> tuple[bool, str]:
+        """Recompute agreement terms digest and demote SDM_SIGNED_OFF if it drifted."""
+        cur.execute(
+            """
+            SELECT ruleset_status,
+                   graphlode.compute_agreement_terms_sha256(%s, %s)
+              FROM graphlode.agreements
+             WHERE tenant_id = %s AND agreement_id = %s
+             FOR UPDATE;
+            """,
+            (tenant_id, agreement_id, tenant_id, agreement_id),
+        )
+        post_row = cur.fetchone()
+        if post_row is None:
+            return False, ""
+        post_sha = str(post_row[1]).strip() if post_row[1] is not None else ""
+        if str(post_row[0]) == "SDM_SIGNED_OFF" and post_sha != prior_sha:
+            cur.execute(
+                """
+                UPDATE graphlode.agreements
+                   SET ruleset_status = 'DRAFT_UNVERIFIED',
+                       signed_off_by = NULL,
+                       signed_off_at = NULL,
+                       signed_terms_sha256 = NULL
+                 WHERE tenant_id = %s AND agreement_id = %s;
+                """,
+                (tenant_id, agreement_id),
+            )
+            return True, post_sha
+        return False, post_sha
+
+    @staticmethod
+    def _probe_sop_predicate_impact_on_cur(
+        cur: psycopg.Cursor[Any],
+        *,
+        tenant_id: str,
+        agreement_id: UUID | None,
+        applies_to_buckets: Sequence[str],
+        condition_ast: dict[str, Any],
+        effect: str,
+        effect_params: dict[str, Any],
+        sample_size: int = 50,
+    ) -> dict[str, Any]:
+        """Run a zero-residue 50-ticket SAVEPOINT probe using PostgreSQL eval_sop_condition_ast."""
+        cur.execute("SAVEPOINT sp_sop_impact_probe;")
+        try:
+            req_bucket = str(
+                effect_params.get("required_bucket") or effect_params.get("bucket") or ""
+            ).strip()
+            req_rc = str(
+                effect_params.get("required_realization_class")
+                or effect_params.get("realization_class")
+                or ""
+            ).strip()
+            raw_cap = (
+                effect_params.get("max_debit_hours")
+                if effect_params.get("max_debit_hours") is not None
+                else effect_params.get("max_hours")
+            )
+            cap_val: Decimal | None = Decimal(str(raw_cap)) if raw_cap is not None else None
+
+            cur.execute(
+                """
+                WITH recent_events AS (
+                    SELECT we.event_id,
+                           we.agreement_id,
+                           we.external_event_ref,
+                           we.priority_level,
+                           we.escalation_tier,
+                           we.urgency_protocol,
+                           we.external_source_model,
+                           we.service_timestamp,
+                           we.ci_asset_refs,
+                           COALESCE(we.custom_fields, '{}'::jsonb) AS custom_fields,
+                           a.archetype,
+                           a.external_agreement_ref,
+                           a.prepaid_hours_cap,
+                           a.prepaid_reset_cadence,
+                           a.ruleset_status,
+                           SUM(cl.credit_hours - cl.debit_hours)
+                               FILTER (
+                                   WHERE cl.bucket = 'ENGINEER_CAPACITY_SOURCE'
+                               ) AS event_net_hours
+                      FROM graphlode.work_events we
+                      JOIN graphlode.agreements a
+                        ON a.tenant_id = we.tenant_id AND a.agreement_id = we.agreement_id
+                      JOIN graphlode.conservation_ledger cl
+                        ON cl.tenant_id = we.tenant_id AND cl.event_id = we.event_id
+                     WHERE we.tenant_id = %s
+                       AND (%s::uuid IS NULL OR we.agreement_id = %s::uuid)
+                     GROUP BY we.event_id, we.agreement_id, we.external_event_ref,
+                              we.priority_level, we.escalation_tier, we.urgency_protocol,
+                              we.external_source_model, we.service_timestamp, we.ci_asset_refs,
+                              we.custom_fields, a.archetype, a.external_agreement_ref,
+                              a.prepaid_hours_cap, a.prepaid_reset_cadence, a.ruleset_status
+                    HAVING SUM(cl.credit_hours - cl.debit_hours)
+                               FILTER (WHERE cl.bucket = 'ENGINEER_CAPACITY_SOURCE') > 0
+                     ORDER BY we.service_timestamp DESC, we.event_id DESC
+                     LIMIT %s
+                ),
+                active_sinks AS (
+                    SELECT re.event_id,
+                           re.agreement_id,
+                           re.external_event_ref,
+                           cl.engineer_id,
+                           cl.bucket,
+                           cl.realization_class,
+                           SUM(cl.debit_hours - cl.credit_hours) AS net_debit_hours,
+                           SUM(
+                               CASE
+                                   WHEN cl.debit_hours > 0 THEN cl.economic_value
+                                   ELSE -cl.economic_value
+                               END
+                           ) AS net_value,
+                           (array_agg(cl.provenance_entity_uid ORDER BY cl.entry_id DESC)
+                               FILTER (WHERE cl.debit_hours > 0))[1] AS latest_prov_uid,
+                           re.priority_level,
+                           re.escalation_tier,
+                           re.urgency_protocol,
+                           re.external_source_model,
+                           re.service_timestamp,
+                           re.ci_asset_refs,
+                           re.custom_fields,
+                           re.archetype,
+                           re.external_agreement_ref,
+                           re.prepaid_hours_cap,
+                           re.prepaid_reset_cadence,
+                           re.ruleset_status,
+                           re.event_net_hours,
+                           COALESCE(ca.skill_tags, '{}'::text[]) AS skill_tags,
+                           COALESCE(ca.held_clearances, '{}'::text[]) AS held_clearances,
+                           COALESCE(ca.loaded_hourly_cost, 0.00) AS loaded_hourly_cost
+                      FROM recent_events re
+                      JOIN graphlode.conservation_ledger cl
+                        ON cl.tenant_id = %s
+                       AND cl.event_id = re.event_id
+                       AND cl.bucket <> 'ENGINEER_CAPACITY_SOURCE'
+                      JOIN graphlode.capacity_allocations ca
+                        ON ca.engineer_id = cl.engineer_id
+                     GROUP BY re.event_id, re.agreement_id, re.external_event_ref,
+                              cl.engineer_id, cl.bucket, cl.realization_class,
+                              re.priority_level, re.escalation_tier, re.urgency_protocol,
+                              re.external_source_model, re.service_timestamp, re.ci_asset_refs,
+                              re.custom_fields, re.archetype, re.external_agreement_ref,
+                              re.prepaid_hours_cap, re.prepaid_reset_cadence, re.ruleset_status,
+                              re.event_net_hours, ca.skill_tags, ca.held_clearances,
+                              ca.loaded_hourly_cost
+                    HAVING SUM(cl.debit_hours - cl.credit_hours) > 0
+                )
+                SELECT s.event_id,
+                       s.external_event_ref,
+                       s.bucket,
+                       s.realization_class,
+                       s.net_debit_hours,
+                       s.net_value,
+                       (s.bucket = ANY(%s::text[])) AS in_scope_bucket,
+                       CASE
+                           WHEN s.bucket = ANY(%s::text[]) THEN
+                               graphlode.eval_sop_condition_ast(
+                                   %s::jsonb,
+                                   s.custom_fields,
+                                   pg_catalog.jsonb_build_object(
+                                       'priority_level', s.priority_level,
+                                       'urgency_tier', s.priority_level,
+                                       'escalation_tier', s.escalation_tier,
+                                       'urgency_protocol', s.urgency_protocol,
+                                       'external_source_model', s.external_source_model,
+                                       'net_hours', s.event_net_hours::NUMERIC(10,2),
+                                       'debit_hours', s.net_debit_hours::NUMERIC(10,2),
+                                       'service_timestamp', pg_catalog.to_char(
+                                           s.service_timestamp AT TIME ZONE 'UTC',
+                                           'YYYY-MM-DD"T"HH24:MI:SS"Z"'
+                                       ),
+                                       'rate_tier', graphlode.classify_rate_tier(
+                                           %s, s.service_timestamp
+                                       ),
+                                       'ci_asset_refs', pg_catalog.to_jsonb(s.ci_asset_refs)
+                                   ),
+                                   pg_catalog.jsonb_build_object(
+                                       'commercial_archetype', s.archetype,
+                                       'archetype', s.archetype,
+                                       'external_agreement_ref', s.external_agreement_ref,
+                                       'prepaid_hours_cap', s.prepaid_hours_cap::NUMERIC(10,2),
+                                       'prepaid_reset_cadence', s.prepaid_reset_cadence,
+                                       'ruleset_status', s.ruleset_status
+                                   ),
+                                   pg_catalog.jsonb_build_object(
+                                       'engineer_id', s.engineer_id,
+                                       'skill_tags', pg_catalog.to_jsonb(s.skill_tags),
+                                       'held_clearances', pg_catalog.to_jsonb(s.held_clearances),
+                                       'loaded_hourly_cost', s.loaded_hourly_cost::NUMERIC(10,2)
+                                   ),
+                                   pg_catalog.jsonb_build_object(
+                                       'bucket', s.bucket,
+                                       'realization_class', s.realization_class,
+                                       'debit_hours', s.net_debit_hours::NUMERIC(10,2)
+                                   ),
+                                   s.skill_tags,
+                                   s.service_timestamp,
+                                   0
+                               )
+                           ELSE false
+                       END AS cond_matched,
+                       CASE
+                           WHEN s.latest_prov_uid IS NULL THEN false
+                           ELSE EXISTS (
+                               SELECT 1
+                                 FROM graphlode.domain_entities w
+                                WHERE w.tenant_id = %s
+                                  AND w.entity_uid = s.latest_prov_uid
+                                  AND graphlode.is_waiver_valid_for_event(
+                                      w.entity_type,
+                                      w.tx_superseded_at,
+                                      w.valid_window,
+                                      w.canonical_payload,
+                                      s.service_timestamp,
+                                      s.event_id,
+                                      s.external_event_ref,
+                                      s.external_source_model,
+                                      s.external_agreement_ref,
+                                      true,
+                                      NULL
+                                  )
+                           )
+                       END AS has_valid_waiver
+                  FROM active_sinks s
+                 ORDER BY s.service_timestamp DESC, s.event_id ASC;
+                """,
+                (
+                    tenant_id,
+                    agreement_id,
+                    agreement_id,
+                    sample_size,
+                    tenant_id,
+                    list(applies_to_buckets),
+                    list(applies_to_buckets),
+                    json.dumps(condition_ast, sort_keys=True),
+                    tenant_id,
+                    tenant_id,
+                ),
+            )
+            rows = cur.fetchall()
+            evaluated_events: set[UUID] = set()
+            matched_events: set[UUID] = set()
+            violated_events: set[UUID] = set()
+            affected_items: list[dict[str, Any]] = []
+            total_hours = Decimal("0.00")
+            total_value = Decimal("0.00")
+
+            for (
+                ev_id_raw,
+                ext_ev_ref,
+                bkt,
+                rclass,
+                net_hrs_raw,
+                net_val_raw,
+                _in_scope,
+                cond_matched,
+                has_valid_waiver,
+            ) in rows:
+                ev_uid = ev_id_raw if isinstance(ev_id_raw, UUID) else UUID(str(ev_id_raw))
+                evaluated_events.add(ev_uid)
+                if not cond_matched:
+                    continue
+                matched_events.add(ev_uid)
+                net_hrs = Decimal(str(net_hrs_raw or "0.00")).quantize(Decimal("0.01"))
+                net_val = Decimal(str(net_val_raw or "0.00")).quantize(Decimal("0.01"))
+                violated = False
+                if effect == "FORBID_BUCKET":
+                    violated = True
+                elif effect == "REQUIRE_BUCKET":
+                    violated = str(bkt) != req_bucket
+                elif effect == "REQUIRE_REALIZATION_CLASS":
+                    violated = (str(rclass) if rclass is not None else "") != req_rc
+                elif effect == "REQUIRE_WAIVER_ENTITY":
+                    violated = not bool(has_valid_waiver)
+                elif effect == "CAP_DEBIT_HOURS" and cap_val is not None:
+                    violated = net_hrs > cap_val
+
+                if violated:
+                    violated_events.add(ev_uid)
+                    total_hours += net_hrs
+                    total_value += net_val
+                    if len(affected_items) < 25:
+                        affected_items.append(
+                            {
+                                "event_id": str(ev_uid),
+                                "external_event_ref": str(ext_ev_ref),
+                                "bucket": str(bkt),
+                                "realization_class": str(rclass) if rclass is not None else None,
+                                "debit_hours": f"{net_hrs:.2f}",
+                                "economic_value": f"{net_val:.2f}",
+                            }
+                        )
+
+            return {
+                "sample_size": sample_size,
+                "tickets_evaluated": len(evaluated_events),
+                "tickets_matched_count": len(matched_events),
+                "tickets_would_violate_count": len(violated_events),
+                "total_affected_hours": f"{total_hours:.2f}",
+                "total_affected_value": f"{total_value:.2f}",
+                "affected_events": affected_items,
+                "zero_residue_savepoint": True,
+            }
+        finally:
+            cur.execute("ROLLBACK TO SAVEPOINT sp_sop_impact_probe;")
+            cur.execute("RELEASE SAVEPOINT sp_sop_impact_probe;")
 
     def _require_tenant_row(
         self,
@@ -800,8 +1117,8 @@ class WorkbenchService:
                     )
                     cur.execute(
                         "SELECT pg_catalog.pg_advisory_xact_lock("
-                        "pg_catalog.hashtextextended(%s, 0));",
-                        (tid,),
+                        "pg_catalog.hashtextextended(%s, %s));",
+                        (tid, LOCK_DOMAIN_METADATA),
                     )
                     cur.execute(
                         """
@@ -857,35 +1174,15 @@ class WorkbenchService:
                     )
                     cur.execute(
                         "SELECT pg_catalog.pg_advisory_xact_lock("
-                        "pg_catalog.hashtextextended(%s, 0));",
-                        (tid,),
+                        "pg_catalog.hashtextextended(%s, %s));",
+                        (tid, LOCK_DOMAIN_METADATA),
                     )
-                    cur.execute(
-                        """
-                        SELECT ruleset_status,
-                               graphlode.compute_agreement_terms_sha256(%s, %s)
-                          FROM graphlode.agreements
-                         WHERE tenant_id = %s AND agreement_id = %s
-                         FOR UPDATE;
-                        """,
-                        (tid, request.agreement_id, tid, request.agreement_id),
+                    sign_off_demoted, _ = self._demote_agreement_if_terms_changed(
+                        cur,
+                        tenant_id=tid,
+                        agreement_id=request.agreement_id,
+                        prior_sha=prior_signed_sha,
                     )
-                    post_row = cur.fetchone()
-                    if post_row is not None and str(post_row[0]) == "SDM_SIGNED_OFF":
-                        post_sha = str(post_row[1]).strip() if post_row[1] is not None else ""
-                        if post_sha != prior_signed_sha:
-                            cur.execute(
-                                """
-                                UPDATE graphlode.agreements
-                                   SET ruleset_status = 'DRAFT_UNVERIFIED',
-                                       signed_off_by = NULL,
-                                       signed_off_at = NULL,
-                                       signed_terms_sha256 = NULL
-                                 WHERE tenant_id = %s AND agreement_id = %s;
-                                """,
-                                (tid, request.agreement_id),
-                            )
-                            sign_off_demoted = True
                     conn.commit()
             except psycopg.Error as exc:
                 mapped = map_psycopg_error(exc)
@@ -993,8 +1290,8 @@ class WorkbenchService:
                     (tid,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tid,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tid, LOCK_DOMAIN_METADATA),
                 )
                 cur.execute(
                     """
@@ -1102,8 +1399,8 @@ class WorkbenchService:
                     (tid,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tid,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tid, LOCK_DOMAIN_METADATA),
                 )
                 cur.execute(
                     """
@@ -1231,29 +1528,18 @@ class WorkbenchService:
                         agreement_id,
                     ),
                 )
-                cur.execute(
-                    "SELECT graphlode.compute_agreement_terms_sha256(%s, %s);",
-                    (tid, agreement_id),
+                sign_off_demoted, post_sha = self._demote_agreement_if_terms_changed(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=agreement_id,
+                    prior_sha=prior_sha,
                 )
-                sha_row = cur.fetchone()
-                post_sha = str(sha_row[0]).strip() if sha_row and sha_row[0] is not None else ""
                 terms_changed = post_sha != prior_sha
-                final_status = "SDM_SIGNED_OFF" if was_signed_off else "DRAFT_UNVERIFIED"
-
-                if was_signed_off and terms_changed:
-                    cur.execute(
-                        """
-                        UPDATE graphlode.agreements
-                           SET ruleset_status = 'DRAFT_UNVERIFIED',
-                               signed_off_by = NULL,
-                               signed_off_at = NULL,
-                               signed_terms_sha256 = NULL
-                         WHERE tenant_id = %s AND agreement_id = %s;
-                        """,
-                        (tid, agreement_id),
-                    )
-                    sign_off_demoted = True
-                    final_status = "DRAFT_UNVERIFIED"
+                final_status = (
+                    "DRAFT_UNVERIFIED"
+                    if (sign_off_demoted or not was_signed_off)
+                    else "SDM_SIGNED_OFF"
+                )
                 conn.commit()
         except psycopg.Error as exc:
             mapped = map_psycopg_error(exc)
@@ -1383,8 +1669,8 @@ class WorkbenchService:
                     (tid,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tid,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tid, LOCK_DOMAIN_METADATA),
                 )
                 if request.agreement_id is not None:
                     cur.execute(
@@ -1538,6 +1824,7 @@ class WorkbenchService:
         actor = request.actor.strip()
         already = False
         audit_uid: UUID | None = None
+        impact_probe: dict[str, Any] | None = None
 
         try:
             with self._get_pool().connection() as conn, conn.cursor() as cur:
@@ -1548,8 +1835,8 @@ class WorkbenchService:
                     (tid,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tid,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tid, LOCK_DOMAIN_METADATA),
                 )
                 cur.execute(
                     """
@@ -1577,6 +1864,22 @@ class WorkbenchService:
                     raise ValueError(
                         "Cannot approve a REVOKED SOP predicate; upsert a new DRAFT first"
                     )
+
+                pred_agr_id: UUID | None = (
+                    row[2]
+                    if isinstance(row[2], UUID)
+                    else (UUID(str(row[2])) if row[2] is not None else None)
+                )
+                impact_probe = self._probe_sop_predicate_impact_on_cur(
+                    cur,
+                    tenant_id=tid,
+                    agreement_id=pred_agr_id,
+                    applies_to_buckets=[str(b) for b in (row[9] or [])],
+                    condition_ast=_decode_json_dict(row[10]),
+                    effect=str(row[11]),
+                    effect_params=_decode_json_dict(row[12]),
+                    sample_size=50,
+                )
 
                 if cur_status == "SDM_SIGNED_OFF" and cur_signed_sha == cur_src_sha:
                     already = True
@@ -1609,6 +1912,13 @@ class WorkbenchService:
                         "notes": request.notes,
                         "source_doc_sha256": str(out_row[5]).strip(),
                         "signed_doc_sha256": str(out_row[6]).strip() if out_row[6] else None,
+                        "impact_probe_summary": {
+                            "tickets_evaluated": impact_probe["tickets_evaluated"],
+                            "tickets_matched_count": impact_probe["tickets_matched_count"],
+                            "tickets_would_violate_count": impact_probe[
+                                "tickets_would_violate_count"
+                            ],
+                        },
                     }
                     cur.execute(
                         """
@@ -1645,6 +1955,7 @@ class WorkbenchService:
             demoted_to_draft=False,
             already_in_target_status=already,
             audit_entity_uid=audit_uid,
+            impact_probe=impact_probe,
             latency_us=elapsed_us,
         )
 
@@ -1669,8 +1980,8 @@ class WorkbenchService:
                     (tid,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tid,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tid, LOCK_DOMAIN_METADATA),
                 )
                 cur.execute(
                     """
@@ -2118,8 +2429,10 @@ class WorkbenchService:
         if limit < 1 or limit > 100:
             raise ValueError("limit must be between 1 and 100")
         tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        pool = self._get_pool()
         worker = OutboxWorker(
-            app_dsn=self._get_pool().dsn,
+            app_dsn=pool.dsn,
             transport=self._outbox_transport,
+            pool=pool,
         )
         return worker.drain_tenant_batch(tid, limit=limit)

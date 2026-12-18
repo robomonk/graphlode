@@ -414,7 +414,10 @@ def test_v0_2_0_onboarding_sop_predicates_agreement_terms_ssr_and_context_retrie
                 html_body = r_ssr.text
                 assert "SOP_ROUTINE_BLOCK" in html_body
                 assert "<script>alert" not in html_body
-                assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in html_body
+                assert (
+                    "&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;" in html_body
+                    or "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in html_body
+                )
                 auditor = _StrictDomSecurityAuditor(allow_workbench_script=True)
                 auditor.feed(html_body)
 
@@ -686,21 +689,35 @@ def test_v0_2_0_archive_ingestion_and_egm_step_a_snapshot_grounding(
                 assert erow[1]["change_approval_ref"] == "CHG-42"
                 assert erow[2] is not None and erow[3] is not None
 
-                # Insert an approved SOP predicate so EGM Step A loads it
+                # Insert DRAFT SOP predicate then promote to SDM_SIGNED_OFF (C-B16 lifecycle law)
                 cur.execute(
                     """
                     INSERT INTO graphlode.tenant_sop_predicates (
                         tenant_id, agreement_id, sop_rule_code, status,
-                        source_doc_sha256, signed_off_by, applies_to_buckets,
+                        source_doc_sha256, applies_to_buckets,
                         condition_ast, effect, effect_params, remediation_hint
                     ) VALUES (
-                        %s, NULL, 'SOP_EGM_GROUND', 'SDM_SIGNED_OFF',
-                        %s, 'sdm@msp.example', ARRAY['VARIATION_DRAFT_OR_APPROVED'],
+                        %s, NULL, 'SOP_EGM_GROUND', 'DRAFT',
+                        %s, ARRAY['VARIATION_DRAFT_OR_APPROVED'],
                         '{"op":"field_eq","source":"custom_fields","key":"work_scope","value":"in_scope_routine"}'::jsonb,
                         'FORBID_BUCKET', '{}'::jsonb, 'Book covered delivery.'
-                    );
+                    )
+                    RETURNING predicate_id;
                     """,
                     (tid, _sha256_hex("egm-sop")),
+                )
+                pred_row = cur.fetchone()
+                assert pred_row is not None
+                cur.execute(
+                    """
+                    UPDATE graphlode.tenant_sop_predicates
+                       SET status = 'SDM_SIGNED_OFF',
+                           signed_doc_sha256 = source_doc_sha256,
+                           signed_off_by = 'sdm@msp.example',
+                           signed_off_at = now()
+                     WHERE tenant_id = %s AND predicate_id = %s;
+                    """,
+                    (tid, pred_row[0]),
                 )
             conn.commit()
 

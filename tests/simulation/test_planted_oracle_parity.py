@@ -34,6 +34,7 @@ from graphlode.db.errors import (
     LedgerImbalanceError,
     PublicChatterLeakError,
     RulesetUnsignedError,
+    SopPolicyViolationError,
     TenantContextError,
     WaiverExpiredError,
 )
@@ -339,7 +340,7 @@ def test_planted_oracle_10_tenant_300_ticket_dual_pipeline_parity_zero_pii_and_d
     db_endpoints: DbEndpoints,
     tmp_path: Path,
 ) -> None:
-    # Sanity-assert exact Module 01 error classes imported and aligned
+    # Sanity-assert exact GL001-GL010 error classes imported and aligned
     expected_gl_codes = {
         LedgerImbalanceError.CODE,
         RulesetUnsignedError.CODE,
@@ -350,8 +351,9 @@ def test_planted_oracle_10_tenant_300_ticket_dual_pipeline_parity_zero_pii_and_d
         TenantContextError.CODE,
         CypherInjectionError.CODE,
         PublicChatterLeakError.CODE,
+        SopPolicyViolationError.CODE,
     }
-    assert expected_gl_codes == {f"GL00{i}" for i in range(1, 10)}
+    assert expected_gl_codes == {f"GL{i:03d}" for i in range(1, 11)}
 
     world = generate_synthetic_world(seed=20261208)
     assert len(world.tenant_base_slugs) == 10

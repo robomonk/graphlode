@@ -1,7 +1,7 @@
 # Graphlode Design Specification — Module 09: `v0.1.4` Enclave C Parser, Waiver, Scrubber & Manifest Hardening
 
 * **Document:** `docs/designs/09_v0_1_4_enclave_c_parser_waiver_scrubber_hardening.md`
-* **Status:** Approved (All Round-1, Round-2, and Round-3 Goldfish Audit Findings Resolved)
+* **Status:** Approved (Historical `v0.1.4` milestone — amended in `v0.2.0`/`v0.2.1` by [10_v0_2_0_sop_savepoint_and_commercial_engine.md](./10_v0_2_0_sop_savepoint_and_commercial_engine.md))
 * **Date:** 2026-12-11
 * **Author:** rsabawi
 * **Baseline:** `v0.1.3` (`219d500`, `sql/migrations/` `0001`–`0012`, `5 / 24` runtime SBOM pins, `6` `graphlode` core tables + `3` `graphlode_ops` operational tables, closed `GL001`–`GL009`, `>= 90.00%` combined branch coverage)

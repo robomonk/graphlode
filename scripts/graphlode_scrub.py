@@ -10,11 +10,13 @@ relational/temporal joins, operational picklists, and contract clause structure.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import html
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -28,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SCRUBBER_VERSION = "0.2.0"
+SCRUBBER_VERSION = "0.2.1"
 
 _ALLOWED_ROOT_FILES = frozenset(
     {
@@ -148,6 +150,12 @@ _CANONICAL_FILE_KEYS: dict[str, frozenset[str]] = {
             "target_ehr_floor",
             "prepaid_hours_cap",
             "rate_card_matrix",
+            "rate_schedule",
+            "realization_routing",
+            "prepaid_reset_cadence",
+            "b1_value_covered_delivery",
+            "b1_covered_salaried_rate",
+            "supersedes_agreement_id",
             "contract_attachments",
             "write_date",
         }
@@ -175,6 +183,9 @@ _CANONICAL_FILE_KEYS: dict[str, frozenset[str]] = {
             "sla_deadline",
             "date_deadline",
             "ci_asset_refs",
+            "custom_fields",
+            "shift_start_ts",
+            "shift_end_ts",
             "write_date",
         }
     ),
@@ -320,7 +331,6 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
         "held_clearances",
         "skill_tags",
         "allowed_tenant_ids",
-        "ci_asset_refs",
         "priority",
         "priority_level",
         "escalation_tier",
@@ -348,10 +358,16 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
         "authoritative_sla_due_at",
         "sla_deadline",
         "date_deadline",
+        "shift_start_ts",
+        "shift_end_ts",
         "monthly_mrr",
         "amount_untaxed",
         "target_ehr_floor",
         "prepaid_hours_cap",
+        "prepaid_reset_cadence",
+        "b1_value_covered_delivery",
+        "b1_covered_salaried_rate",
+        "supersedes_agreement_id",
         "hours",
         "unit_amount",
         "hourly_cost",
@@ -359,8 +375,6 @@ _STRUCTURAL_SKIP_KEYS = frozenset(
         "shift_minutes_free",
         "rate_card_matrix",
         "field_aliases",
-        "value_maps",
-        "defaults",
     }
 )
 
@@ -913,9 +927,13 @@ _LOW_CARD_LOWER_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]{0,23}$")
 _LOW_CARD_UPPER_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_/-]{1,15}$")
 _FIVE_CONSEC_DIGITS_RE = re.compile(r"\d{5,}")
 _MINTED_TOKEN_FULL_RE = re.compile(
-    r"^(?:ORG|CONTACT|ENG|EMAIL|PHONE|TAX|IBAN|GOVID|REF|CUSTOM)_[0-9A-F]{10}$"
+    r"^(?:ORG|CONTACT|ENG|EMAIL|PHONE|TAX|IBAN|GOVID|REF|CUSTOM|CI|HOST|DOC)_[0-9A-F]{10,16}$"
 )
 _OPAQUE_STRUCTURAL_REF_RE = re.compile(r"^[A-Z0-9_.:/-]{1,64}$|^[a-z0-9_.:/-]{1,64}$")
+_SAFE_SLUG_OPAQUE_RE = re.compile(r"^(?:tenant|eng)_(?:odoo_)?[0-9a-z_]{1,32}$")
+_INLINE_FORMAT_TAG_RE = re.compile(
+    r"(?i)</?(?:span|b|strong|i|em|u|s|del|ins|mark|small|big|sub|sup|font|wbr)(?:\s+[^<>]*)?>"
+)
 
 _CLAUSE_KEEP_RE = re.compile(
     r"(?i)\b(?:Clause|Section|Article|Schedule|Item)\s+[0-9]+(?:\.[0-9A-Za-z]+)*\b"
@@ -944,26 +962,33 @@ _UAE_EID_RE = re.compile(rf"{_NUM_LEFT_BOUND}784[ -]?\d{{4}}[ -]?\d{{7}}[ -]?\d{
 _VAT15_RE = re.compile(r"(?<!\d)(?:\d{15}|\d{3}[ -]\d{4}[ -]\d{4}[ -]\d{4})(?!\d)")
 _LABELLED_GOVID_RE = re.compile(
     r"(?i)\b(TFN|ACN|ARBN|IRD|IQAMA|KSA[ \t]+ID|NATIONAL[ \t]+ID|EMIRATES[ \t]+ID|"
-    r"CRN|CR|TRN|PASSPORT)\b"
+    r"CRN|CR|TRN|PASSPORT|BSB|ACCOUNT[ \t]+NO\.?)\b"
     r"([ \t]*(?:no\.?|number|#|:|-)?[ \t]*)"
-    r"([A-Z0-9][0-9 -]{6,18}\d)\b"
+    r"([A-Z]{0,3}[0-9][0-9 .-]{4,18}[0-9A-Z])\b"
 )
 _PHONE_RE = re.compile(
-    rf"(?:(?<!\w)\+(?:61|64|971|966|974|973|965|968)(?:[ -]?\(?\d+\)?){{2,6}}{_NUM_RIGHT_BOUND}"
-    rf"|\b0(?:4\d{{2}}|2[012789]\d?|5\d)(?:[ -]?\d){{6,8}}{_NUM_RIGHT_BOUND}"
-    rf"|{_NUM_LEFT_BOUND}(?:\(0[2378]\)[ \t]*|0[2378][ -]?)\d{{4}}[ -]?\d{{4}}{_NUM_RIGHT_BOUND}"
-    rf"|\b1[38]00[ -]?\d{{3}}[ -]?\d{{3}}{_NUM_RIGHT_BOUND}"
-    rf"|{_NUM_LEFT_BOUND}13[ -]\d{{2}}[ -]\d{{2}}{_NUM_RIGHT_BOUND}"
-    rf"|{_NUM_LEFT_BOUND}(?:\(0[234679]\)[ \t]*|0[234679][ -])\d{{3}}[ -]?\d{{4}}{_NUM_RIGHT_BOUND}"
-    rf"|\b0(?:800|508)[ -]?\d{{3}}[ -]?\d{{3,4}}{_NUM_RIGHT_BOUND}"
-    rf"|{_NUM_LEFT_BOUND}800[ -]\d{{4,7}}{_NUM_RIGHT_BOUND}"
-    rf"|{_NUM_LEFT_BOUND}(?:\(01[1-7]\)[ \t]*|01[1-7][ -]?)\d{{3}}[ -]?\d{{4}}{_NUM_RIGHT_BOUND}"
-    rf"|\b9200[ -]?\d{{5}}{_NUM_RIGHT_BOUND})"
+    rf"(?:(?<!\w)\+[1-9]\d{{0,2}}(?:[ .-]*\(?\d+\)?){{2,6}}{_NUM_RIGHT_BOUND}"
+    rf"|\b0(?:4\d{{2}}|2[012789]\d?|5\d)(?:[ .-]?\d){{6,8}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}(?:\(0[2378]\)[ \t]*|0[2378][ .-]?)\d{{4}}[ .-]?\d{{4}}{_NUM_RIGHT_BOUND}"
+    rf"|\b1[38]00[ .-]?\d{{3}}[ .-]?\d{{3}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}13[ .-]\d{{2}}[ .-]\d{{2}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}(?:\(0[234679]\)[ \t]*|0[234679][ .-])"
+    rf"\d{{3}}[ .-]?\d{{4}}{_NUM_RIGHT_BOUND}"
+    rf"|\b0(?:800|508)[ .-]?\d{{3}}[ .-]?\d{{3,4}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}800[ .-]\d{{4,7}}{_NUM_RIGHT_BOUND}"
+    rf"|{_NUM_LEFT_BOUND}(?:\(01[1-7]\)[ \t]*|01[1-7][ .-]?)\d{{3}}[ .-]?\d{{4}}{_NUM_RIGHT_BOUND}"
+    rf"|\b9200[ .-]?\d{{5}}{_NUM_RIGHT_BOUND})"
 )
-_ABN11_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{2}}(?:[ -]?\d{{3}}){{3}}{_NUM_RIGHT_BOUND}")
+_ABN11_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{2}}(?:[ .-]?\d{{3}}){{3}}{_NUM_RIGHT_BOUND}")
 _KSA_ID10_RE = re.compile(rf"{_NUM_LEFT_BOUND}[127]\d{{9}}{_NUM_RIGHT_BOUND}")
-_NZ_IRD_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{2,3}}-\d{{3}}-\d{{3}}{_NUM_RIGHT_BOUND}")
-_AU_SPACED9_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{3}}[ -]\d{{3}}[ -]\d{{3}}{_NUM_RIGHT_BOUND}")
+_NZ_IRD_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{2,3}}[-.]\d{{3}}[-.]\d{{3}}{_NUM_RIGHT_BOUND}")
+_AU_SPACED9_RE = re.compile(rf"{_NUM_LEFT_BOUND}\d{{3}}[ .-]\d{{3}}[ .-]\d{{3}}{_NUM_RIGHT_BOUND}")
+_URL_OR_FQDN_RE = re.compile(
+    r"(?i)\b(?:https?://|www\.)(?![A-Za-z0-9.-]*\.scrubbed\.invalid\b)"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"\.[A-Za-z]{2,24}(?::\d{1,5})?(?:/[^\s\"'<>)]*)?"
+)
 
 _HTML_BLOCK_BREAK_RE = re.compile(
     r"(?i)<\s*/?\s*(?:br|p|div|li|tr|td|th|h[1-6]|hr|blockquote|section|article|header|footer)\b[^<>]*>"
@@ -1172,7 +1197,7 @@ def _iter_nested_strings(value: Any) -> list[str]:
 
 
 def _hmac_token(salt: bytes, domain_tag: str) -> str:
-    return hmac.new(salt, domain_tag.encode("utf-8"), hashlib.sha256).hexdigest()[:10].upper()
+    return hmac.new(salt, domain_tag.encode("utf-8"), hashlib.sha256).hexdigest()[:16].upper()
 
 
 def _normalize_compact_id(raw: str) -> str:
@@ -1196,9 +1221,10 @@ def _extract_company_stems(full_name: str) -> list[str]:
 
     def _maybe_add(candidate: str) -> None:
         cleaned = candidate.strip(" ,.-،؛:")
-        if len(cleaned) < 4 or cleaned in seen:
+        is_upper_acronym = len(cleaned) == 3 and cleaned.isupper() and cleaned.isalpha()
+        if (len(cleaned) < 4 and not is_upper_acronym) or cleaned in seen:
             return
-        if _is_all_stopwords(cleaned):
+        if _is_all_stopwords(cleaned) or cleaned.casefold() in _SAFE_OPERATIONAL_LITERALS:
             return
         seen.add(cleaned)
         candidates.append(cleaned)
@@ -1256,9 +1282,10 @@ def _is_ar_stopword(word: str) -> bool:
 def _compile_alias_regex(alias: str) -> re.Pattern[str]:
     parts = [re.escape(p) for p in alias.split() if p]
     body = r"\s+".join(parts)
+    flags = 0 if (len(alias) == 3 and alias.isupper() and alias.isalpha()) else re.IGNORECASE
     return re.compile(
         rf"(?<![A-Za-z0-9_\u0600-\u06FF]){body}(?![A-Za-z0-9_\u0600-\u06FF])",
-        flags=re.IGNORECASE,
+        flags=flags,
     )
 
 
@@ -1293,6 +1320,7 @@ class _JumpBoxScrubber:
         self._auth_distinctive_company_stems: set[str] = set()
         self._auth_structured_identifiers: set[str] = set()
         self._structural_ref_map: dict[str, str] = {}
+        self._slug_rewrite_map: dict[str, str] = {}
         self._mapped_studio_keys: set[tuple[str, str]] = set()
         self._mapped_studio_enum_values: dict[tuple[str, str], set[str]] = {}
         self._safe_low_card_code_cols: set[tuple[str, str]] = set()
@@ -1919,6 +1947,27 @@ class _JumpBoxScrubber:
 
         self._rebuild_compiled_aliases()
 
+        # 3b. Pseudonymize non-opaque tenant/engineer slugs that embed harvested PII (C-B08)
+        def _maybe_rewrite_slug(raw_slug: Any, *, prefix: str) -> None:
+            if not isinstance(raw_slug, str):
+                return
+            cleaned = raw_slug.strip()
+            if not cleaned or cleaned in self._slug_rewrite_map:
+                return
+            cf = cleaned.casefold()
+            has_pii_substr = any(len(sub) >= 4 and sub in cf for sub in self._harvested_substrings)
+            if has_pii_substr or "@" in cleaned or any(_is_arabic_letter(ord(c)) for c in cleaned):
+                tok = f"{prefix}_{_hmac_token(self._salt, f'slug:{prefix}:{cleaned}').lower()}"
+                self._record_token(tok, cleaned)
+                self._slug_rewrite_map[cleaned] = tok
+
+        for row in jsonl_rows_by_file.get("partners.jsonl", ()):
+            _maybe_rewrite_slug(row.get("tenant_id"), prefix="tenant")
+            _maybe_rewrite_slug(row.get("tenant_slug"), prefix="tenant")
+        for row in jsonl_rows_by_file.get("employees.jsonl", ()):
+            _maybe_rewrite_slug(row.get("engineer_id"), prefix="eng")
+            _maybe_rewrite_slug(row.get("engineer_slug"), prefix="eng")
+
         # 4. Pass-1 low-cardinality code gate for unmapped non-denylisted x_* columns
         for fname, rows in jsonl_rows_by_file.items():
             allowed_keys = _CANONICAL_FILE_KEYS.get(fname, frozenset())
@@ -2255,8 +2304,10 @@ class _JumpBoxScrubber:
                     out.append(fn(part))
             return "".join(out)
 
-        # Pre-pass: strip zero-width chars and decode non-markup HTML character references
+        # Pre-pass: strip zero-width chars, inline formatting tags splitting tokens, and entities
         working = _decode_non_markup_entities(text.translate(_ZERO_WIDTH_TABLE))
+        if "<" in working and ">" in working:
+            working = _INLINE_FORMAT_TAG_RE.sub("", working)
 
         # Step 1: Protect ISO-8601 dates/timestamps, and (for free text) clauses & currency amounts
         working = _ISO_DATE_OR_TS_RE.sub(lambda m: _mint_keep(m.group(0)), working)
@@ -2310,114 +2361,79 @@ class _JumpBoxScrubber:
             for pat, tok in self._compiled_aliases:
                 working = _apply_alias_pattern(pat, tok, working)
 
-        # Step 3: Arabic-Indic-normalized residual PII sweeps
-        def _sweep_pattern(
-            chunk: str,
-            pattern: re.Pattern[str],
-            prefix: str,
-            tag_prefix: str,
-            casefold_only: bool = False,
-            unquote_first: bool = False,
-            min_digits: int = 0,
-        ) -> str:
+        # Step 3: Single-pass ordered non-overlapping span collector for residual PII (C-M16)
+        _SWEEP_SPECS: tuple[tuple[re.Pattern[str], str, str, bool, bool, int], ...] = (
+            (_EMAIL_RE, "EMAIL", "email", True, False, 0),
+            (_PCT_EMAIL_RE, "EMAIL", "email", True, True, 0),
+            (_OBF_EMAIL_RE, "EMAIL", "email", True, False, 0),
+            (_URL_OR_FQDN_RE, "HOST", "host", True, False, 0),
+            (_IBAN_RE, "IBAN", "iban", False, False, 0),
+            (_UAE_EID_RE, "GOVID", "govid", False, False, 0),
+            (_VAT15_RE, "TAX", "tax", False, False, 0),
+            (_PHONE_RE, "PHONE", "phone", False, False, 6),
+            (_ABN11_RE, "TAX", "tax", False, False, 0),
+            (_KSA_ID10_RE, "GOVID", "govid", False, False, 0),
+            (_NZ_IRD_RE, "GOVID", "govid", False, False, 0),
+            (_AU_SPACED9_RE, "GOVID", "govid", False, False, 0),
+        )
+
+        def _sweep_all_pii_single_pass(chunk: str) -> str:
             digit_norm = chunk.translate(_ARABIC_DIGITS_TABLE)
-            matches = list(pattern.finditer(digit_norm))
-            if not matches:
+            # Collect (priority, start, end, prefix, tag_prefix, casefold_only, unquote_first)
+            candidates: list[tuple[int, int, int, str, str, bool, bool]] = []
+
+            for m in _LABELLED_GOVID_RE.finditer(digit_norm):
+                id_s, id_e = m.span(3)
+                label_cf = m.group(1).strip().upper()
+                id_digits = sum(ch.isdigit() for ch in digit_norm[id_s:id_e])
+                if label_cf == "BSB":
+                    if id_digits != 6:
+                        continue
+                elif label_cf == "PASSPORT" or label_cf.startswith("ACCOUNT"):
+                    if not (6 <= id_digits <= 15):
+                        continue
+                elif not (8 <= id_digits <= 15):
+                    continue
+                prefix = "TAX" if label_cf == "TRN" else "GOVID"
+                tag_p = "tax" if label_cf == "TRN" else "govid"
+                candidates.append((6, id_s, id_e, prefix, tag_p, False, False))
+
+            for prio, (pat, prefix, tag_p, cf_only, unq, min_d) in enumerate(_SWEEP_SPECS):
+                eff_prio = prio if prio < 6 else prio + 1
+                for m in pat.finditer(digit_norm):
+                    s_idx, e_idx = m.span()
+                    if min_d > 0:
+                        d_cnt = sum(ch.isdigit() for ch in digit_norm[s_idx:e_idx])
+                        if d_cnt < min_d:
+                            continue
+                    candidates.append((eff_prio, s_idx, e_idx, prefix, tag_p, cf_only, unq))
+
+            if not candidates:
                 return chunk
+
+            # Accept highest-priority non-overlapping spans (priority asc, start asc, length desc)
+            candidates.sort(key=lambda item: (item[0], item[1], -(item[2] - item[1])))
+            accepted: list[tuple[int, int, str, str, bool, bool]] = []
+            for _prio, s_idx, e_idx, prefix, tag_p, cf_only, unq in candidates:
+                if any(not (e_idx <= a_s or s_idx >= a_e) for a_s, a_e, *_ in accepted):
+                    continue
+                accepted.append((s_idx, e_idx, prefix, tag_p, cf_only, unq))
+
+            accepted.sort(key=lambda item: item[0])
             rebuilt: list[str] = []
             cursor = 0
-            for m in matches:
-                s_idx, e_idx = m.span()
-                orig_slice = chunk[s_idx:e_idx]
-                if min_digits > 0:
-                    d_count = sum(ch.isdigit() for ch in orig_slice.translate(_ARABIC_DIGITS_TABLE))
-                    if d_count < min_digits:
-                        continue
+            for s_idx, e_idx, prefix, tag_p, cf_only, unq in accepted:
                 rebuilt.append(chunk[cursor:s_idx])
-                basis = urllib.parse.unquote(orig_slice) if unquote_first else orig_slice
-                key_mat = basis.casefold() if casefold_only else _normalize_compact_id(basis)
-                minted = f"{prefix}_{_hmac_token(self._salt, f'{tag_prefix}:{key_mat}')}"
+                orig_slice = chunk[s_idx:e_idx]
+                basis = urllib.parse.unquote(orig_slice) if unq else orig_slice
+                key_mat = basis.casefold() if cf_only else _normalize_compact_id(basis)
+                minted = f"{prefix}_{_hmac_token(self._salt, f'{tag_p}:{key_mat}')}"
                 rebuilt.append(_mint_tok(minted, orig_slice))
                 cursor = e_idx
             rebuilt.append(chunk[cursor:])
             return "".join(rebuilt)
 
-        def _sweep_labelled_govid(chunk: str) -> str:
-            digit_norm = chunk.translate(_ARABIC_DIGITS_TABLE)
-            matches = list(_LABELLED_GOVID_RE.finditer(digit_norm))
-            if not matches:
-                return chunk
-            rebuilt: list[str] = []
-            cursor = 0
-            for m in matches:
-                id_s, id_e = m.span(3)
-                id_digits = sum(ch.isdigit() for ch in digit_norm[id_s:id_e])
-                if not (8 <= id_digits <= 15):
-                    continue
-                rebuilt.append(chunk[cursor:id_s])
-                orig_id = chunk[id_s:id_e]
-                norm_id = _normalize_compact_id(orig_id)
-                label_cf = m.group(1).strip().upper()
-                prefix = "TAX" if label_cf == "TRN" else "GOVID"
-                tag_p = "tax" if label_cf == "TRN" else "govid"
-                minted = f"{prefix}_{_hmac_token(self._salt, f'{tag_p}:{norm_id}')}"
-                rebuilt.append(_mint_tok(minted, orig_id))
-                cursor = id_e
-            rebuilt.append(chunk[cursor:])
-            return "".join(rebuilt)
-
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _EMAIL_RE, "EMAIL", "email", casefold_only=True),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(
-                c,
-                _PCT_EMAIL_RE,
-                "EMAIL",
-                "email",
-                casefold_only=True,
-                unquote_first=True,
-            ),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _OBF_EMAIL_RE, "EMAIL", "email", casefold_only=True),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _IBAN_RE, "IBAN", "iban"),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _UAE_EID_RE, "GOVID", "govid"),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _VAT15_RE, "TAX", "tax"),
-        )
-        working = _transform_non_sentinels(working, _sweep_labelled_govid)
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _PHONE_RE, "PHONE", "phone", min_digits=6),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _ABN11_RE, "TAX", "tax"),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _KSA_ID10_RE, "GOVID", "govid"),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _NZ_IRD_RE, "GOVID", "govid"),
-        )
-        working = _transform_non_sentinels(
-            working,
-            lambda c: _sweep_pattern(c, _AU_SPACED9_RE, "GOVID", "govid"),
-        )
+        working = _transform_non_sentinels(working, _sweep_all_pii_single_pass)
 
         # Step 4: Single-pass sentinel restoration
         return self._sentinel_split_re.sub(
@@ -2436,6 +2452,101 @@ class _JumpBoxScrubber:
             return {k: self._scrub_json_value(k, v) for k, v in value.items()}
         return value
 
+    def _scrub_ci_asset_refs(self, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        cleaned: list[str] = []
+        for item in value:
+            s_val = str(item).strip()
+            if not s_val:
+                continue
+            if self._contains_harvested_or_pii(s_val):
+                tok = f"CI_{_hmac_token(self._salt, f'ci:{s_val.casefold()}')}"
+                cleaned.append(self._record_token(tok, s_val))
+            else:
+                cleaned.append(s_val)
+        return cleaned
+
+    def _scrub_rate_schedule(self, value: Any) -> Any:
+        if not isinstance(value, list):
+            return []
+        safe_entries: list[dict[str, Any]] = []
+        for entry in value:
+            if not isinstance(entry, Mapping):
+                continue
+            clean_entry: dict[str, Any] = {}
+            for ek, ev in entry.items():
+                if ek in {
+                    "rate",
+                    "hourly_rate",
+                    "multiplier",
+                    "salaried_hourly_rate",
+                    "salaried_rate",
+                }:
+                    if isinstance(ev, (int, float)) and not isinstance(ev, bool):
+                        clean_entry[ek] = ev if math.isfinite(ev) else None
+                    elif isinstance(ev, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", ev.strip()):
+                        clean_entry[ek] = ev.strip()
+                    else:
+                        clean_entry[ek] = self._scrub_custom_field_value(
+                            "agreements.jsonl", f"rate_schedule_{ek}", ev
+                        )
+                elif ek in {"effective_from", "effective_to"}:
+                    if ev is None:
+                        clean_entry[ek] = None
+                    elif isinstance(ev, str) and re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}"
+                        r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
+                        ev.strip(),
+                    ):
+                        clean_entry[ek] = ev.strip()
+                    else:
+                        clean_entry[ek] = self._scrub_custom_field_value(
+                            "agreements.jsonl", f"rate_schedule_{ek}", ev
+                        )
+                elif ek == "rate_tier":
+                    clean_entry[ek] = (
+                        self.scrub_free_text(ev)
+                        if isinstance(ev, str)
+                        else self._scrub_json_value(None, ev)
+                    )
+                elif ek == "rate_card_matrix":
+                    if isinstance(ev, Mapping):
+                        clean_matrix: dict[str, Any] = {}
+                        for mk, mv in ev.items():
+                            clean_mk = self.scrub_free_text(str(mk))
+                            if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                                clean_matrix[clean_mk] = mv if math.isfinite(mv) else None
+                            elif isinstance(mv, str) and re.fullmatch(
+                                r"-?\d+(?:\.\d+)?", mv.strip()
+                            ):
+                                clean_matrix[clean_mk] = mv.strip()
+                            else:
+                                clean_matrix[clean_mk] = self._scrub_json_value(None, mv)
+                        clean_entry[ek] = clean_matrix
+                    else:
+                        clean_entry[ek] = self._scrub_json_value(None, ev)
+                else:
+                    clean_entry[ek] = self._scrub_custom_field_value(
+                        "agreements.jsonl", f"rate_schedule_{ek}", ev
+                    )
+            safe_entries.append(clean_entry)
+        return safe_entries
+
+    def _scrub_realization_routing(self, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return {}
+        out_r: dict[str, str] = {}
+        for rk, rv in value.items():
+            rk_s = str(rk).strip()
+            rv_s = str(rv).strip()
+            if self._contains_harvested_or_pii(rk_s):
+                rk_s = self._mint_custom_token("realization_routing_key", rk_s)
+            if self._contains_harvested_or_pii(rv_s):
+                rv_s = self._mint_custom_token("realization_routing_val", rv_s)
+            out_r[rk_s] = rv_s
+        return out_r
+
     def scrub_record(
         self,
         filename: str,
@@ -2444,7 +2555,11 @@ class _JumpBoxScrubber:
         pdf_rewrite_map: Mapping[str, str],
     ) -> dict[str, Any]:
         if filename == "studio_mappings.jsonl":
-            return self._scrub_studio_mapping_record(record)
+            rec_out = self._scrub_studio_mapping_record(record)
+            tid_val = rec_out.get("tenant_id")
+            if isinstance(tid_val, str) and tid_val in self._slug_rewrite_map:
+                rec_out["tenant_id"] = self._slug_rewrite_map[tid_val]
+            return rec_out
         out: dict[str, Any] = {}
         rec_id = str(record.get("id", ""))
         p_toks = self._partner_tokens.get(rec_id) if filename == "partners.jsonl" else None
@@ -2463,6 +2578,28 @@ class _JumpBoxScrubber:
                 out[k] = self._mint_custom_token(k, v) if v.strip() else ""
             elif e_toks is not None and k in e_toks:
                 out[k] = e_toks[k]
+            elif k in {"tenant_id", "tenant_slug", "engineer_id", "engineer_slug"} and isinstance(
+                v, str
+            ):
+                out[k] = self._slug_rewrite_map.get(v.strip(), v)
+            elif k in {"tenants", "allowed_tenant_ids"} and isinstance(v, list):
+                out[k] = [
+                    self._slug_rewrite_map.get(str(it).strip(), it) if isinstance(it, str) else it
+                    for it in v
+                ]
+            elif k == "ci_asset_refs":
+                out[k] = self._scrub_ci_asset_refs(v)
+            elif filename == "agreements.jsonl" and k == "rate_schedule":
+                out[k] = self._scrub_rate_schedule(v)
+            elif filename == "agreements.jsonl" and k == "realization_routing":
+                out[k] = self._scrub_realization_routing(v)
+            elif (
+                filename == "work_events.jsonl" and k == "custom_fields" and isinstance(v, Mapping)
+            ):
+                out[k] = {
+                    str(ck): self._scrub_custom_field_value(filename, str(ck), cv)
+                    for ck, cv in v.items()
+                }
             elif k in {"contract_attachments", "contract_files"} and isinstance(v, list):
                 out[k] = [pdf_rewrite_map.get(str(item), str(item)) for item in v]
             elif k in ref_keys and isinstance(v, str) and v.strip() in self._structural_ref_map:
@@ -2840,11 +2977,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif rel.endswith(".jsonl"):
                 jsonl_rows_by_file[rel] = _load_jsonl_file(fpath)
             elif rel.startswith("contracts/") and rel.lower().endswith(".pdf"):
-                txt_rel = f"contracts/{fpath.stem}.txt"
+                doc_tok = f"DOC_{_hmac_token(salt, f'doc:{rel}')}"
+                txt_rel = f"contracts/{doc_tok}.txt"
+                scrubber._record_token(doc_tok, rel)
                 pdf_rewrite_map[rel] = txt_rel
                 raw_contracts[txt_rel] = _convert_pdf_to_normalized_text(fpath.read_bytes(), rel)
             elif rel.startswith("contracts/") and rel.lower().endswith((".txt", ".md")):
-                raw_contracts[rel] = normalize_bilingual_text(fpath.read_text(encoding="utf-8"))
+                ext = ".md" if rel.lower().endswith(".md") else ".txt"
+                doc_tok = f"DOC_{_hmac_token(salt, f'doc:{rel}')}"
+                anon_rel = f"contracts/{doc_tok}{ext}"
+                scrubber._record_token(doc_tok, rel)
+                pdf_rewrite_map[rel] = anon_rel
+                raw_contracts[anon_rel] = normalize_bilingual_text(
+                    fpath.read_text(encoding="utf-8")
+                )
 
         if args.non_customer_partners_jsonl is not None:
             cli_nc_path: Path = args.non_customer_partners_jsonl
@@ -2915,27 +3061,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         for c_rel, c_text in sorted(converted_contracts.items()):
             zip_entries[c_rel] = c_text.encode("utf-8")
 
-        output_zip.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        def _atomic_write_regular_file(target: Path, data: bytes, *, mode: int) -> None:
+            if target.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_path, flags, mode)
+            try:
+                os.fchmod(fd, mode)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"Short write to {tmp_path}")
+                    written += n
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                raise
+            os.close(fd)
+            os.replace(tmp_path, target)
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for entry_name in sorted(zip_entries.keys()):
                 zf.writestr(entry_name, zip_entries[entry_name])
+        _atomic_write_regular_file(output_zip, zip_buf.getvalue(), mode=0o644)
 
         if args.escrow_map_out is not None:
             escrow_file: Path = args.escrow_map_out
-            escrow_file.parent.mkdir(parents=True, exist_ok=True)
             escrow_bytes = (
                 json.dumps(scrubber.escrow_reverse_map, indent=2, sort_keys=True) + "\n"
             ).encode("utf-8")
-            fd = os.open(
-                escrow_file,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                0o600,
-            )
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, escrow_bytes)
-            finally:
-                os.close(fd)
+            _atomic_write_regular_file(escrow_file, escrow_bytes, mode=0o600)
     except Exception as exc:
         print(f"ERROR: Scrubber failed: {exc}", file=sys.stderr)
         return 2

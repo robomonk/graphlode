@@ -23,6 +23,7 @@ TriageQueueKind = Literal[
 ]
 TriageQueueStatus = Literal[
     "OPEN",
+    "PROMOTING",
     "AUTO_COMMITTED",
     "APPROVED",
     "REJECTED",

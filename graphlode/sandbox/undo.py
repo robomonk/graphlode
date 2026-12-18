@@ -12,6 +12,7 @@ import psycopg
 from psycopg import pq
 
 from graphlode.db.errors import map_psycopg_error
+from graphlode.db.tx import LOCK_DOMAIN_LEDGER, LOCK_DOMAIN_METADATA
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.models import (
     CandidateRuleSpec,
@@ -58,78 +59,35 @@ class RuleUndoOrchestrator:
         supersedes_uid: UUID | None,
     ) -> None:
         cur.execute(
-            """
-            SELECT * FROM graphlode.exec_cypher(
-                'CREATE (n:DomainEntity {'
-                'entity_uid: $uid, entity_type: $etype, rule_slug: $slug'
-                '}) RETURN n.entity_uid',
-                %s::ag_catalog.agtype
-            );
-            """,
+            "SELECT graphlode.age_upsert_entity_vertex("
+            "'DomainEntity', 'entity_uid', %s, %s::jsonb);",
             (
-                json.dumps(
-                    {
-                        "uid": str(entity_uid),
-                        "etype": entity_type,
-                        "slug": rule_slug,
-                    }
-                ),
+                str(entity_uid),
+                json.dumps({"entity_type": entity_type, "rule_slug": rule_slug}, sort_keys=True),
             ),
         )
-        _ = cur.fetchall()
+        _ = cur.fetchone()
 
         if supersedes_uid is not None:
             cur.execute(
-                """
-                SELECT * FROM graphlode.exec_cypher(
-                    'MATCH (p:DomainEntity {entity_uid: $puid}) RETURN count(p)',
-                    %s::ag_catalog.agtype
-                );
-                """,
-                (json.dumps({"puid": str(supersedes_uid)}),),
-            )
-            cnt_row = cur.fetchone()
-            if cnt_row is None or int(str(cnt_row[0])) == 0:
-                cur.execute(
-                    """
-                    SELECT * FROM graphlode.exec_cypher(
-                        'CREATE (p:DomainEntity {'
-                        'entity_uid: $puid, entity_type: $ptype, rule_slug: $slug'
-                        '}) RETURN p.entity_uid',
-                        %s::ag_catalog.agtype
-                    );
-                    """,
-                    (
-                        json.dumps(
-                            {
-                                "puid": str(supersedes_uid),
-                                "ptype": "rule_revision",
-                                "slug": rule_slug,
-                            }
-                        ),
-                    ),
-                )
-                _ = cur.fetchall()
-
-            cur.execute(
-                """
-                SELECT * FROM graphlode.exec_cypher(
-                    'MATCH (c:DomainEntity {entity_uid: $cuid}), '
-                    '(p:DomainEntity {entity_uid: $puid}) '
-                    'CREATE (c)-[e:SUPERSEDES]->(p) RETURN c.entity_uid',
-                    %s::ag_catalog.agtype
-                );
-                """,
+                "SELECT graphlode.age_upsert_entity_vertex("
+                "'DomainEntity', 'entity_uid', %s, %s::jsonb);",
                 (
+                    str(supersedes_uid),
                     json.dumps(
-                        {
-                            "cuid": str(entity_uid),
-                            "puid": str(supersedes_uid),
-                        }
+                        {"entity_type": "rule_revision", "rule_slug": rule_slug},
+                        sort_keys=True,
                     ),
                 ),
             )
-            _ = cur.fetchall()
+            _ = cur.fetchone()
+            cur.execute(
+                "SELECT graphlode.age_merge_edge("
+                "'DomainEntity', 'entity_uid', %s, 'SUPERSEDES', "
+                "'DomainEntity', 'entity_uid', %s, '{}'::jsonb);",
+                (str(entity_uid), str(supersedes_uid)),
+            )
+            _ = cur.fetchone()
 
     def _promote_on_connection(
         self,
@@ -154,8 +112,8 @@ class RuleUndoOrchestrator:
                     (tenant_id,),
                 )
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tenant_id,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tenant_id, LOCK_DOMAIN_METADATA),
                 )
                 cur.execute(
                     """
@@ -317,9 +275,14 @@ class RuleUndoOrchestrator:
                     "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
                     (tenant_id,),
                 )
+                # Canonical lock ordering: LOCK_DOMAIN_METADATA (1) -> LOCK_DOMAIN_LEDGER (0)
                 cur.execute(
-                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, 0));",
-                    (tenant_id,),
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tenant_id, LOCK_DOMAIN_METADATA),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s, %s));",
+                    (tenant_id, LOCK_DOMAIN_LEDGER),
                 )
 
                 # 1. Idempotency check when explicit rule_entity_uid is supplied
@@ -350,7 +313,7 @@ class RuleUndoOrchestrator:
                             else json.loads(str(existing_receipt[1]))
                         )
                         cur.execute(
-                            "SELECT * FROM graphlode.verify_chain_integrity(%s);",
+                            "SELECT * FROM graphlode.verify_chain_integrity_tail(%s);",
                             (tenant_id,),
                         )
                         c_row = cur.fetchone()
@@ -713,7 +676,8 @@ class RuleUndoOrchestrator:
                             ),
                         )
 
-                # 5. Dual-mode outbox cancellation (PENDING) and retraction (DISPATCHED)
+                # 5. Dual-mode outbox cancel (PENDING), in-flight flag (UNDO_REQUESTED),
+                # and retraction (DISPATCHED)
                 cur.execute(
                     """
                     UPDATE graphlode_ops.outbox_queue
@@ -729,6 +693,22 @@ class RuleUndoOrchestrator:
                     (tenant_id, undone_uid, reversed_batches),
                 )
                 cancelled_count = cur.rowcount
+
+                # Flag IN_FLIGHT rows so Phase C emits a retraction on transport completion
+                cur.execute(
+                    """
+                    UPDATE graphlode_ops.outbox_queue
+                       SET status = 'UNDO_REQUESTED',
+                           last_error = COALESCE(last_error, 'undo_requested_while_in_flight')
+                     WHERE tenant_id = %s
+                       AND status = 'IN_FLIGHT'
+                       AND (
+                           rule_entity_uid = %s
+                           OR tx_batch_id = ANY(%s::uuid[])
+                       );
+                    """,
+                    (tenant_id, undone_uid, reversed_batches),
+                )
 
                 cur.execute(
                     """
@@ -824,7 +804,7 @@ class RuleUndoOrchestrator:
                 )
 
                 cur.execute(
-                    "SELECT * FROM graphlode.verify_chain_integrity(%s);",
+                    "SELECT * FROM graphlode.verify_chain_integrity_tail(%s);",
                     (tenant_id,),
                 )
                 chain_row = cur.fetchone()

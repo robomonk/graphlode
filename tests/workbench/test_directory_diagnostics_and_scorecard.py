@@ -147,7 +147,15 @@ def test_0009_table_counts_directory_acls_guc_restore_and_rls_non_bypass(
             """
         )
         ops_tables = [r[0] for r in mcur.fetchall()]
-        assert ops_tables == ["outbox_queue", "sync_cursors", "triage_queue"]
+        assert ops_tables == [
+            "chain_checkpoints",
+            "outbox_queue",
+            "schema_functions",
+            "sync_cursors",
+            "triage_queue",
+            "wb_revoked_sessions",
+            "wb_session_watermark",
+        ]
 
     suffix = uuid.uuid4().hex[:6]
     tid_a = f"wb_dir_a_{suffix}"
@@ -394,8 +402,9 @@ def test_sparse_diagnostics_lifecycle_merge_replace_and_age_bijection(
             )
             rows = cur.fetchall()
             assert len(rows) == 2
+            # v0.2.1 (C-M08 / TRIZ-05): unqueried leaf `ingestion_diagnostic_report` skips AGE
             for e_uid, age_id in rows:
-                assert age_id is not None
+                assert age_id is None
                 cur.execute(
                     """
                     SELECT * FROM graphlode.exec_cypher(
@@ -406,7 +415,7 @@ def test_sparse_diagnostics_lifecycle_merge_replace_and_age_bijection(
                     (json.dumps({"uid": str(e_uid)}),),
                 )
                 cnt = cur.fetchone()
-                assert cnt is not None and int(str(cnt[0])) == 1
+                assert cnt is not None and int(str(cnt[0])) == 0
             conn.rollback()
 
         # Zero-diagnostic archive_bundle re-sync supersedes the active diagnostic report
@@ -534,6 +543,7 @@ def test_scorecard_cuj4_undo_netting_infinity_bounds_whole_month_default_and_qbr
                     monthly_mrr="0.00",
                     target_ehr_floor="150.00",
                     prepaid_hours_cap="50.00",
+                    prepaid_reset_cadence="AGREEMENT_TERM",
                     ruleset_status="SDM_SIGNED_OFF",
                 )
 

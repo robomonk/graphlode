@@ -625,12 +625,20 @@ def test_ledger_immutability_composite_fk_and_batch_row_count_reverification(
                 bucket="COVERED_AYCE_DELIVERY",
                 debit_hours="2.00",
             )
+            assert s1 < 0 and s2 < 0
+            cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
+            cur.execute("SET CONSTRAINTS ALL DEFERRED;")
+            cur.execute(
+                "SELECT tenant_seq, prev_hash, row_hash FROM graphlode.conservation_ledger "
+                "WHERE tenant_id = %s AND tx_batch_id = %s ORDER BY tenant_seq ASC;",
+                (tid, batch_id),
+            )
+            sealed_rows = cur.fetchall()
+            assert len(sealed_rows) == 2
+            (s1, p1, h1), (s2, p2, h2) = sealed_rows
             assert (s1, s2) == (1, 2)
             assert p1 == "0" * 64
             assert p2 == h1 and h2 != h1 and len(h2) == 64
-
-            cur.execute("SET CONSTRAINTS graphlode.trg_verify_conservation_batch IMMEDIATE;")
-            cur.execute("SET CONSTRAINTS graphlode.trg_verify_conservation_batch DEFERRED;")
 
             # Immutability: UPDATE and DELETE are blocked even if placeholder GUC is set
             cur.execute("SELECT set_config('graphlode.allow_offboard_delete', 'on', true);")
@@ -782,7 +790,7 @@ def test_hypothesis_savepoint_conservation_and_zero_sequence_gap_residue(
         assert cur.fetchone() == (before_count,)
 
         cur.execute("SAVEPOINT sp_seq_check;")
-        seq_after, _, _ = _insert_ledger_row(
+        seq_unsealed, _, _ = _insert_ledger_row(
             cur,
             tx_batch_id=uuid.uuid4(),
             tenant_id=tid,
@@ -792,8 +800,16 @@ def test_hypothesis_savepoint_conservation_and_zero_sequence_gap_residue(
             bucket="ENGINEER_CAPACITY_SOURCE",
             credit_hours="1.00",
         )
-        assert seq_after == before_count + 1
+        assert seq_unsealed < 0
+        cur.execute("SET CONSTRAINTS graphlode.trg_zz_seal_ledger_hash_chain IMMEDIATE;")
+        cur.execute(
+            "SELECT MAX(tenant_seq) FROM graphlode.conservation_ledger WHERE tenant_id = %s;",
+            (tid,),
+        )
+        seq_row = cur.fetchone()
+        assert seq_row is not None and int(seq_row[0]) == before_count + 1
         cur.execute("ROLLBACK TO SAVEPOINT sp_seq_check; RELEASE SAVEPOINT sp_seq_check;")
+        cur.execute("SET CONSTRAINTS graphlode.trg_zz_seal_ledger_hash_chain DEFERRED;")
 
 
 @pytest.mark.benchmark

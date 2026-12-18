@@ -53,7 +53,7 @@ from graphlode.workbench.models import (
     UndoableRuleSummary,
     VolumeSpikeStatus,
 )
-from graphlode.workbench.scorecard import ScorecardService
+from graphlode.workbench.scorecard import QBR_REPORT_STYLE_SHA256_B64, ScorecardService
 from graphlode.workbench.templates import (
     render_directory_page,
     render_login_page,
@@ -73,7 +73,7 @@ EXPECTED_WB_CSP = (
     "form-action 'none'; frame-ancestors 'none'"
 )
 EXPECTED_QBR_CSP = (
-    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+    f"default-src 'none'; style-src 'sha256-{QBR_REPORT_STYLE_SHA256_B64}'; img-src data:; "
     "script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 
@@ -137,7 +137,10 @@ def _assert_clean_workbench_html(html_text: str, *, allow_escaped_text_urls: boo
     auditor = _StrictDomSecurityAuditor(allow_workbench_script=True)
     auditor.feed(html_text)
     auditor.close()
-    assert auditor.script_srcs == ["/workbench/static/workbench.js"]
+    assert auditor.script_srcs == [
+        "/workbench/static/htmx.min.js",
+        "/workbench/static/workbench.js",
+    ]
 
 
 def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
@@ -331,7 +334,10 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                     assert "Secure" not in set_cookie_hdr
                     session_cookie_val = cli.cookies.get("graphlode_wb_session")
                     assert session_cookie_val is not None
-                    assert len(session_cookie_val.split(".")) == 4
+                    cookie_parts = session_cookie_val.split(".")
+                    assert len(cookie_parts) == 8
+                    assert cookie_parts[0] == "v3"
+                    assert cookie_parts[4] == "SDM_ADMIN"
 
                     async with httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app_trusted_proxy),
@@ -501,20 +507,34 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                             ).status_code == 401
                             assert (await cli_bad_ck.get("/workbench")).status_code == 200
 
-                    # 10. Logout clears cookie AND durably revokes jti against replay (Advisory #3)!
-                    # Forged logout cookie writes NOTHING to wb_revoked_sessions.json
-                    revoked_file = tmp_path / ".graphlode" / "runtime" / "wb_revoked_sessions.json"
+                    # 10. Logout clears cookie AND durably revokes jti in PostgreSQL (ESC-05)!
+                    def _revoked_count() -> int:
+                        with (
+                            psycopg.connect(db_endpoints.app_dsn, autocommit=False) as rc,
+                            rc.cursor() as rcur,
+                        ):
+                            rcur.execute("SELECT COUNT(*) FROM graphlode_ops.wb_revoked_sessions;")
+                            cnt_r = rcur.fetchone()
+                            rc.rollback()
+                            return int(cnt_r[0]) if cnt_r else 0
+
+                    before_rev_count = _revoked_count()
+                    # Forged logout cookie writes NOTHING to graphlode_ops.wb_revoked_sessions
                     async with httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app_tok_a),
                         base_url="http://test",
-                        cookies={"graphlode_wb_session": f"100.9999999999.{'a' * 32}.{'0' * 64}"},
+                        cookies={
+                            "graphlode_wb_session": (
+                                f"v3.100.9999999999.{'a' * 32}.SDM_ADMIN.0.c2Rt.{'0' * 64}"
+                            )
+                        },
                     ) as cli_forged_lo:
                         r_forged_lo = await cli_forged_lo.post(
                             "/rpc/v1/workbench/session/logout",
                             headers={"X-Graphlode-Request": "1"},
                         )
                         assert r_forged_lo.status_code == 200
-                        assert not revoked_file.exists()
+                        assert _revoked_count() == before_rev_count
 
                     assert (await cli.post("/rpc/v1/workbench/session/logout")).status_code == 403
                     r_logout = await cli.post(
@@ -523,8 +543,7 @@ def test_workbench_auth_stateless_hmac_cookie_csrf_and_error_mapping(
                     )
                     assert r_logout.status_code == 200
                     assert "max-age=0" in r_logout.headers["set-cookie"].lower()
-                    assert revoked_file.exists()
-                    assert (revoked_file.stat().st_mode & 0o777) == 0o600
+                    assert _revoked_count() == before_rev_count + 1
 
                     # Replay of captured cookie MUST fail with 401 across sibling & fresh restart!
                     app_fresh_boot = create_sandbox_app(

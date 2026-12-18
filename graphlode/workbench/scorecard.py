@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -31,12 +32,59 @@ from graphlode.workbench.models import (
 _CENT = Decimal("0.01")
 _ZERO = Decimal("0.00")
 _SECONDS_PER_DAY = Decimal("86400")
-_DAYS_PER_BILLING_MONTH = Decimal("30")
 _GUARANTEE_HURDLE = Decimal("3.00")
+
+QBR_REPORT_STYLE_CSS = (
+    "body{font-family:system-ui,-apple-system,sans-serif;margin:24px;color:#111827;}"
+    "h1,h2,h3{margin:0 0 8px 0;} .meta{color:#4b5563;font-size:13px;margin-bottom:18px;}"
+    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px;}"
+    ".card{border:1px solid #d1d5db;border-radius:8px;padding:16px;background:#f9fafb;}"
+    ".card-mb{margin-bottom:20px;}"
+    ".kpi{font-size:24px;font-weight:700;margin:6px 0;}"
+    "table{width:100%;border-collapse:collapse;margin-bottom:20px;font-size:13px;}"
+    "th,td{border:1px solid #d1d5db;padding:8px;text-align:left;vertical-align:top;}"
+    "th{background:#f3f4f6;} code{font-family:monospace;font-size:12px;}"
+    "@media print{body{margin:0;} .card{break-inside:avoid;}}"
+)
+QBR_REPORT_STYLE_SHA256_B64 = base64.b64encode(
+    hashlib.sha256(QBR_REPORT_STYLE_CSS.encode("utf-8")).digest()
+).decode("ascii")
 
 
 def _q2(val: Decimal) -> Decimal:
     return val.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _exact_calendar_months(start_utc: datetime, end_utc: datetime, tz: ZoneInfo) -> Decimal:
+    """Compute exact fractional local calendar months across [start_utc, end_utc) (C-M17)."""
+    if end_utc <= start_utc:
+        return _ZERO
+    # Whole-month shortcut when start and end fall on identical local day & wall-clock time
+    # (e.g. 2026-06-01T00:00Z -> 2026-07-01T00:00Z in Australia/Sydney is 1 exact calendar month).
+    start_loc = start_utc.astimezone(tz)
+    end_loc = end_utc.astimezone(tz)
+    if (
+        start_loc.day == end_loc.day
+        and start_loc.hour == end_loc.hour
+        and start_loc.minute == end_loc.minute
+        and start_loc.second == end_loc.second
+        and start_loc.microsecond == end_loc.microsecond
+    ):
+        whole = (end_loc.year - start_loc.year) * 12 + (end_loc.month - start_loc.month)
+        if whole >= 0:
+            return Decimal(whole)
+    total = _ZERO
+    cur = start_utc
+    while cur < end_utc:
+        m_start = _start_of_local_month_utc(cur, tz)
+        m_next = _start_of_next_local_month_utc(cur, tz)
+        seg_end = min(end_utc, m_next)
+        m_secs = Decimal(str((m_next - m_start).total_seconds()))
+        seg_secs = Decimal(str((seg_end - cur).total_seconds()))
+        if m_secs > _ZERO and seg_secs > _ZERO:
+            total += seg_secs / m_secs
+        cur = seg_end
+    return total
 
 
 def _esc(val: Any) -> str:
@@ -111,7 +159,12 @@ class ScorecardService:
     def _get_pool(self) -> ConnectionCheckoutPool:
         return self._pool() if callable(self._pool) else self._pool
 
-    def compute_scorecard(self, query: ScorecardQuery) -> DualColumnScorecardResponse:
+    def compute_scorecard(
+        self,
+        query: ScorecardQuery,
+        *,
+        full_chain_verify: bool = False,
+    ) -> DualColumnScorecardResponse:
         t0 = time.perf_counter_ns()
         tid = validate_tenant_slug(query.tenant_id)
 
@@ -256,11 +309,7 @@ class ScorecardService:
                                    COALESCE(
                                        SUM(cl.debit_hours - cl.credit_hours)
                                        FILTER (
-                                           WHERE cl.bucket IN (
-                                               'VARIATION_DRAFT_OR_APPROVED',
-                                               'COVERED_AYCE_DELIVERY',
-                                               'PREPAID_BLOCK_BURNDOWN'
-                                           )
+                                           WHERE cl.bucket = 'VARIATION_DRAFT_OR_APPROVED'
                                              AND cl.realization_class = 'INTERCEPTED_SALARIED_HOURS'
                                        ),
                                        0
@@ -274,15 +323,14 @@ class ScorecardService:
                                            END
                                        )
                                        FILTER (
-                                           WHERE cl.bucket IN (
-                                               'VARIATION_DRAFT_OR_APPROVED',
-                                               'COVERED_AYCE_DELIVERY',
-                                               'PREPAID_BLOCK_BURNDOWN'
-                                           )
+                                           WHERE cl.bucket = 'VARIATION_DRAFT_OR_APPROVED'
                                              AND cl.realization_class = 'INTERCEPTED_SALARIED_HOURS'
                                        ),
                                        0
-                                   )::numeric AS sal_val
+                                   )::numeric AS sal_val,
+                                   MAX(we.service_timestamp) FILTER (
+                                       WHERE cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
+                                   ) AS latest_prepaid_ts
                               FROM graphlode.work_events we
                               JOIN graphlode.conservation_ledger cl
                                 ON cl.tenant_id = we.tenant_id
@@ -290,19 +338,6 @@ class ScorecardService:
                              WHERE we.tenant_id = %s
                                AND we.service_timestamp >= %s
                                AND we.service_timestamp < %s
-                             GROUP BY we.agreement_id
-                        ),
-                        cum_prepaid AS (
-                            SELECT we.agreement_id,
-                                   COALESCE(SUM(cl.debit_hours - cl.credit_hours), 0)::numeric
-                                       AS cum_prepaid_hrs
-                              FROM graphlode.work_events we
-                              JOIN graphlode.conservation_ledger cl
-                                ON cl.tenant_id = we.tenant_id
-                               AND cl.event_id = we.event_id
-                             WHERE we.tenant_id = %s
-                               AND we.service_timestamp < %s
-                               AND cl.bucket = 'PREPAID_BLOCK_BURNDOWN'
                              GROUP BY we.agreement_id
                         )
                         SELECT a.agreement_id,
@@ -331,14 +366,30 @@ class ScorecardService:
                                COALESCE(pa.var_cash_val, 0)::numeric,
                                COALESCE(pa.sal_hrs, 0)::numeric,
                                COALESCE(pa.sal_val, 0)::numeric,
-                               COALESCE(cp.cum_prepaid_hrs, 0)::numeric
+                               graphlode.compute_prepaid_burndown(
+                                   a.tenant_id,
+                                   a.agreement_id,
+                                   CASE
+                                       WHEN a.prepaid_reset_cadence = 'MONTHLY'
+                                           THEN COALESCE(pa.latest_prepaid_ts, %s::timestamptz)
+                                       ELSE %s::timestamptz
+                                   END,
+                                   NULL,
+                                   true
+                               )::numeric
                           FROM graphlode.agreements a
                           LEFT JOIN period_aggr pa ON pa.agreement_id = a.agreement_id
-                          LEFT JOIN cum_prepaid cp ON cp.agreement_id = a.agreement_id
                          WHERE a.tenant_id = %s
                          ORDER BY a.external_agreement_ref ASC, a.agreement_id ASC;
                         """,
-                        (tid, p_start, p_end, tid, p_end, tid),
+                        (
+                            tid,
+                            p_start,
+                            p_end,
+                            p_end - timedelta(microseconds=1),
+                            p_end - timedelta(microseconds=1),
+                            tid,
+                        ),
                     )
                     agr_rows = cur.fetchall()
 
@@ -461,11 +512,16 @@ class ScorecardService:
                     )
                     line_rows = cur.fetchall()
 
-                    # 4. Live 5-column verify_chain_integrity + tail hash
+                    # 4. O(delta) checkpoint tail check for Scorecard; full on QBR export (C-B12)
+                    verify_fn = (
+                        "graphlode.verify_chain_integrity"
+                        if full_chain_verify
+                        else "graphlode.verify_chain_integrity_tail"
+                    )
                     cur.execute(
-                        """
+                        f"""
                         SELECT valid, checked_rows, first_broken_seq, expected_hash, actual_hash
-                          FROM graphlode.verify_chain_integrity(%s);
+                          FROM {verify_fn}(%s);
                         """,
                         (tid,),
                     )
@@ -498,7 +554,11 @@ class ScorecardService:
         col_b2_hrs = _ZERO
         covered_hrs = _ZERO
         prepaid_period_hrs = _ZERO
+        cov_sal_memo_val = _ZERO
+        cov_sal_memo_hrs = _ZERO
 
+        # ESC-02 Option A: opt-in COVERED_AYCE_DELIVERY / PREPAID_BLOCK_BURNDOWN salaried hours
+        # are tracked in a dedicated memo field and NEVER inflated into Column B1 or 3x guarantee.
         for b_name, r_cls, n_hrs_raw, n_val_raw in bucket_rows:
             n_hrs = _q2(Decimal(str(n_hrs_raw)))
             n_val = _q2(Decimal(str(n_val_raw)))
@@ -514,19 +574,20 @@ class ScorecardService:
             elif b_name == "COVERED_AYCE_DELIVERY":
                 covered_hrs += n_hrs
                 if r_cls == "INTERCEPTED_SALARIED_HOURS":
-                    col_b1_hrs += n_hrs
-                    col_b1_val += n_val
+                    cov_sal_memo_hrs += n_hrs
+                    cov_sal_memo_val += n_val
             elif b_name == "PREPAID_BLOCK_BURNDOWN":
                 prepaid_period_hrs += n_hrs
                 if r_cls == "INTERCEPTED_SALARIED_HOURS":
-                    col_b1_hrs += n_hrs
-                    col_b1_val += n_val
+                    cov_sal_memo_hrs += n_hrs
+                    cov_sal_memo_val += n_val
 
         win_seconds = Decimal(str((p_end - p_start).total_seconds()))
         win_days_exact = win_seconds / _SECONDS_PER_DAY
         window_days = _q2(win_days_exact)
+        win_months_exact = _exact_calendar_months(p_start, p_end, tz)
         monthly_fee = _q2(query.monthly_charter_fee)
-        prorated_fee = _q2(monthly_fee * (win_days_exact / _DAYS_PER_BILLING_MONTH))
+        prorated_fee = _q2(monthly_fee * win_months_exact)
 
         col_b_total = _q2(col_b1_val + col_b2_val)
         auditable_3x_val = _q2(col_a_val + col_b1_val)
@@ -564,7 +625,8 @@ class ScorecardService:
             ov_sec = max(0.0, (eff_end - eff_start).total_seconds())
             ov_days_exact = Decimal(str(ov_sec)) / _SECONDS_PER_DAY
             ov_days = _q2(ov_days_exact)
-            prorated_mrr = _q2(m_mrr * (ov_days_exact / _DAYS_PER_BILLING_MONTH))
+            ov_months_exact = _exact_calendar_months(eff_start, eff_end, tz)
+            prorated_mrr = _q2(m_mrr * ov_months_exact)
 
             absorbed = _q2(a_cov_hrs + a_gw_hrs)
             actual_ehr: Decimal | None = None
@@ -603,6 +665,7 @@ class ScorecardService:
         col_a_items: list[ScorecardLineItem] = []
         col_b1_items: list[ScorecardLineItem] = []
         col_b2_items: list[ScorecardLineItem] = []
+        cov_sal_items: list[ScorecardLineItem] = []
 
         for l_row in line_rows:
             ev_id = l_row[0] if isinstance(l_row[0], UUID) else UUID(str(l_row[0]))
@@ -651,7 +714,10 @@ class ScorecardService:
             if rc_lit == "HARD_EXTERNAL_CASH":
                 col_a_items.append(item)
             elif rc_lit == "INTERCEPTED_SALARIED_HOURS":
-                col_b1_items.append(item)
+                if b_lit == "VARIATION_DRAFT_OR_APPROVED":
+                    col_b1_items.append(item)
+                else:
+                    cov_sal_items.append(item)
             else:
                 col_b2_items.append(item)
 
@@ -688,10 +754,13 @@ class ScorecardService:
             meets_3x_guarantee=meets_3x,
             covered_ayce_net_hours=_q2(covered_hrs),
             prepaid_burndown_net_hours=_q2(prepaid_period_hrs),
+            covered_delivery_salaried_memo_value=_q2(cov_sal_memo_val),
+            covered_delivery_salaried_memo_hours=_q2(cov_sal_memo_hrs),
             agreements=agreements,
             column_a_items=col_a_items,
             column_b1_items=col_b1_items,
             column_b2_items=col_b2_items,
+            covered_delivery_salaried_items=cov_sal_items,
             chain_proof=chain_proof,
             generated_at=datetime.now(UTC),
             latency_us=elapsed_us,
@@ -702,7 +771,7 @@ class ScorecardService:
         target: ScorecardQuery | DualColumnScorecardResponse,
     ) -> QbrAuditPackResponse:
         scorecard = (
-            self.compute_scorecard(target)
+            self.compute_scorecard(target, full_chain_verify=True)
             if isinstance(target, ScorecardQuery)
             else target
         )
@@ -784,17 +853,7 @@ class ScorecardService:
         return (
             "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
             f"<title>Graphlode QBR Audit Pack - {_esc(sc.tenant_id)}</title>"
-            "<style>"
-            "body{font-family:system-ui,-apple-system,sans-serif;margin:24px;color:#111827;}"
-            "h1,h2,h3{margin:0 0 8px 0;} .meta{color:#4b5563;font-size:13px;margin-bottom:18px;}"
-            ".grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px;}"
-            ".card{border:1px solid #d1d5db;border-radius:8px;padding:16px;background:#f9fafb;}"
-            ".kpi{font-size:24px;font-weight:700;margin:6px 0;}"
-            "table{width:100%;border-collapse:collapse;margin-bottom:20px;font-size:13px;}"
-            "th,td{border:1px solid #d1d5db;padding:8px;text-align:left;vertical-align:top;}"
-            "th{background:#f3f4f6;} code{font-family:monospace;font-size:12px;}"
-            "@media print{body{margin:0;} .card{break-inside:avoid;}}"
-            "</style></head><body>"
+            f"<style>{QBR_REPORT_STYLE_CSS}</style></head><body>"
             f"<h1>Executive Dual-Column ROI &amp; QBR Scorecard — {_esc(sc.tenant_id)}</h1>"
             f"<div class='meta'>Period: <code>{_esc(sc.period_start.isoformat())}</code> to "
             f"<code>{_esc(sc.period_end.isoformat())}</code> ({_esc(sc.window_days)} days, "
@@ -812,8 +871,11 @@ class ScorecardService:
             f"({_esc(sc.column_b1_intercepted_salaried_hours)}h)</div>"
             f"<div>B2 Contractual QBR Goodwill (Excluded from 3x Hurdle): {ccy} "
             f"{_esc(sc.column_b2_qbr_goodwill_value)} "
-            f"({_esc(sc.column_b2_qbr_goodwill_hours)}h)</div></div></div>"
-            "<div class='card' style='margin-bottom:20px;'>"
+            f"({_esc(sc.column_b2_qbr_goodwill_hours)}h)</div>"
+            f"<div>Covered Delivery Salaried Memo (Excluded from 3x Hurdle): {ccy} "
+            f"{_esc(sc.covered_delivery_salaried_memo_value)} "
+            f"({_esc(sc.covered_delivery_salaried_memo_hours)}h)</div></div></div>"
+            "<div class='card card-mb'>"
             "<h3>Auditable 3x Hard-Recovery Guarantee (Column A + B1 Only; 0.00 from B2)</h3>"
             f"<div>Auditable Value: <strong>{ccy} {_esc(sc.auditable_3x_guarantee_value)}</strong> "
             f"| Multiple: <strong>{mult_3x}</strong> | Status: <strong>{verdict_3x}</strong></div>"

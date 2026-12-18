@@ -94,6 +94,8 @@ def db_endpoints() -> Iterator[DbEndpoints]:
             f"POSTGRES_PASSWORD={MIGRATOR_PASSWORD}",
             "-e",
             f"POSTGRES_DB={DB_NAME}",
+            "-e",
+            "GRAPHLODE_HOST_DEV_SOCKET=1",
             "-v",
             f"{sock_dir}:/var/run/postgresql",
             "graphlode-db:latest",

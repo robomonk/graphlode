@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import html
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
+import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -63,13 +67,16 @@ _BLOCKED_IPV4_NETS = (
     ipaddress.IPv4Network("224.0.0.0/4"),
 )
 _BLOCKED_IPV6_NETS = (
-    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("fd00:ec2::254/128"),
     ipaddress.IPv6Network("ff00::/8"),
 )
 _NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _MAX_CONTRACT_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_DEFAULT_STAFF_CACHE_TTL_SEC = 300.0
+_MAIL_MESSAGE_RES_ID_CHUNK_SIZE = 200
 
 
 class OdooOriginSecurityError(Exception):
@@ -97,6 +104,7 @@ class OdooRpcConfig:
     ca_bundle_path: Path | None = None
     timeout_sec: float = 15.0
     max_response_bytes: int = 16 * 1024 * 1024
+    allow_insecure_http: bool = False
 
 
 def _normalize_origin_string(url: str) -> tuple[str, str, int, str]:
@@ -136,9 +144,28 @@ def _unwrap_ip_transition(
             return addr.ipv4_mapped
         if addr.sixtofour is not None:
             return addr.sixtofour
+        if addr.teredo is not None:
+            return addr.teredo[1]
         if addr in _NAT64_NET:
             return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr
+
+
+def _unwrap_all_ip_transitions(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]:
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            out.append(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            out.append(addr.sixtofour)
+        if addr.teredo is not None:
+            out.append(addr.teredo[0])
+            out.append(addr.teredo[1])
+        if addr in _NAT64_NET:
+            out.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    return tuple(out)
 
 
 def _assert_ip_permitted(raw_ip: str, *, host: str) -> str:
@@ -148,14 +175,16 @@ def _assert_ip_permitted(raw_ip: str, *, host: str) -> str:
     except ValueError as exc:
         raise OdooOriginSecurityError(f"Invalid resolved IP literal {raw_ip!r}") from exc
 
-    candidates = (parsed_ip, _unwrap_ip_transition(parsed_ip))
+    candidates = _unwrap_all_ip_transitions(parsed_ip)
     is_loopback_host = host.lower() in _LOOPBACK_HOSTS
 
     for candidate in candidates:
-        if candidate.is_loopback and not is_loopback_host:
-            raise OdooOriginSecurityError(
-                f"DNS rebinding blocked: non-loopback host {host!r} resolved to {raw_ip!r}"
-            )
+        if candidate.is_loopback:
+            if not is_loopback_host:
+                raise OdooOriginSecurityError(
+                    f"DNS rebinding blocked: non-loopback host {host!r} resolved to {raw_ip!r}"
+                )
+            continue
         if candidate.is_unspecified or candidate.is_link_local or candidate.is_multicast:
             raise OdooOriginSecurityError(
                 f"Blocked special/link-local IP {raw_ip!r} for host {host!r}"
@@ -268,12 +297,24 @@ class OdooRpcClient:
         if canonical not in normalized_allowlist:
             raise OdooOriginSecurityError(f"Origin {canonical!r} is not in allowed_origins")
 
+        allow_http = config.allow_insecure_http or (
+            os.environ.get("GRAPHLODE_ALLOW_INSECURE_HTTP", "").strip() == "1"
+        )
+        if scheme == "http" and host.lower() not in _LOOPBACK_HOSTS and not allow_http:
+            raise OdooOriginSecurityError(
+                "Cleartext http:// is prohibited for non-loopback External Odoo hosts; "
+                "use https:// or explicitly set GRAPHLODE_ALLOW_INSECURE_HTTP=1."
+            )
+
         self._config = config
         self._scheme = scheme
         self._host = host
         self._port = port
         self._resolver = addrinfo_resolver
         self._req_seq = 0
+        self._lock = threading.RLock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_ip: str | None = None
 
         if ssl_context is not None:
             self._ssl_context = ssl_context
@@ -302,44 +343,83 @@ class OdooRpcClient:
             validated_ips.append(_assert_ip_permitted(ip_str, host=self._host))
         return validated_ips[0]
 
-    def _post_json(self, path: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
-        pinned_ip = self._resolve_pinned_ip()
-        body_bytes = json.dumps(payload).encode("utf-8")
-        conn: http.client.HTTPConnection
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._conn.close()
+                self._conn = None
+                self._conn_ip = None
+
+    def _new_connection(self, pinned_ip: str) -> http.client.HTTPConnection:
         if self._scheme == "https":
-            conn = _PinnedHTTPSConnection(
+            return _PinnedHTTPSConnection(
                 self._host,
                 self._port,
                 pinned_ip=pinned_ip,
                 timeout=self._config.timeout_sec,
                 ssl_context=self._ssl_context,
             )
-        else:
-            conn = _PinnedHTTPConnection(
-                self._host,
-                self._port,
-                pinned_ip=pinned_ip,
-                timeout=self._config.timeout_sec,
-            )
+        return _PinnedHTTPConnection(
+            self._host,
+            self._port,
+            pinned_ip=pinned_ip,
+            timeout=self._config.timeout_sec,
+        )
 
-        try:
-            conn.request("POST", path, body=body_bytes, headers=headers)
-            resp = conn.getresponse()
-            if 300 <= resp.status < 400:
-                raise OdooOriginSecurityError(
-                    f"Automatic HTTP redirect blocked (status={resp.status})"
-                )
+    def _post_json(self, path: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
+        pinned_ip = self._resolve_pinned_ip()
+        body_bytes = json.dumps(payload).encode("utf-8")
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
 
-            raw_resp = read_bounded_http_response(
-                resp,
-                max_response_bytes=self._config.max_response_bytes,
-                error_cls=OdooPayloadTooLargeError,
-            )
-            if resp.status >= 400:
-                snippet = raw_resp[:300].decode("utf-8", errors="replace")
-                raise OdooRpcError(f"External Odoo HTTP {resp.status}: {snippet}")
-        finally:
-            conn.close()
+        with self._lock:
+            for attempt in range(2):
+                reused = False
+                if self._conn is not None and self._conn_ip == pinned_ip:
+                    conn = self._conn
+                    reused = True
+                else:
+                    self.close()
+                    conn = self._new_connection(pinned_ip)
+                    self._conn = conn
+                    self._conn_ip = pinned_ip
+
+                try:
+                    conn.request("POST", path, body=body_bytes, headers=req_headers)
+                    resp = conn.getresponse()
+                except (http.client.HTTPException, OSError) as exc:
+                    self.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise OdooRpcError(f"External Odoo transport failure: {exc}") from exc
+
+                try:
+                    if 300 <= resp.status < 400:
+                        self.close()
+                        raise OdooOriginSecurityError(
+                            f"Automatic HTTP redirect blocked (status={resp.status})"
+                        )
+
+                    raw_resp = read_bounded_http_response(
+                        resp,
+                        max_response_bytes=self._config.max_response_bytes,
+                        error_cls=OdooPayloadTooLargeError,
+                    )
+                    if resp.will_close:
+                        self.close()
+                    if resp.status >= 400:
+                        snippet = raw_resp[:300].decode("utf-8", errors="replace")
+                        raise OdooRpcError(f"External Odoo HTTP {resp.status}: {snippet}")
+                    break
+                except (OdooOriginSecurityError, OdooPayloadTooLargeError):
+                    self.close()
+                    raise
+                except (http.client.HTTPException, OSError) as exc:
+                    self.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise OdooRpcError(f"External Odoo read failure: {exc}") from exc
 
         try:
             return json.loads(raw_resp.decode("utf-8"))
@@ -372,11 +452,13 @@ class OdooRpcClient:
                 payload.setdefault("ids", positional_args[0])
             return self._post_json(f"/json/2/{model}/{method}", payload, headers)
 
-        self._req_seq += 1
+        with self._lock:
+            self._req_seq += 1
+            req_id = self._req_seq
         envelope = {
             "jsonrpc": "2.0",
             "method": "call",
-            "id": self._req_seq,
+            "id": req_id,
             "params": {
                 "service": "object",
                 "method": "execute_kw",
@@ -570,14 +652,50 @@ class ExternalOdooAdapter:
         self._slug_prefix = slug_prefix
         self._parser = msa_parser or BilingualMsaParser()
         self._sanitizer = chatter_sanitizer or ChatterSanitizer()
+        self._state_lock = threading.RLock()
         self._emp_last_wd: datetime | None = None
         self._emp_last_id: str | None = None
         self._staff_partner_to_emp: dict[str, str] = {}
         self._emp_ref_to_eng_id: dict[str, str] = {}
+        self._staff_cache_loaded_at: float | None = None
+        self._staff_cache_ttl_sec: float = _DEFAULT_STAFF_CACHE_TTL_SEC
+        self._model_fields_cache: dict[str, tuple[float, frozenset[str] | None]] = {}
 
     @property
     def client(self) -> OdooRpcClient:
         return self._client
+
+    def _get_available_fields(self, model: str) -> frozenset[str] | None:
+        """Query & cache Odoo model schema via fields_get so missing custom fields never crash."""
+        now = time.monotonic()
+        with self._state_lock:
+            cached = self._model_fields_cache.get(model)
+            if cached is not None and (now - cached[0]) < self._staff_cache_ttl_sec:
+                return cached[1]
+        available: frozenset[str] | None = None
+        try:
+            res = self._client.call_model(model, "fields_get", attributes=["type"])
+            if isinstance(res, Mapping) and res:
+                available = frozenset(str(k) for k in res)
+        except (OdooRpcError, OdooOriginSecurityError):
+            available = None
+        with self._state_lock:
+            self._model_fields_cache[model] = (now, available)
+        return available
+
+    def _filter_fields(
+        self,
+        model: str,
+        requested: Sequence[str],
+        *,
+        always_keep: Sequence[str] = (),
+    ) -> list[str]:
+        deduped = list(dict.fromkeys(requested))
+        available = self._get_available_fields(model)
+        if available is None:
+            return deduped
+        keep_set = set(always_keep) | {"id", "write_date"}
+        return [f for f in deduped if f in available or f in keep_set]
 
     def _prefixed_slug(self, raw_slug: str) -> str:
         if self._slug_prefix and not raw_slug.startswith(self._slug_prefix):
@@ -590,37 +708,45 @@ class ExternalOdooAdapter:
         page_size: int = 200,
         reset_watermark: bool = False,
     ) -> list[CanonicalEngineer]:
-        if reset_watermark:
-            self._emp_last_wd = None
-            self._emp_last_id = None
+        with self._state_lock:
+            if reset_watermark:
+                self._emp_last_wd = None
+                self._emp_last_id = None
+            prev_wd = self._emp_last_wd
+            prev_id = self._emp_last_id
 
         extra_fields = list(self._emp_mapping.field_aliases.values()) if self._emp_mapping else []
-        fields = [
-            "id",
-            "name",
-            "active",
-            "hourly_cost",
-            "user_partner_id",
-            "work_contact_id",
-            "held_clearances",
-            "skill_tags",
-            "shift_minutes_free",
-            "allowed_tenant_ids",
-            "engineer_slug",
-            "write_date",
-            *extra_fields,
-        ]
+        fields = self._filter_fields(
+            "hr.employee",
+            [
+                "id",
+                "name",
+                "active",
+                "hourly_cost",
+                "user_partner_id",
+                "work_contact_id",
+                "held_clearances",
+                "skill_tags",
+                "shift_minutes_free",
+                "allowed_tenant_ids",
+                "engineer_slug",
+                "write_date",
+                *extra_fields,
+            ],
+            always_keep=extra_fields,
+        )
         rows, new_wd, new_id = self._client.search_read_paginated(
             "hr.employee",
             domain=[],
             fields=fields,
-            last_write_date=self._emp_last_wd,
-            last_external_id=self._emp_last_id,
+            last_write_date=prev_wd,
+            last_external_id=prev_id,
             page_size=page_size,
             context={"active_test": False},
         )
-        self._emp_last_wd = new_wd
-        self._emp_last_id = new_id
+        with self._state_lock:
+            self._emp_last_wd = new_wd
+            self._emp_last_id = new_id
 
         engineers: list[CanonicalEngineer] = []
         for raw in rows:
@@ -633,9 +759,11 @@ class ExternalOdooAdapter:
             shift_mins = 0 if not is_active else int(rec.get("shift_minutes_free", 480))
 
             partner_ref = _m2o_id(rec.get("user_partner_id")) or _m2o_id(rec.get("work_contact_id"))
-            if partner_ref is not None:
-                self._staff_partner_to_emp[partner_ref] = ext_ref
-            self._emp_ref_to_eng_id[ext_ref] = eng_id
+            with self._state_lock:
+                if partner_ref is not None:
+                    self._staff_partner_to_emp[partner_ref] = ext_ref
+                self._emp_ref_to_eng_id[ext_ref] = eng_id
+                self._staff_cache_loaded_at = time.monotonic()
 
             raw_allowed = rec.get("allowed_tenant_ids")
             allowed_list = (
@@ -660,24 +788,42 @@ class ExternalOdooAdapter:
             )
         return engineers
 
-    def _ensure_staff_roster_cache(self) -> None:
-        if self._staff_partner_to_emp:
-            return
+    def _ensure_staff_roster_cache(self) -> tuple[dict[str, str], dict[str, str]]:
+        now = time.monotonic()
+        with self._state_lock:
+            if (
+                self._staff_partner_to_emp
+                and self._staff_cache_loaded_at is not None
+                and (now - self._staff_cache_loaded_at) < self._staff_cache_ttl_sec
+            ):
+                return dict(self._staff_partner_to_emp), dict(self._emp_ref_to_eng_id)
+
+        emp_fields = self._filter_fields(
+            "hr.employee",
+            ["id", "engineer_slug", "user_partner_id", "work_contact_id"],
+        )
         rows = self._client.call_model(
             "hr.employee",
             "search_read",
             domain=[],
-            fields=["id", "engineer_slug", "user_partner_id", "work_contact_id"],
+            fields=emp_fields,
             order="id asc",
             context={"active_test": False},
         )
+        fresh_staff: dict[str, str] = {}
+        fresh_eng: dict[str, str] = {}
         for raw in rows if isinstance(rows, list) else []:
             ext_ref = str(raw["id"])
             base_slug = str(raw.get("engineer_slug") or f"eng_odoo_{ext_ref}")
-            self._emp_ref_to_eng_id.setdefault(ext_ref, self._prefixed_slug(base_slug))
+            fresh_eng[ext_ref] = self._prefixed_slug(base_slug)
             partner_ref = _m2o_id(raw.get("user_partner_id")) or _m2o_id(raw.get("work_contact_id"))
             if partner_ref is not None:
-                self._staff_partner_to_emp[partner_ref] = ext_ref
+                fresh_staff[partner_ref] = ext_ref
+        with self._state_lock:
+            self._staff_partner_to_emp = fresh_staff
+            self._emp_ref_to_eng_id.update(fresh_eng)
+            self._staff_cache_loaded_at = time.monotonic()
+            return dict(self._staff_partner_to_emp), dict(self._emp_ref_to_eng_id)
 
     def fetch_tenant_delta(
         self,
@@ -686,20 +832,24 @@ class ExternalOdooAdapter:
         existing_cursors: Mapping[str, SyncCursorRecord] | None = None,
         studio_mappings: Mapping[str, StudioMappingSpec] | None = None,
         verified_staff_approvers: Sequence[ControlStaffRosterItem] | None = None,
+        known_event_refs: Mapping[str, Sequence[str]] | None = None,
         page_size: int = 200,
     ) -> CanonicalIngestionBundle:
-        self._ensure_staff_roster_cache()
+        staff_partner_snapshot, emp_ref_snapshot = self._ensure_staff_roster_cache()
         cursors_map = dict(existing_cursors or {})
         mappings_map = dict(studio_mappings or {})
         diagnostics: list[IngestionDiagnostic] = []
         updated_cursors: list[SyncCursorRecord] = []
 
         # 1. Resolve matching root commercial partner in res.partner
-        partner_rows = self._client.call_model(
+        partner_extra = list(
+            mappings_map["res.partner"].field_aliases.values()
+            if "res.partner" in mappings_map
+            else []
+        )
+        partner_fields = self._filter_fields(
             "res.partner",
-            "search_read",
-            domain=[["is_company", "=", True]],
-            fields=[
+            [
                 "id",
                 "name",
                 "is_company",
@@ -711,12 +861,15 @@ class ExternalOdooAdapter:
                 "holiday_dates",
                 "regulatory_profile",
                 "required_clearances",
-                *list(
-                    mappings_map["res.partner"].field_aliases.values()
-                    if "res.partner" in mappings_map
-                    else []
-                ),
+                *partner_extra,
             ],
+            always_keep=partner_extra,
+        )
+        partner_rows = self._client.call_model(
+            "res.partner",
+            "search_read",
+            domain=[["is_company", "=", True]],
+            fields=partner_fields,
             order="id asc",
             context={"active_test": False},
         )
@@ -766,6 +919,28 @@ class ExternalOdooAdapter:
         if partner_int_id is None:
             return CanonicalIngestionBundle(external_system="odoo_ext")
 
+        # Resolve all child contacts sharing commercial_partner_id so tickets/tasks/timesheets
+        # assigned to individual customer contacts are never silently dropped (C-B09).
+        customer_child_rows = self._client.call_model(
+            "res.partner",
+            "search_read",
+            domain=[["commercial_partner_id", "=", partner_int_id]],
+            fields=["id", "commercial_partner_id"],
+            order="id asc",
+            context={"active_test": False},
+        )
+        tenant_partner_id_set: set[int] = {partner_int_id}
+        for crow_p in customer_child_rows if isinstance(customer_child_rows, list) else []:
+            raw_cid = crow_p.get("id")
+            if isinstance(raw_cid, int) and not isinstance(raw_cid, bool):
+                tenant_partner_id_set.add(raw_cid)
+        tenant_partner_ids = sorted(tenant_partner_id_set)
+        partner_domain: list[Any] = (
+            [["partner_id", "=", partner_int_id]]
+            if len(tenant_partner_ids) == 1
+            else [["partner_id", "in", tenant_partner_ids]]
+        )
+
         def _poll_model(
             model_name: str,
             dom: list[Any],
@@ -773,11 +948,12 @@ class ExternalOdooAdapter:
         ) -> list[dict[str, Any]]:
             spec = mappings_map.get(model_name)
             extra = list(spec.field_aliases.values()) if spec else []
+            filtered = self._filter_fields(model_name, [*base_fields, *extra], always_keep=extra)
             prev = cursors_map.get(model_name)
             rows, n_wd, n_id = self._client.search_read_paginated(
                 model_name,
                 domain=dom,
-                fields=[*base_fields, *extra],
+                fields=filtered,
                 last_write_date=prev.last_write_date if prev else None,
                 last_external_id=prev.last_external_id if prev else None,
                 page_size=page_size,
@@ -799,7 +975,7 @@ class ExternalOdooAdapter:
         # 2. Agreements (sale.order)
         so_rows = _poll_model(
             "sale.order",
-            [["partner_id", "=", partner_int_id]],
+            partner_domain,
             [
                 "id",
                 "name",
@@ -813,6 +989,12 @@ class ExternalOdooAdapter:
                 "target_ehr_floor",
                 "prepaid_hours_cap",
                 "rate_card_matrix",
+                "rate_schedule",
+                "realization_routing",
+                "prepaid_reset_cadence",
+                "b1_value_covered_delivery",
+                "b1_covered_salaried_rate",
+                "supersedes_agreement_id",
                 "write_date",
             ],
         )
@@ -902,16 +1084,20 @@ class ExternalOdooAdapter:
             existing_so_rows = self._client.call_model(
                 "sale.order",
                 "search_read",
-                domain=[["partner_id", "=", partner_int_id]],
-                fields=[
-                    "id",
-                    "name",
-                    "date_order",
-                    "date_start",
-                    "validity_date",
-                    "date_end",
-                    *so_extra,
-                ],
+                domain=partner_domain,
+                fields=self._filter_fields(
+                    "sale.order",
+                    [
+                        "id",
+                        "name",
+                        "date_order",
+                        "date_start",
+                        "validity_date",
+                        "date_end",
+                        *so_extra,
+                    ],
+                    always_keep=so_extra,
+                ),
                 order="id asc",
                 context={"active_test": False},
             )
@@ -1026,7 +1212,7 @@ class ExternalOdooAdapter:
             )
             ev_rows = _poll_model(
                 src_model,
-                [["partner_id", "=", partner_int_id]],
+                partner_domain,
                 [
                     "id",
                     "name",
@@ -1040,6 +1226,9 @@ class ExternalOdooAdapter:
                     "sla_deadline",
                     "date_deadline",
                     "ci_asset_refs",
+                    "custom_fields",
+                    "shift_start_ts",
+                    "shift_end_ts",
                     "write_date",
                 ],
             )
@@ -1108,7 +1297,7 @@ class ExternalOdooAdapter:
         # 5. Timesheets (account.analytic.line with unit_amount > 0)
         ts_rows = _poll_model(
             "account.analytic.line",
-            [["partner_id", "=", partner_int_id]],
+            partner_domain,
             [
                 "id",
                 "partner_id",
@@ -1139,7 +1328,7 @@ class ExternalOdooAdapter:
             emp_ref = _m2o_id(trec.get("employee_id"))
             if emp_ref is None:
                 continue
-            eng_slug = self._emp_ref_to_eng_id.get(
+            eng_slug = emp_ref_snapshot.get(
                 emp_ref,
                 self._prefixed_slug(f"eng_odoo_{emp_ref}"),
             )
@@ -1167,24 +1356,89 @@ class ExternalOdooAdapter:
                 )
             )
 
-        # 6. Chatter messages (mail.message on tenant tickets/tasks/orders)
+        # 6. Chatter messages (mail.message scoped strictly to this tenant's tickets/tasks, C-B09)
         chatter_notes: list[CanonicalChatterNote] = []
-        ticket_ids = [
+        ticket_id_set: set[int] = {
             int(we.external_event_ref)
             for we in work_events
             if we.external_source_model == "helpdesk.ticket"
-        ]
-        task_ids = [
+        }
+        task_id_set: set[int] = {
             int(we.external_event_ref)
             for we in work_events
             if we.external_source_model == "project.task"
-        ]
+        }
+        if known_event_refs:
+            for ref in known_event_refs.get("helpdesk.ticket", ()):
+                if str(ref).isdigit():
+                    ticket_id_set.add(int(str(ref)))
+            for ref in known_event_refs.get("project.task", ()):
+                if str(ref).isdigit():
+                    task_id_set.add(int(str(ref)))
+        ticket_ids = sorted(ticket_id_set)
+        task_ids = sorted(task_id_set)
         if ticket_ids or task_ids:
-            msg_rows = _poll_model(
+            msg_spec = mappings_map.get("mail.message")
+            msg_extra = list(msg_spec.field_aliases.values()) if msg_spec else []
+            msg_fields = self._filter_fields(
                 "mail.message",
-                [["model", "in", ["helpdesk.ticket", "project.task"]]],
-                ["id", "model", "res_id", "author_id", "body", "date", "write_date"],
+                ["id", "model", "res_id", "author_id", "body", "date", "write_date", *msg_extra],
+                always_keep=msg_extra,
             )
+            prev_msg_cur = cursors_map.get("mail.message")
+            msg_rows_by_id: dict[int, dict[str, Any]] = {}
+            max_msg_wd: datetime | None = prev_msg_cur.last_write_date if prev_msg_cur else None
+            max_msg_id_num: int = (
+                int(prev_msg_cur.last_external_id)
+                if (prev_msg_cur and prev_msg_cur.last_external_id.isdigit())
+                else 0
+            )
+            for src_m, ids_list in (("helpdesk.ticket", ticket_ids), ("project.task", task_ids)):
+                for offset in range(0, len(ids_list), _MAIL_MESSAGE_RES_ID_CHUNK_SIZE):
+                    chunk = ids_list[offset : offset + _MAIL_MESSAGE_RES_ID_CHUNK_SIZE]
+                    chunk_rows, c_wd, c_id = self._client.search_read_paginated(
+                        "mail.message",
+                        domain=[["model", "=", src_m], ["res_id", "in", chunk]],
+                        fields=msg_fields,
+                        last_write_date=prev_msg_cur.last_write_date if prev_msg_cur else None,
+                        last_external_id=prev_msg_cur.last_external_id if prev_msg_cur else None,
+                        page_size=page_size,
+                        context={"active_test": False},
+                    )
+                    for cr in chunk_rows:
+                        msg_rows_by_id[int(cr["id"])] = StudioFieldMapper.apply_record_mapping(
+                            cr, msg_spec
+                        )
+                    if chunk_rows and c_wd is not None and c_id is not None:
+                        c_id_num = int(c_id) if c_id.isdigit() else 0
+                        if (
+                            max_msg_wd is None
+                            or c_wd > max_msg_wd
+                            or (c_wd == max_msg_wd and c_id_num > max_msg_id_num)
+                        ):
+                            max_msg_wd = c_wd
+                            max_msg_id_num = c_id_num
+
+            msg_rows = [
+                msg_rows_by_id[k]
+                for k in sorted(
+                    msg_rows_by_id,
+                    key=lambda mid: (_parse_odoo_utc(msg_rows_by_id[mid]["write_date"]), mid),
+                )
+            ]
+            if msg_rows and max_msg_wd is not None:
+                updated_cursors.append(
+                    SyncCursorRecord(
+                        tenant_id=tenant_id,
+                        external_system="odoo_ext",
+                        source_model="mail.message",
+                        last_write_date=max_msg_wd,
+                        last_external_id=str(max_msg_id_num),
+                        synced_count=(prev_msg_cur.synced_count if prev_msg_cur else 0)
+                        + len(msg_rows),
+                    )
+                )
+
             allowed_pairs = {("helpdesk.ticket", i) for i in ticket_ids} | {
                 ("project.task", i) for i in task_ids
             }
@@ -1223,14 +1477,6 @@ class ExternalOdooAdapter:
                 if p_id is not None and c_id == p_id:
                     customer_root_norms.add(p_id)
 
-            customer_child_rows = self._client.call_model(
-                "res.partner",
-                "search_read",
-                domain=[["commercial_partner_id", "=", partner_int_id]],
-                fields=["id", "commercial_partner_id"],
-                order="id asc",
-                context={"active_test": False},
-            )
             customer_partner_norms: set[str] = set(customer_root_norms)
             for crow_p in customer_child_rows if isinstance(customer_child_rows, list) else []:
                 cp_norm = normalize_partner_ref(crow_p.get("id"))
@@ -1263,7 +1509,7 @@ class ExternalOdooAdapter:
                             customer_partner_norms.add(ap_norm)
 
             call_staff_map: dict[str, str] = {}
-            for raw_p, emp_ref in self._staff_partner_to_emp.items():
+            for raw_p, emp_ref in staff_partner_snapshot.items():
                 p_norm = normalize_partner_ref(raw_p)
                 if p_norm is not None and p_norm not in customer_partner_norms:
                     call_staff_map[p_norm] = emp_ref

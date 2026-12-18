@@ -113,8 +113,8 @@ def _insert_sop_predicate(
             condition_ast, effect, effect_params, remediation_hint
         )
         VALUES (
-            %s, %s, %s, %s,
-            %s, CASE WHEN %s = 'SDM_SIGNED_OFF' THEN 'sdm@msp.example' ELSE NULL END, %s::text[],
+            %s, %s, %s, 'DRAFT',
+            %s, NULL, %s::text[],
             %s::jsonb, %s, %s::jsonb, %s
         )
         RETURNING predicate_id;
@@ -123,9 +123,7 @@ def _insert_sop_predicate(
             tenant_id,
             agreement_id,
             sop_rule_code,
-            status,
             doc_hash,
-            status,
             applies_to_buckets,
             json.dumps(condition_ast),
             effect,
@@ -135,7 +133,27 @@ def _insert_sop_predicate(
     )
     row = cur.fetchone()
     assert row is not None
-    return row[0] if isinstance(row[0], uuid.UUID) else uuid.UUID(str(row[0]))
+    pred_id = row[0] if isinstance(row[0], uuid.UUID) else uuid.UUID(str(row[0]))
+    if status == "SDM_SIGNED_OFF":
+        cur.execute(
+            """
+            UPDATE graphlode.tenant_sop_predicates
+               SET status = 'SDM_SIGNED_OFF',
+                   signed_off_by = 'sdm@msp.example'
+             WHERE tenant_id = %s AND predicate_id = %s;
+            """,
+            (tenant_id, pred_id),
+        )
+    elif status == "REVOKED":
+        cur.execute(
+            """
+            UPDATE graphlode.tenant_sop_predicates
+               SET status = 'REVOKED'
+             WHERE tenant_id = %s AND predicate_id = %s;
+            """,
+            (tenant_id, pred_id),
+        )
+    return pred_id
 
 
 # =============================================================================
@@ -1394,14 +1412,19 @@ def test_defect_017_b1_value_covered_delivery_opt_in_and_scorecard(
             commit=True,
         ).committed
 
+        # ESC-02 Option A: Opt-in covered/prepaid salaried hours are reported in the dedicated
+        # covered_delivery_salaried_memo_* fields and NEVER inflated into B1 or the 3x guarantee!
         svc = ScorecardService(pool)
         report = svc.compute_scorecard(ScorecardQuery(tenant_id=tid))
         assert report.column_a_hard_external_cash == Decimal("0.00")
-        assert report.column_b1_intercepted_salaried_value == Decimal("415.00")  # 230.00 + 185.00
+        assert report.column_b1_intercepted_salaried_value == Decimal("0.00")
         assert report.column_b2_qbr_goodwill_value == Decimal("440.00")
-        assert report.auditable_3x_guarantee_value == Decimal("415.00")  # A + B1 only; B2 excluded!
-        assert len(report.column_b1_items) == 2
-        assert {i.bucket for i in report.column_b1_items} == {
+        assert report.auditable_3x_guarantee_value == Decimal("0.00")
+        assert report.covered_delivery_salaried_memo_value == Decimal("415.00")  # 230.00 + 185.00
+        assert report.covered_delivery_salaried_memo_hours == Decimal("4.00")
+        assert len(report.column_b1_items) == 0
+        assert len(report.covered_delivery_salaried_items) == 2
+        assert {i.bucket for i in report.covered_delivery_salaried_items} == {
             "COVERED_AYCE_DELIVERY",
             "PREPAID_BLOCK_BURNDOWN",
         }
@@ -2924,7 +2947,8 @@ def test_v0_2_0_goldfish_security_remediations_h1_to_h7_and_m1_to_m4(
             h4cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
             h4conn.commit()
 
-        # Verify H5: Out-of-order late June ticket settles cleanly after June pool exhausted
+        # Verify H5 (amended in v0.2.1 per C-M03(a)): chronological 5b4 scoping ensures
+        # future-dated ev_h5_late prepaid consumption does NOT bypass GL005 on earlier ev_h5_early.
         r_h5_late = _commit_batch(
             engine,
             tenant_id=tid,
@@ -2949,9 +2973,9 @@ def test_v0_2_0_goldfish_security_remediations_h1_to_h7_and_m1_to_m4(
                     cl_h5,
                 )
             ],
-            commit=True,
+            commit=False,
         )
-        assert r_h5_early.valid and r_h5_early.committed
+        assert not r_h5_early.valid and r_h5_early.gl_code == "GL005"
 
         # Verify H7: Ingested agreement-level waiver (no event_id/ext_ref) blocks VARIATION
         r_h7 = _commit_batch(

@@ -1,24 +1,19 @@
-"""Typed Python 3.12 html.escape(..., quote=True) server-side Workbench HTML builders."""
+"""Jinja2 auto-escaped server-side Workbench HTML builders (CSP-safe, offline, zero inline JS)."""
 
 from __future__ import annotations
 
-import html
 import json
 from typing import Any
 from urllib.parse import quote
 
+from jinja2 import Environment, StrictUndefined
+
 from graphlode.workbench.models import (
     DualColumnScorecardResponse,
     OnboardingStateResponse,
-    ScorecardLineItem,
     TenantDirectoryResponse,
     TriageWorkbenchStateResponse,
 )
-
-
-def _esc(val: Any) -> str:
-    """Escape every untrusted value for both HTML text nodes and quoted attributes."""
-    return html.escape(str(val), quote=True)
 
 
 def _safe_next_path(raw_path: str) -> str:
@@ -35,163 +30,548 @@ def _safe_next_path(raw_path: str) -> str:
     return cleaned
 
 
-def _render_shell(
-    *,
-    title: str,
-    body_html: str,
-    tenant_id: str | None = None,
-    active_tab: str = "directory",
-    auth_required: bool = False,
-) -> str:
-    nav_parts = [
-        f'<a href="/workbench" class="{"active" if active_tab == "directory" else ""}">'
-        "Directory</a>"
-    ]
-    if tenant_id is not None:
-        tid_url = quote(tenant_id, safe="")
-        tid_lbl = _esc(tenant_id)
-        sc_cls = "active" if active_tab == "scorecard" else ""
-        ob_cls = "active" if active_tab == "onboarding" else ""
-        tr_cls = "active" if active_tab == "triage" else ""
-        nav_parts.append(
-            f'<a href="/workbench/tenants/{tid_url}/scorecard" class="{sc_cls}">'
-            f"Screen A: Scorecard ({tid_lbl})</a>"
-        )
-        nav_parts.append(
-            f'<a href="/workbench/tenants/{tid_url}/onboarding" class="{ob_cls}">'
-            "Screen B: Onboarding &amp; Sign-Off</a>"
-        )
-        nav_parts.append(
-            f'<a href="/workbench/tenants/{tid_url}/triage" class="{tr_cls}">'
-            "Screen C: Batch Triage &amp; 60s Undo</a>"
-        )
+def _urlencode_path(value: Any) -> str:
+    return quote(str(value), safe="")
 
-    logout_html = (
-        '<button type="button" class="btn no-print" data-action="logout-btn">Sign Out</button>'
-        if auth_required
-        else ""
-    )
-    return (
-        "<!DOCTYPE html>\n"
-        '<html lang="en">\n'
-        "<head>\n"
-        '  <meta charset="utf-8">\n'
-        '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"  <title>{_esc(title)} — Graphlode SDM Workbench</title>\n"
-        '  <link rel="stylesheet" href="/workbench/static/workbench.css">\n'
-        '  <script src="/workbench/static/workbench.js" defer></script>\n'
-        "</head>\n"
-        "<body>\n"
-        '  <header class="topbar">\n'
-        '    <div><span class="brand">Graphlode SDM Workbench</span></div>\n'
-        f"    <nav>{''.join(nav_parts)}</nav>\n"
-        f"    <div>{logout_html}</div>\n"
-        "  </header>\n"
-        '  <main class="container">\n'
-        '    <div id="wb-status" class="status-toast" aria-live="polite"></div>\n'
-        f"{body_html}\n"
-        "  </main>\n"
-        "</body>\n"
-        "</html>\n"
-    )
+
+def _to_pretty_json(value: Any) -> str:
+    return json.dumps(value, indent=2, sort_keys=True)
+
+
+def _to_compact_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True)
+
+
+_JINJA_ENV = Environment(
+    autoescape=True,
+    undefined=StrictUndefined,
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+_JINJA_ENV.filters["urlq"] = _urlencode_path
+_JINJA_ENV.filters["pretty_json"] = _to_pretty_json
+_JINJA_ENV.filters["compact_json"] = _to_compact_json
+
+_DEFAULT_SOP_DRAFT_JSON = json.dumps(
+    {
+        "sop_rule_code": "SOP-SCOPE-ROUTINE",
+        "source_doc_sha256": "0" * 64,
+        "applies_to_buckets": ["VARIATION_DRAFT_OR_APPROVED"],
+        "condition_ast": {
+            "op": "field_eq",
+            "source": "custom_fields",
+            "key": "work_scope",
+            "value": "in_scope_routine",
+        },
+        "effect": "FORBID_BUCKET",
+        "effect_params": {},
+        "remediation_hint": (
+            "Ticket scope is routine in-scope maintenance; book COVERED_AYCE_DELIVERY or abstain."
+        ),
+    },
+    indent=2,
+)
+
+_SHELL_HEAD = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} — Graphlode SDM Workbench</title>
+  <link rel="stylesheet" href="/workbench/static/workbench.css">
+  <script src="/workbench/static/htmx.min.js" defer></script>
+  <script src="/workbench/static/workbench.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div><span class="brand">Graphlode SDM Workbench</span></div>
+    <nav>
+      <a href="/workbench" class="{{ 'active' if active_tab == 'directory' else '' }}">Directory</a>
+      {% if tenant_id is not none %}
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/scorecard" class="{{ 'active' if active_tab == 'scorecard' else '' }}">Screen A: Scorecard ({{ tenant_id }})</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/onboarding" class="{{ 'active' if active_tab == 'onboarding' else '' }}">Screen B: Onboarding &amp; Sign-Off</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/triage" class="{{ 'active' if active_tab == 'triage' else '' }}">Screen C: Batch Triage &amp; 60s Undo</a>
+      {% endif %}
+    </nav>
+    <div>
+      {% if operator_actor %}
+      <span class="badge">{{ operator_actor }} ({{ operator_role }})</span>
+      {% endif %}
+      {% if auth_required %}
+      <button type="button" class="btn no-print" data-action="logout-btn">Sign Out</button>
+      {% endif %}
+    </div>
+  </header>
+  <main class="container">
+    <div id="wb-status" class="status-toast" aria-live="polite"></div>
+"""
+
+_SHELL_FOOT = """  </main>
+</body>
+</html>
+"""
+
+_LOGIN_TEMPLATE = _JINJA_ENV.from_string(
+    _SHELL_HEAD
+    + """    <section class="card login-box">
+      <h1>Internal SDM Authentication</h1>
+      <p class="muted">Sign in with your operator credentials or internal RPC token to establish an HttpOnly SameSite=Strict session cookie (zero URL query tokens).</p>
+      <form data-action="login-form" data-next-path="{{ safe_next }}">
+        <div class="form-row">
+          <label for="wb-username-input">Operator Username (optional if using RPC token)</label>
+          <input id="wb-username-input" name="username" type="text" autocomplete="username">
+        </div>
+        <div class="form-row">
+          <label for="wb-password-input">Operator Password</label>
+          <input id="wb-password-input" name="password" type="password" autocomplete="current-password">
+        </div>
+        <div class="form-row">
+          <label for="wb-token-input">Or X-Graphlode-Internal-Token</label>
+          <input id="wb-token-input" name="token" type="password" autocomplete="off">
+        </div>
+        <button type="submit" class="btn btn-primary">Authenticate Session</button>
+      </form>
+    </section>
+"""
+    + _SHELL_FOOT
+)
+
+_DIRECTORY_TEMPLATE = _JINJA_ENV.from_string(
+    _SHELL_HEAD
+    + """    <section class="card">
+      <h1>Tenant Directory</h1>
+      <p class="muted">Isolated per-tenant PostgreSQL RLS + Apache AGE workbenches.</p>
+      <table>
+        <thead><tr>
+          <th>Tenant</th><th>Source</th><th>Locale</th>
+          <th class="num">Unsigned (GL002)</th><th class="num">Open Triage</th>
+          <th class="num">Pending Outbox</th><th class="num">Diagnostics</th>
+          <th>Screens</th>
+        </tr></thead>
+        <tbody>
+          {% if directory.tenants %}
+          {% for item in directory.tenants %}
+          <tr>
+            <td class="mono">{{ item.tenant_id }}</td>
+            <td>{{ item.external_system }} / {{ item.external_tenant_ref }}</td>
+            <td>{{ item.currency_code }} · {{ item.timezone_iana }}</td>
+            <td class="num"><span class="badge {{ 'badge-warn' if item.unsigned_agreements_count > 0 else 'badge-ok' }}">{{ item.unsigned_agreements_count }}</span></td>
+            <td class="num"><span class="badge">{{ item.open_triage_count }}</span></td>
+            <td class="num"><span class="badge">{{ item.pending_outbox_count }}</span></td>
+            <td class="num"><span class="badge {{ 'badge-danger' if item.active_diagnostics_count > 0 else 'badge-ok' }}">{{ item.active_diagnostics_count }}</span></td>
+            <td>
+              <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/scorecard">Scorecard</a>
+              <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/onboarding">Onboarding</a>
+              <a class="btn btn-primary" href="/workbench/tenants/{{ item.tenant_id | urlq }}/triage">Triage</a>
+            </td>
+          </tr>
+          {% endfor %}
+          {% else %}
+          <tr><td colspan="8" class="muted">No tenants ingested yet.</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </section>
+"""
+    + _SHELL_FOOT
+)
+
+_SCORECARD_TEMPLATE = _JINJA_ENV.from_string(
+    _SHELL_HEAD
+    + """    {% macro render_items(items, ccy) %}
+      {% if not items %}
+      <p class="muted">No non-zero settled items in this period.</p>
+      {% else %}
+      <table>
+        <thead><tr>
+          <th>Event</th><th>Agreement</th><th>Service Timestamp</th>
+          <th class="num">Net Hours</th><th class="num">Net Value</th><th>Provenance</th>
+        </tr></thead>
+        <tbody>
+          {% for it in items %}
+          <tr>
+            <td class="mono">{{ it.external_event_ref }}</td>
+            <td>{{ it.external_agreement_ref }} ({{ it.priority_level }})</td>
+            <td>{{ it.service_timestamp.isoformat() }}</td>
+            <td class="num">{{ it.net_hours }}h</td>
+            <td class="num">{{ ccy }} {{ it.net_economic_value }}</td>
+            <td><strong>{{ it.provenance_ref_label or it.provenance_entity_type or '-' }}</strong><div class="muted">{{ it.provenance_excerpt }}</div></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    {% endmacro %}
+    <section class="card">
+      <div class="toolbar">
+        <h1>Screen A: Dual-Column Executive ROI Scorecard ({{ scorecard.tenant_id }})</h1>
+        <a class="btn no-print" href="/rpc/v1/workbench/tenants/{{ scorecard.tenant_id | urlq }}/qbr_pack.html{{ qs }}">Download Printable QBR HTML</a>
+        <a class="btn no-print" href="/rpc/v1/workbench/tenants/{{ scorecard.tenant_id | urlq }}/qbr_pack.json{{ qs }}">Download SHA-256 QBR JSON</a>
+      </div>
+      <p class="muted">Window: {{ scorecard.period_start.isoformat() }} to {{ scorecard.period_end.isoformat() }} ({{ scorecard.window_days }} days, {{ scorecard.timezone_iana }}) · Prorated Charter Fee: {{ ccy }} {{ scorecard.prorated_charter_fee }} · Hash Chain: <span class="badge {{ 'badge-ok' if scorecard.chain_proof.valid else 'badge-danger' }}">{{ 'VERIFIED' if scorecard.chain_proof.valid else 'BROKEN' }} ({{ scorecard.chain_proof.checked_rows }} rows)</span></p>
+    </section>
+    <div class="grid-2">
+      <section class="card card-cash">
+        <div class="metric-label">Column A — Hard External Cash Recovery</div>
+        <div class="metric-value">{{ ccy }} {{ scorecard.column_a_hard_external_cash }}</div>
+        <div class="muted">{{ scorecard.column_a_hard_cash_hours }}h billable variations · Pure Cash Multiple: {{ pure_mult }}</div>
+      </section>
+      <section class="card card-ops">
+        <div class="metric-label">Column B — Non-Cash Operational &amp; Retention Value</div>
+        <div class="metric-value">{{ ccy }} {{ scorecard.column_b_total_non_cash_value }}</div>
+        <div class="muted">B1 Salaried Payroll Intercepted (Out-of-Scope): {{ ccy }} {{ scorecard.column_b1_intercepted_salaried_value }} ({{ scorecard.column_b1_intercepted_salaried_hours }}h) · B2 Paper QBR Goodwill: {{ ccy }} {{ scorecard.column_b2_qbr_goodwill_value }} ({{ scorecard.column_b2_qbr_goodwill_hours }}h, excluded from 3x guarantee)</div>
+      </section>
+    </div>
+    <section class="card">
+      <div class="metric-label">Auditable 3x Charter Guarantee (Column A + Column B1 Out-of-Scope Only; 0.00 Paper Goodwill)</div>
+      <div class="metric-value">{{ ccy }} {{ scorecard.auditable_3x_guarantee_value }} ({{ guar_mult }})</div>
+      <div class="muted">Covered AYCE Delivery: {{ scorecard.covered_ayce_net_hours }}h · Period Prepaid Burndown: {{ scorecard.prepaid_burndown_net_hours }}h · Opt-In Covered Delivery Salaried Memo (excluded from 3x guarantee): {{ ccy }} {{ scorecard.covered_delivery_salaried_memo_value }} ({{ scorecard.covered_delivery_salaried_memo_hours }}h)</div>
+    </section>
+    <section class="card">
+      <h2>Agreement Effective Hourly Rate (EHR) &amp; Prepaid Block Health</h2>
+      <table>
+        <thead><tr>
+          <th>Agreement</th><th>GL002 Status</th><th class="num">Prorated MRR</th>
+          <th class="num">Absorbed Hours</th><th class="num">Actual EHR</th>
+          <th class="num">Cumulative Prepaid</th><th class="num">Hard Cash</th>
+        </tr></thead>
+        <tbody>
+          {% if scorecard.agreements %}
+          {% for ag in scorecard.agreements %}
+          <tr>
+            <td>{{ ag.external_agreement_ref }} ({{ ag.archetype }})</td>
+            <td>{{ ag.ruleset_status }}</td>
+            <td class="num">{{ ccy }} {{ ag.prorated_mrr }}</td>
+            <td class="num">{{ ag.absorbed_hours }}h</td>
+            <td class="num">{% if ag.actual_ehr is not none %}{{ ccy }} {{ ag.actual_ehr }}/hr{% else %}N/A{% endif %} <span class="badge {{ 'badge-danger' if ag.below_target_ehr_floor else 'badge-ok' }}">{{ 'BELOW FLOOR' if ag.below_target_ehr_floor else 'OK' }}</span></td>
+            <td class="num">{{ ag.net_prepaid_burndown_hours }} / {{ ag.prepaid_hours_cap }}h</td>
+            <td class="num">{{ ccy }} {{ ag.variation_hard_cash_value }}</td>
+          </tr>
+          {% endfor %}
+          {% else %}
+          <tr><td colspan="7" class="muted">No agreements found.</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </section>
+    <section class="card">
+      <h2>Column A — Hard External Cash Line Items</h2>
+      {{ render_items(scorecard.column_a_items, ccy) }}
+    </section>
+    <section class="card">
+      <h2>Column B1 — Intercepted Salaried Hours &amp; Column B2 — QBR Goodwill Memos</h2>
+      {{ render_items(b1_b2_items, ccy) }}
+    </section>
+"""
+    + _SHELL_FOOT
+)
+
+_ONBOARDING_TEMPLATE = _JINJA_ENV.from_string(
+    _SHELL_HEAD
+    + """    {% if state.diagnostics %}
+    <section class="banner-warn">
+      <strong>Active Ingestion Diagnostics</strong>
+      <ul>
+        {% for d in state.diagnostics %}
+        <li><strong>{{ d.code }}</strong> ({{ d.attachment_ref or '-' }}): {{ d.message }}</li>
+        {% endfor %}
+      </ul>
+      {% if is_admin %}
+      <button type="button" class="btn" data-action="dismiss-diagnostics-btn" data-tenant-id="{{ state.tenant_id }}">Dismiss Resolved Warnings</button>
+      {% endif %}
+    </section>
+    {% endif %}
+    <section class="card">
+      <div class="toolbar">
+        <h1>Screen B: Zero-SSH Onboarding &amp; GL002 Sign-Off ({{ state.tenant_id }})</h1>
+        <label for="wb-actor-input">SDM Actor:</label>
+        <input id="wb-actor-input" type="text" value="{{ actor_default }}" class="mono"{% if actor_readonly %} readonly{% endif %}>
+      </div>
+      <p class="muted">Calendar: {{ state.work_calendar_code }} · Timezone: {{ state.timezone_iana }} · Required Clearances: {{ required_clearances_label }}</p>
+      <table>
+        <thead><tr>
+          <th>Agreement</th><th>Archetype</th><th class="num">MRR</th>
+          <th class="num">Clauses</th><th>Status</th><th>Action</th>
+        </tr></thead>
+        <tbody>
+          {% for ag in state.agreements %}
+          <tr>
+            <td>{{ ag.external_agreement_ref }}</td>
+            <td>{{ ag.archetype }}</td>
+            <td class="num">{{ state.currency_code }} {{ ag.monthly_mrr }}</td>
+            <td class="num">{{ ag.clause_count }}</td>
+            <td><span class="badge {{ 'badge-ok' if ag.ruleset_status == 'SDM_SIGNED_OFF' else 'badge-warn' }}">{{ ag.ruleset_status }}</span></td>
+            <td>
+              {% if ag.ruleset_status != 'SDM_SIGNED_OFF' and is_admin %}
+              <button type="button" class="btn btn-primary" data-action="sign-off-agreement-btn" data-tenant-id="{{ state.tenant_id }}" data-agreement-id="{{ ag.agreement_id }}">Sign Off (Unlock GL002)</button>
+              {% elif ag.ruleset_status != 'SDM_SIGNED_OFF' %}
+              <span class="muted">Pending SDM_ADMIN Sign-Off</span>
+              {% else %}
+              <span class="muted">Signed by {{ ag.signed_off_by or '-' }}</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% if first_ag is not none %}
+    <section class="card">
+      <h2>Verify / Edit Agreement Commercial Terms &amp; Rate Card</h2>
+      <form data-action="agreement-terms-form" data-tenant-id="{{ state.tenant_id }}">
+        <div class="form-row"><label>Target Agreement</label>
+          <select name="agreement_id">
+            {% for ag in agreements_view %}
+            <option value="{{ ag.agreement_id }}" data-archetype="{{ ag.archetype }}" data-mrr="{{ ag.monthly_mrr }}" data-ehr-floor="{{ ag.target_ehr_floor }}" data-prepaid-cap="{{ ag.prepaid_hours_cap }}" data-rate-card="{{ ag.rc_json }}" data-rate-schedule="{{ ag.sched_json }}" data-realization-routing="{{ ag.routing_json }}" data-prepaid-cadence="{{ ag.prepaid_reset_cadence }}" data-b1-covered="{{ 'true' if ag.b1_value_covered_delivery else 'false' }}" data-b1-salaried-rate="{{ ag.b1_covered_salaried_rate }}">{{ ag.external_agreement_ref }} ({{ ag.archetype }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-row"><label>Archetype</label>
+          <select name="archetype">
+            {% for a in archetypes %}
+            <option value="{{ a }}"{% if a == first_ag.archetype %} selected{% endif %}>{{ a }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-row"><label>Prepaid Hours Cap</label><input type="text" name="prepaid_hours_cap" class="mono" value="{{ first_ag.prepaid_hours_cap }}"></div>
+        <div class="form-row"><label>Prepaid Reset Cadence</label>
+          <select name="prepaid_reset_cadence">
+            {% for c in cadences %}
+            <option value="{{ c }}"{% if c == first_ag.prepaid_reset_cadence %} selected{% endif %}>{{ c }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-row"><label>Monthly MRR</label><input type="text" name="monthly_mrr" class="mono" value="{{ first_ag.monthly_mrr }}"></div>
+        <div class="form-row"><label>Target EHR Floor</label><input type="text" name="target_ehr_floor" class="mono" value="{{ first_ag.target_ehr_floor }}"></div>
+        <div class="form-row"><label><input type="checkbox" name="b1_value_covered_delivery"{% if first_ag.b1_value_covered_delivery %} checked{% endif %}> Opt-in salaried delivery memo accounting on covered/prepaid delivery</label></div>
+        <div class="form-row"><label>B1 Covered Salaried Rate Override (optional)</label><input type="text" name="b1_covered_salaried_rate" class="mono" value="{{ first_ag.b1_covered_salaried_rate or '' }}"></div>
+        <div class="form-row"><label>Rate Card Matrix JSON</label><textarea name="rate_card_json" class="mono">{{ first_rc }}</textarea></div>
+        <div class="form-row"><label>Time-Windowed Rate Schedule JSON Array</label><textarea name="rate_schedule_json" class="mono">{{ first_sched }}</textarea></div>
+        <div class="form-row"><label>Realization Routing JSON</label><textarea name="realization_routing_json" class="mono">{{ first_routing }}</textarea></div>
+        {% if is_admin %}
+        <button type="submit" class="btn btn-primary">Save Verified Terms (Demotes Sign-Off on Change)</button>
+        {% endif %}
+      </form>
+    </section>
+    {% endif %}
+    <div class="grid-2">
+      <section class="card">
+        <h2>Upload Bilingual (.txt/.md) Contract Rider or Supersede Clauses</h2>
+        <form data-action="rider-upload-form" data-tenant-id="{{ state.tenant_id }}">
+          <div class="form-row"><label>Target Agreement</label>
+            <select name="agreement_id">
+              {% for ag in state.agreements %}
+              <option value="{{ ag.agreement_id }}">{{ ag.external_agreement_ref }} ({{ ag.archetype }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-row"><label>Rider Slug</label><input type="text" name="rider_slug" value="rider_01"></div>
+          <div class="form-row"><label>Local .txt/.md File (&lt;= 512 KiB)</label><input type="file" accept=".txt,.md"></div>
+          <div class="form-row"><label>Or Paste Rider Text</label><textarea name="raw_text"></textarea></div>
+          <div class="form-row"><label><input type="checkbox" name="override_matching_clause_codes"> Override base-MSA clauses with matching clause_code</label></div>
+          <div class="form-row"><label><input type="checkbox" name="clear_pdf_diagnostics" checked> Clear scanned-PDF warnings</label></div>
+          <input type="hidden" name="attachment_ref" value="">
+          {% if is_admin %}
+          <button type="submit" class="btn btn-primary">Ingest Rider JSON</button>
+          {% endif %}
+        </form>
+      </section>
+      <section class="card">
+        <h2>Declarative x_studio_* Field Mapper &amp; Runbook Seeder</h2>
+        <form data-action="studio-mapping-form" data-tenant-id="{{ state.tenant_id }}">
+          <div class="form-row"><label>StudioMappingSpec JSON</label><textarea name="mapping_json" class="mono">{{ default_mapping | pretty_json }}</textarea></div>
+          {% if is_admin %}
+          <button type="submit" class="btn">Save Studio Mapping</button>
+          {% endif %}
+        </form>
+        <form data-action="runbook-upload-form" data-tenant-id="{{ state.tenant_id }}">
+          <div class="form-row"><label>Runbooks JSON Array (&lt;= 512 KiB)</label><input type="file" accept=".json"><textarea name="runbooks_json" class="mono">[]</textarea></div>
+          {% if is_admin %}
+          <button type="submit" class="btn">Upsert Runbooks</button>
+          {% endif %}
+        </form>
+      </section>
+    </div>
+    <section class="card">
+      <h2>Declarative SOP Predicates (GL010 SAVEPOINT Rules)</h2>
+      <table>
+        <thead><tr>
+          <th>Rule Code</th><th>Scope</th><th>Status</th><th>Effect</th>
+          <th>Buckets</th><th>Remediation Hint</th><th>Action</th>
+        </tr></thead>
+        <tbody>
+          {% if state.sop_predicates %}
+          {% for sp in state.sop_predicates %}
+          <tr>
+            <td class="mono">{{ sp.sop_rule_code }}</td>
+            <td class="mono">{{ sp.agreement_id or 'TENANT-WIDE' }}</td>
+            <td><span class="badge {{ 'badge-ok' if sp.status == 'SDM_SIGNED_OFF' else ('badge-danger' if sp.status == 'REVOKED' else 'badge-warn') }}">{{ sp.status }}</span></td>
+            <td class="mono">{{ sp.effect }}</td>
+            <td class="mono">{{ sp.applies_to_buckets | join(', ') }}</td>
+            <td>{{ sp.remediation_hint }}</td>
+            <td>
+              {% if is_admin and sp.status == 'DRAFT' %}
+              <button type="button" class="btn btn-primary" data-action="approve-sop-predicate-btn" data-tenant-id="{{ state.tenant_id }}" data-predicate-id="{{ sp.predicate_id }}">Approve (Arm GL010)</button>
+              {% endif %}
+              {% if is_admin and sp.status != 'REVOKED' %}
+              <button type="button" class="btn" data-action="revoke-sop-predicate-btn" data-tenant-id="{{ state.tenant_id }}" data-predicate-id="{{ sp.predicate_id }}">Revoke</button>
+              {% elif sp.status == 'REVOKED' %}
+              <span class="muted">Revoked</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+          {% else %}
+          <tr><td colspan="7" class="muted">No declarative SOP predicates configured.</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+      <h3>Guided SOP Rule Builder</h3>
+      <form data-action="sop-preset-form" data-tenant-id="{{ state.tenant_id }}">
+        <div class="form-row"><label>Preset Template</label>
+          <select name="preset_kind" data-action="sop-preset-select">
+            <option value="routine_scope">Forbid Billable Variation on Routine In-Scope Maintenance</option>
+            <option value="maintenance_window">Forbid Billable Variation Within 24h After Maintenance Window</option>
+            <option value="vendor_fault">Require Covered/Goodwill When Vendor Fault Unconfirmed</option>
+            <option value="cap_hours">Cap Per-Ticket Debit Hours</option>
+          </select>
+        </div>
+        <div class="form-row"><label>Rule Code</label><input type="text" name="sop_rule_code" class="mono" value="SOP-SCOPE-ROUTINE"></div>
+        <div class="form-row"><label>Target Field / Parameter Value</label><input type="text" name="preset_param" class="mono" value="in_scope_routine"></div>
+        <button type="button" class="btn" data-action="apply-sop-preset-btn">Populate JSON Editor from Preset</button>
+      </form>
+      <form data-action="sop-predicate-form" data-tenant-id="{{ state.tenant_id }}">
+        <div class="form-row"><label>Upsert Draft SOP Predicate JSON</label><textarea name="sop_predicate_json" class="mono">{{ default_sop_json }}</textarea></div>
+        {% if is_admin %}
+        <button type="submit" class="btn">Upsert Draft SOP Predicate</button>
+        {% endif %}
+      </form>
+    </section>
+    <section class="card">
+      <h2>Active Contract Clauses (Check rows to supersede on next Rider submission)</h2>
+      <table>
+        <thead><tr><th>Supersede</th><th>Code</th><th>Category</th><th>Sanitized Text</th></tr></thead>
+        <tbody>
+          {% if state.clauses %}
+          {% for cl in state.clauses %}
+          <tr>
+            <td><input type="checkbox" class="supersede-clause-box" value="{{ cl.entity_uid }}"></td>
+            <td>{{ cl.clause_code }}</td>
+            <td>{{ cl.clause_category }} ({{ cl.language }})</td>
+            <td>{{ cl.sanitized_text }}</td>
+          </tr>
+          {% endfor %}
+          {% else %}
+          <tr><td colspan="4" class="muted">No active clauses extracted yet.</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </section>
+"""
+    + _SHELL_FOOT
+)
+
+_TRIAGE_TEMPLATE = _JINJA_ENV.from_string(
+    _SHELL_HEAD
+    + """    {% if state.spike_status.sla_review_paused_spike %}
+    <section class="banner-danger">
+      <strong>&gt;2-Sigma Ticket Volume Spike — SLA Review Paused</strong>
+      <div>Local Date {{ state.spike_status.anchor_local_date }} ({{ state.spike_status.timezone_iana }}): {{ state.spike_status.today_ticket_count }} tickets vs threshold {{ state.spike_status.spike_threshold_count }} (mean {{ spike_mean }}, stddev {{ spike_stddev }}).</div>
+    </section>
+    {% endif %}
+    {% for ur in state.undoable_rules %}
+    <div class="banner-warn toolbar">
+      <strong>Active Rule: {{ ur.rule_slug }}</strong>
+      ({{ ur.target_bucket }} · {{ ur.active_batch_count }} batches · {{ ur.pending_outbox_count }} pending notes)
+      {% if ur.min_seconds_until_dispatch is not none %}
+      <span class="badge badge-warn" data-countdown-seconds="{{ ur.min_seconds_until_dispatch }}">{{ ur.min_seconds_until_dispatch }}s grace remaining</span>
+      {% else %}
+      <span class="badge">Post-grace (retraction note on undo)</span>
+      {% endif %}
+      <span class="badge">60s Outbox Cancel Grace · Post-Dispatch Retraction &amp; Ledger Reversal</span>
+      {% if is_admin %}
+      <button type="button" class="btn btn-danger" data-action="undo-rule-btn" data-tenant-id="{{ state.tenant_id }}" data-rule-slug="{{ ur.rule_slug }}" data-rule-uid="{{ ur.rule_entity_uid }}">[60-Second Undo Last Rule]</button>
+      {% endif %}
+    </div>
+    {% endfor %}
+    <section class="card">
+      <div class="toolbar">
+        <h1>Screen C: Daily Batch Triage &amp; Auto-Discovery ({{ state.tenant_id }})</h1>
+        <input id="wb-actor-input" type="text" value="{{ actor_default }}" class="mono"{% if actor_readonly %} readonly{% endif %}>
+        {% if is_admin %}
+        <button type="button" class="btn btn-primary" data-action="batch-approve-btn" data-tenant-id="{{ state.tenant_id }}">Batch Approve Selected</button>
+        <button type="button" class="btn" data-action="batch-reject-btn" data-tenant-id="{{ state.tenant_id }}">Batch Reject Selected</button>
+        <button type="button" class="btn" data-action="run-discovery-btn" data-tenant-id="{{ state.tenant_id }}">Mine Company Brain Rules</button>
+        <button type="button" class="btn" data-action="drain-outbox-btn" data-tenant-id="{{ state.tenant_id }}">Drain Outbox ({{ state.pending_outbox_total }} pending)</button>
+        {% endif %}
+      </div>
+      <table>
+        <thead><tr>
+          <th><input type="checkbox" data-action="select-all-triage"></th>
+          <th>Kind</th><th>Escaped Evidence &amp; Proposal</th><th>Status</th><th>Action</th>
+        </tr></thead>
+        <tbody>
+          {% if triage_rows %}
+          {% for row in triage_rows %}
+          <tr>
+            <td><input type="checkbox" class="triage-select-box" value="{{ row.triage_id }}"></td>
+            <td><span class="badge">{{ row.queue_kind }}</span></td>
+            <td><strong>{{ row.label }}</strong><div class="mono muted">{{ row.payload_json }}</div></td>
+            <td>{{ row.status }}</td>
+            <td>
+              {% if is_admin %}
+              <button type="button" class="btn btn-primary" data-action="single-approve-btn" data-tenant-id="{{ state.tenant_id }}" data-triage-id="{{ row.triage_id }}">Approve</button>
+              <button type="button" class="btn" data-action="single-reject-btn" data-tenant-id="{{ state.tenant_id }}" data-triage-id="{{ row.triage_id }}">Reject</button>
+              {% else %}
+              <span class="muted">Read-Only</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+          {% else %}
+          <tr><td colspan="5" class="muted">No open triage items.</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </section>
+"""
+    + _SHELL_FOOT
+)
 
 
 def render_login_page(*, next_path: str = "/workbench") -> str:
-    """Render air-gapped internal token login screen."""
-    safe_next = _safe_next_path(next_path)
-    body = (
-        '<section class="card login-box">\n'
-        "  <h1>Internal SDM Authentication</h1>\n"
-        '  <p class="muted">Enter the appliance internal RPC token to establish an '
-        "HttpOnly SameSite=Strict session cookie (zero URL query tokens).</p>\n"
-        f'  <form data-action="login-form" data-next-path="{_esc(safe_next)}">\n'
-        '    <div class="form-row">\n'
-        '      <label for="wb-token-input">X-Graphlode-Internal-Token</label>\n'
-        '      <input id="wb-token-input" name="token" type="password" '
-        'autocomplete="current-password" required>\n'
-        "    </div>\n"
-        '    <button type="submit" class="btn btn-primary">Authenticate Session</button>\n'
-        "  </form>\n"
-        "</section>"
+    """Render air-gapped operator / internal token login screen."""
+    return str(
+        _LOGIN_TEMPLATE.render(
+            title="Authenticate",
+            tenant_id=None,
+            active_tab="directory",
+            auth_required=False,
+            operator_actor=None,
+            operator_role="SDM_ADMIN",
+            safe_next=_safe_next_path(next_path),
+        )
     )
-    return _render_shell(title="Authenticate", body_html=body, auth_required=False)
 
 
 def render_directory_page(
     directory: TenantDirectoryResponse,
     *,
     auth_required: bool = False,
+    operator_actor: str | None = None,
+    operator_role: str = "SDM_ADMIN",
 ) -> str:
     """Render single-round-trip Tenant Directory & live operational badge counts."""
-    rows: list[str] = []
-    for item in directory.tenants:
-        tid_url = quote(item.tenant_id, safe="")
-        uns_cls = "badge-warn" if item.unsigned_agreements_count > 0 else "badge-ok"
-        diag_cls = "badge-danger" if item.active_diagnostics_count > 0 else "badge-ok"
-        rows.append(
-            "<tr>"
-            f'<td class="mono">{_esc(item.tenant_id)}</td>'
-            f"<td>{_esc(item.external_system)} / {_esc(item.external_tenant_ref)}</td>"
-            f"<td>{_esc(item.currency_code)} · {_esc(item.timezone_iana)}</td>"
-            f'<td class="num"><span class="badge {uns_cls}">'
-            f"{_esc(item.unsigned_agreements_count)}</span></td>"
-            f'<td class="num"><span class="badge">{_esc(item.open_triage_count)}</span></td>'
-            f'<td class="num"><span class="badge">{_esc(item.pending_outbox_count)}</span></td>'
-            f'<td class="num"><span class="badge {diag_cls}">'
-            f"{_esc(item.active_diagnostics_count)}</span></td>"
-            "<td>"
-            f'<a class="btn" href="/workbench/tenants/{tid_url}/scorecard">Scorecard</a> '
-            f'<a class="btn" href="/workbench/tenants/{tid_url}/onboarding">Onboarding</a> '
-            f'<a class="btn btn-primary" href="/workbench/tenants/{tid_url}/triage">Triage</a>'
-            "</td>"
-            "</tr>"
+    return str(
+        _DIRECTORY_TEMPLATE.render(
+            title="Tenant Directory",
+            tenant_id=None,
+            active_tab="directory",
+            auth_required=auth_required,
+            operator_actor=operator_actor,
+            operator_role=operator_role,
+            directory=directory,
         )
-    tbody = "".join(rows) or (
-        '<tr><td colspan="8" class="muted">No tenants ingested yet.</td></tr>'
-    )
-    body = (
-        '<section class="card">\n'
-        "  <h1>Tenant Directory</h1>\n"
-        '  <p class="muted">Isolated per-tenant PostgreSQL RLS + Apache AGE workbenches.</p>\n'
-        "  <table>\n"
-        "    <thead><tr>"
-        "<th>Tenant</th><th>Source</th><th>Locale</th>"
-        '<th class="num">Unsigned (GL002)</th><th class="num">Open Triage</th>'
-        '<th class="num">Pending Outbox</th><th class="num">Diagnostics</th>'
-        "<th>Screens</th>"
-        "</tr></thead>\n"
-        f"    <tbody>{tbody}</tbody>\n"
-        "  </table>\n"
-        "</section>"
-    )
-    return _render_shell(
-        title="Tenant Directory",
-        body_html=body,
-        active_tab="directory",
-        auth_required=auth_required,
-    )
-
-
-def _render_scorecard_items(items: list[ScorecardLineItem], ccy: str) -> str:
-    if not items:
-        return '<p class="muted">No non-zero settled items in this period.</p>'
-    rows = [
-        "<tr>"
-        f'<td class="mono">{_esc(it.external_event_ref)}</td>'
-        f"<td>{_esc(it.external_agreement_ref)} ({_esc(it.priority_level)})</td>"
-        f"<td>{_esc(it.service_timestamp.isoformat())}</td>"
-        f'<td class="num">{_esc(it.net_hours)}h</td>'
-        f'<td class="num">{_esc(ccy)} {_esc(it.net_economic_value)}</td>'
-        f"<td><strong>{_esc(it.provenance_ref_label or it.provenance_entity_type or '-')}</strong>"
-        f'<div class="muted">{_esc(it.provenance_excerpt)}</div></td>'
-        "</tr>"
-        for it in items
-    ]
-    return (
-        "<table><thead><tr>"
-        "<th>Event</th><th>Agreement</th><th>Service Timestamp</th>"
-        '<th class="num">Net Hours</th><th class="num">Net Value</th><th>Provenance</th>'
-        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
 
 
@@ -199,122 +579,39 @@ def render_scorecard_page(
     scorecard: DualColumnScorecardResponse,
     *,
     auth_required: bool = False,
+    operator_actor: str | None = None,
+    operator_role: str = "SDM_ADMIN",
 ) -> str:
     """Render Screen A: Dual-Column Executive ROI & QBR Scorecard."""
-    ccy = scorecard.currency_code
-    tid_url = quote(scorecard.tenant_id, safe="")
     p_start = quote(scorecard.period_start.isoformat(), safe="")
     p_end = quote(scorecard.period_end.isoformat(), safe="")
     fee_q = quote(str(scorecard.monthly_charter_fee), safe="")
-    qs = f"?period_start={p_start}&amp;period_end={p_end}&amp;monthly_charter_fee={fee_q}"
-
+    qs = f"?period_start={p_start}&period_end={p_end}&monthly_charter_fee={fee_q}"
     pure_mult = (
-        f"{_esc(scorecard.pure_cash_fee_multiple)}x"
+        f"{scorecard.pure_cash_fee_multiple}x"
         if scorecard.pure_cash_fee_multiple is not None
         else "N/A"
     )
     guar_mult = (
-        f"{_esc(scorecard.auditable_3x_guarantee_multiple)}x"
+        f"{scorecard.auditable_3x_guarantee_multiple}x"
         if scorecard.auditable_3x_guarantee_multiple is not None
         else "N/A"
     )
-    chain_cls = "badge-ok" if scorecard.chain_proof.valid else "badge-danger"
-    chain_lbl = "VERIFIED" if scorecard.chain_proof.valid else "BROKEN"
-
-    agr_rows = []
-    for ag in scorecard.agreements:
-        ehr_txt = f"{_esc(ccy)} {_esc(ag.actual_ehr)}/hr" if ag.actual_ehr is not None else "N/A"
-        floor_badge = (
-            '<span class="badge badge-danger">BELOW FLOOR</span>'
-            if ag.below_target_ehr_floor
-            else '<span class="badge badge-ok">OK</span>'
+    return str(
+        _SCORECARD_TEMPLATE.render(
+            title=f"Scorecard {scorecard.tenant_id}",
+            tenant_id=scorecard.tenant_id,
+            active_tab="scorecard",
+            auth_required=auth_required,
+            operator_actor=operator_actor,
+            operator_role=operator_role,
+            scorecard=scorecard,
+            ccy=scorecard.currency_code,
+            qs=qs,
+            pure_mult=pure_mult,
+            guar_mult=guar_mult,
+            b1_b2_items=scorecard.column_b1_items + scorecard.column_b2_items,
         )
-        agr_rows.append(
-            "<tr>"
-            f"<td>{_esc(ag.external_agreement_ref)} ({_esc(ag.archetype)})</td>"
-            f"<td>{_esc(ag.ruleset_status)}</td>"
-            f'<td class="num">{_esc(ccy)} {_esc(ag.prorated_mrr)}</td>'
-            f'<td class="num">{_esc(ag.absorbed_hours)}h</td>'
-            f'<td class="num">{ehr_txt} {floor_badge}</td>'
-            f'<td class="num">{_esc(ag.net_prepaid_burndown_hours)} / '
-            f"{_esc(ag.prepaid_hours_cap)}h</td>"
-            f'<td class="num">{_esc(ccy)} {_esc(ag.variation_hard_cash_value)}</td>'
-            "</tr>"
-        )
-    agr_tbody = "".join(agr_rows) or (
-        '<tr><td colspan="7" class="muted">No agreements found.</td></tr>'
-    )
-
-    body = (
-        '<section class="card">\n'
-        '  <div class="toolbar">\n'
-        "    <h1>Screen A: Dual-Column Executive ROI Scorecard "
-        f"({_esc(scorecard.tenant_id)})</h1>\n"
-        f'    <a class="btn no-print" '
-        f'href="/rpc/v1/workbench/tenants/{tid_url}/qbr_pack.html{qs}">'
-        "Download Printable QBR HTML</a>\n"
-        f'    <a class="btn no-print" '
-        f'href="/rpc/v1/workbench/tenants/{tid_url}/qbr_pack.json{qs}">'
-        "Download SHA-256 QBR JSON</a>\n"
-        "  </div>\n"
-        f'  <p class="muted">Window: {_esc(scorecard.period_start.isoformat())} to '
-        f"{_esc(scorecard.period_end.isoformat())} ({_esc(scorecard.window_days)} days, "
-        f"{_esc(scorecard.timezone_iana)}) · Prorated Charter Fee: {_esc(ccy)} "
-        f"{_esc(scorecard.prorated_charter_fee)} · Hash Chain: "
-        f'<span class="badge {chain_cls}">{chain_lbl} '
-        f"({_esc(scorecard.chain_proof.checked_rows)} rows)</span></p>\n"
-        "</section>\n"
-        '<div class="grid-2">\n'
-        '  <section class="card card-cash">\n'
-        '    <div class="metric-label">Column A — Hard External Cash Recovery</div>\n'
-        f'    <div class="metric-value">{_esc(ccy)} '
-        f"{_esc(scorecard.column_a_hard_external_cash)}</div>\n"
-        f'    <div class="muted">{_esc(scorecard.column_a_hard_cash_hours)}h billable '
-        f"variations · Pure Cash Multiple: {pure_mult}</div>\n"
-        "  </section>\n"
-        '  <section class="card card-ops">\n'
-        '    <div class="metric-label">'
-        "Column B — Non-Cash Operational &amp; Retention Value</div>\n"
-        f'    <div class="metric-value">{_esc(ccy)} '
-        f"{_esc(scorecard.column_b_total_non_cash_value)}</div>\n"
-        f'    <div class="muted">B1 Salaried Payroll Intercepted: {_esc(ccy)} '
-        f"{_esc(scorecard.column_b1_intercepted_salaried_value)} "
-        f"({_esc(scorecard.column_b1_intercepted_salaried_hours)}h) · "
-        f"B2 Paper QBR Goodwill: {_esc(ccy)} {_esc(scorecard.column_b2_qbr_goodwill_value)} "
-        f"({_esc(scorecard.column_b2_qbr_goodwill_hours)}h, excluded from 3x guarantee)</div>\n"
-        "  </section>\n"
-        "</div>\n"
-        '<section class="card">\n'
-        '  <div class="metric-label">Auditable 3x Charter Guarantee (Column A + Column B1 Only; '
-        "0.00 Paper Goodwill)</div>\n"
-        f'  <div class="metric-value">{_esc(ccy)} '
-        f"{_esc(scorecard.auditable_3x_guarantee_value)} ({guar_mult})</div>\n"
-        f'  <div class="muted">Covered AYCE Delivery: {_esc(scorecard.covered_ayce_net_hours)}h · '
-        f"Period Prepaid Burndown: {_esc(scorecard.prepaid_burndown_net_hours)}h</div>\n"
-        "</section>\n"
-        '<section class="card">\n'
-        "  <h2>Agreement Effective Hourly Rate (EHR) &amp; Prepaid Block Health</h2>\n"
-        "  <table><thead><tr>"
-        '<th>Agreement</th><th>GL002 Status</th><th class="num">Prorated MRR</th>'
-        '<th class="num">Absorbed Hours</th><th class="num">Actual EHR</th>'
-        '<th class="num">Cumulative Prepaid</th><th class="num">Hard Cash</th>'
-        f"</tr></thead><tbody>{agr_tbody}</tbody></table>\n"
-        "</section>\n"
-        '<section class="card">\n'
-        "  <h2>Column A — Hard External Cash Line Items</h2>\n"
-        f"  {_render_scorecard_items(scorecard.column_a_items, ccy)}\n"
-        "</section>\n"
-        '<section class="card">\n'
-        "  <h2>Column B1 — Intercepted Salaried Hours &amp; Column B2 — QBR Goodwill Memos</h2>\n"
-        f"  {_render_scorecard_items(scorecard.column_b1_items + scorecard.column_b2_items, ccy)}\n"
-        "</section>"
-    )
-    return _render_shell(
-        title=f"Scorecard {scorecard.tenant_id}",
-        body_html=body,
-        tenant_id=scorecard.tenant_id,
-        active_tab="scorecard",
-        auth_required=auth_required,
     )
 
 
@@ -322,150 +619,52 @@ def render_onboarding_page(
     state: OnboardingStateResponse,
     *,
     auth_required: bool = False,
+    operator_actor: str | None = None,
+    operator_role: str = "SDM_ADMIN",
 ) -> str:
     """Render Screen B: Zero-SSH Onboarding, Clause Override, Studio Mapper & GL002 Sign-Off."""
-    tid_esc = _esc(state.tenant_id)
-    diag_html = ""
-    if state.diagnostics:
-        d_items = "".join(
-            f"<li><strong>{_esc(d.code)}</strong> ({_esc(d.attachment_ref or '-')}): "
-            f"{_esc(d.message)}</li>"
-            for d in state.diagnostics
-        )
-        diag_html = (
-            '<section class="banner-warn">\n'
-            "  <strong>Active Ingestion Diagnostics</strong>\n"
-            f"  <ul>{d_items}</ul>\n"
-            '  <button type="button" class="btn" data-action="dismiss-diagnostics-btn" '
-            f'data-tenant-id="{tid_esc}">Dismiss Resolved Warnings</button>\n'
-            "</section>\n"
-        )
-
-    agr_rows = []
-    agr_opts = []
-    terms_opts = []
-    for ag in state.agreements:
-        ag_id_esc = _esc(ag.agreement_id)
-        rc_json_str = json.dumps(
-            {k: f"{v:.2f}" for k, v in sorted(ag.rate_card_matrix.items())},
-            sort_keys=True,
-        )
-        sched_json_str = json.dumps(ag.rate_schedule, sort_keys=True)
-        routing_json_str = json.dumps(ag.realization_routing, sort_keys=True)
-        agr_opts.append(
-            f'<option value="{ag_id_esc}">{_esc(ag.external_agreement_ref)} '
-            f"({_esc(ag.archetype)})</option>"
-        )
-        terms_opts.append(
-            f'<option value="{ag_id_esc}" '
-            f'data-archetype="{_esc(ag.archetype)}" '
-            f'data-mrr="{_esc(ag.monthly_mrr)}" '
-            f'data-ehr-floor="{_esc(ag.target_ehr_floor)}" '
-            f'data-prepaid-cap="{_esc(ag.prepaid_hours_cap)}" '
-            f'data-rate-card="{_esc(rc_json_str)}" '
-            f'data-rate-schedule="{_esc(sched_json_str)}" '
-            f'data-realization-routing="{_esc(routing_json_str)}" '
-            f'data-prepaid-cadence="{_esc(ag.prepaid_reset_cadence)}" '
-            f'data-b1-covered="{"true" if ag.b1_value_covered_delivery else "false"}" '
-            f'data-b1-salaried-rate="{_esc(ag.b1_covered_salaried_rate or "")}">'
-            f"{_esc(ag.external_agreement_ref)} ({_esc(ag.archetype)})</option>"
-        )
-        status_badge = (
-            '<span class="badge badge-ok">SDM_SIGNED_OFF</span>'
-            if ag.ruleset_status == "SDM_SIGNED_OFF"
-            else '<span class="badge badge-warn">DRAFT_UNVERIFIED</span>'
-        )
-        btn_html = (
-            f'<button type="button" class="btn btn-primary" '
-            f'data-action="sign-off-agreement-btn" data-tenant-id="{tid_esc}" '
-            f'data-agreement-id="{ag_id_esc}">Sign Off (Unlock GL002)</button>'
-            if ag.ruleset_status != "SDM_SIGNED_OFF"
-            else f'<span class="muted">Signed by {_esc(ag.signed_off_by or "-")}</span>'
-        )
-        agr_rows.append(
-            "<tr>"
-            f"<td>{_esc(ag.external_agreement_ref)}</td>"
-            f"<td>{_esc(ag.archetype)}</td>"
-            f'<td class="num">{_esc(state.currency_code)} {_esc(ag.monthly_mrr)}</td>'
-            f'<td class="num">{_esc(ag.clause_count)}</td>'
-            f"<td>{status_badge}</td>"
-            f"<td>{btn_html}</td>"
-            "</tr>"
-        )
-
-    terms_card_html = ""
-    if state.agreements:
-        first_ag = state.agreements[0]
-        first_rc = json.dumps(
+    agreements_view = [
+        {
+            "agreement_id": ag.agreement_id,
+            "external_agreement_ref": ag.external_agreement_ref,
+            "archetype": ag.archetype,
+            "monthly_mrr": ag.monthly_mrr,
+            "target_ehr_floor": ag.target_ehr_floor,
+            "prepaid_hours_cap": ag.prepaid_hours_cap,
+            "prepaid_reset_cadence": ag.prepaid_reset_cadence,
+            "b1_value_covered_delivery": ag.b1_value_covered_delivery,
+            "b1_covered_salaried_rate": (
+                str(ag.b1_covered_salaried_rate) if ag.b1_covered_salaried_rate is not None else ""
+            ),
+            "rc_json": json.dumps(
+                {k: f"{v:.2f}" for k, v in sorted(ag.rate_card_matrix.items())},
+                sort_keys=True,
+            ),
+            "sched_json": json.dumps(ag.rate_schedule, sort_keys=True),
+            "routing_json": json.dumps(ag.realization_routing, sort_keys=True),
+        }
+        for ag in state.agreements
+    ]
+    first_ag = state.agreements[0] if state.agreements else None
+    first_rc = (
+        json.dumps(
             {k: f"{v:.2f}" for k, v in sorted(first_ag.rate_card_matrix.items())},
             indent=2,
             sort_keys=True,
         )
-        first_sched = json.dumps(first_ag.rate_schedule, indent=2, sort_keys=True)
-        first_routing = json.dumps(first_ag.realization_routing, indent=2, sort_keys=True)
-        arch_options = "".join(
-            f'<option value="{a}"{" selected" if a == first_ag.archetype else ""}>{a}</option>'
-            for a in ("AYCE", "PREPAID_BLOCK", "RETAINER", "TM")
-        )
-        cadence_options = "".join(
-            f'<option value="{c}"{" selected" if c == first_ag.prepaid_reset_cadence else ""}>'
-            f"{c}</option>"
-            for c in ("MONTHLY", "AGREEMENT_TERM")
-        )
-        b1_checked = " checked" if first_ag.b1_value_covered_delivery else ""
-        terms_card_html = (
-            '<section class="card">\n'
-            "  <h2>Verify / Edit Agreement Commercial Terms &amp; Rate Card</h2>\n"
-            f'  <form data-action="agreement-terms-form" data-tenant-id="{tid_esc}">\n'
-            '    <div class="form-row"><label>Target Agreement</label>'
-            f'<select name="agreement_id">{"".join(terms_opts)}</select></div>\n'
-            '    <div class="form-row"><label>Archetype</label>'
-            f'<select name="archetype">{arch_options}</select></div>\n'
-            '    <div class="form-row"><label>Prepaid Hours Cap</label>'
-            f'<input type="text" name="prepaid_hours_cap" class="mono" '
-            f'value="{_esc(first_ag.prepaid_hours_cap)}"></div>\n'
-            '    <div class="form-row"><label>Prepaid Reset Cadence</label>'
-            f'<select name="prepaid_reset_cadence">{cadence_options}</select></div>\n'
-            '    <div class="form-row"><label>Monthly MRR</label>'
-            f'<input type="text" name="monthly_mrr" class="mono" '
-            f'value="{_esc(first_ag.monthly_mrr)}"></div>\n'
-            '    <div class="form-row"><label>Target EHR Floor</label>'
-            f'<input type="text" name="target_ehr_floor" class="mono" '
-            f'value="{_esc(first_ag.target_ehr_floor)}"></div>\n'
-            '    <div class="form-row"><label><input type="checkbox" '
-            f'name="b1_value_covered_delivery"{b1_checked}> '
-            "Opt-in Column B1 salaried accounting on covered/prepaid delivery</label></div>\n"
-            '    <div class="form-row"><label>B1 Covered Salaried Rate Override (optional)</label>'
-            f'<input type="text" name="b1_covered_salaried_rate" class="mono" '
-            f'value="{_esc(first_ag.b1_covered_salaried_rate or "")}"></div>\n'
-            '    <div class="form-row"><label>Rate Card Matrix JSON</label>'
-            f'<textarea name="rate_card_json" class="mono">{_esc(first_rc)}</textarea></div>\n'
-            '    <div class="form-row"><label>Time-Windowed Rate Schedule JSON Array</label>'
-            f'<textarea name="rate_schedule_json" class="mono">'
-            f"{_esc(first_sched)}</textarea></div>\n"
-            '    <div class="form-row"><label>Realization Routing JSON</label>'
-            f'<textarea name="realization_routing_json" class="mono">'
-            f"{_esc(first_routing)}</textarea></div>\n"
-            '    <button type="submit" class="btn btn-primary">'
-            "Save Verified Terms (Demotes Sign-Off on Change)</button>\n"
-            "  </form>\n"
-            "</section>\n"
-        )
-
-    clause_rows = (
-        "".join(
-            "<tr>"
-            f'<td><input type="checkbox" class="supersede-clause-box" '
-            f'value="{_esc(cl.entity_uid)}"></td>'
-            f"<td>{_esc(cl.clause_code)}</td>"
-            f"<td>{_esc(cl.clause_category)} ({_esc(cl.language)})</td>"
-            f"<td>{_esc(cl.sanitized_text)}</td>"
-            "</tr>"
-            for cl in state.clauses
-        )
-        or '<tr><td colspan="4" class="muted">No active clauses extracted yet.</td></tr>'
+        if first_ag is not None
+        else "{}"
     )
-
+    first_sched = (
+        json.dumps(first_ag.rate_schedule, indent=2, sort_keys=True)
+        if first_ag is not None
+        else "[]"
+    )
+    first_routing = (
+        json.dumps(first_ag.realization_routing, indent=2, sort_keys=True)
+        if first_ag is not None
+        else "{}"
+    )
     default_mapping = (
         state.studio_mappings[0].model_dump(mode="json")
         if state.studio_mappings
@@ -476,148 +675,30 @@ def render_onboarding_page(
             "defaults": {},
         }
     )
-
-    body = (
-        f"{diag_html}"
-        '<section class="card">\n'
-        '  <div class="toolbar">\n'
-        f"    <h1>Screen B: Zero-SSH Onboarding &amp; GL002 Sign-Off ({tid_esc})</h1>\n"
-        '    <label for="wb-actor-input">SDM Actor:</label>\n'
-        '    <input id="wb-actor-input" type="text" value="sdm@msp" class="mono">\n'
-        "  </div>\n"
-        f'  <p class="muted">Calendar: {_esc(state.work_calendar_code)} · '
-        f"Timezone: {_esc(state.timezone_iana)} · Required Clearances: "
-        f"{_esc(', '.join(state.required_clearances) or 'None')}</p>\n"
-        "  <table><thead><tr>"
-        '<th>Agreement</th><th>Archetype</th><th class="num">MRR</th>'
-        '<th class="num">Clauses</th><th>Status</th><th>Action</th>'
-        f"</tr></thead><tbody>{''.join(agr_rows)}</tbody></table>\n"
-        "</section>\n"
-        f"{terms_card_html}"
-        '<div class="grid-2">\n'
-        '  <section class="card">\n'
-        "    <h2>Upload Bilingual (.txt/.md) Contract Rider or Supersede Clauses</h2>\n"
-        f'    <form data-action="rider-upload-form" data-tenant-id="{tid_esc}">\n'
-        '      <div class="form-row"><label>Target Agreement</label>'
-        f'<select name="agreement_id">{"".join(agr_opts)}</select></div>\n'
-        '      <div class="form-row"><label>Rider Slug</label>'
-        '<input type="text" name="rider_slug" value="rider_01"></div>\n'
-        '      <div class="form-row"><label>Local .txt/.md File (&lt;= 512 KiB)</label>'
-        '<input type="file" accept=".txt,.md"></div>\n'
-        '      <div class="form-row"><label>Or Paste Rider Text</label>'
-        '<textarea name="raw_text"></textarea></div>\n'
-        '      <div class="form-row"><label><input type="checkbox" '
-        'name="override_matching_clause_codes"> Override base-MSA clauses with matching '
-        "clause_code</label></div>\n"
-        '      <div class="form-row"><label><input type="checkbox" '
-        'name="clear_pdf_diagnostics" checked> Clear scanned-PDF warnings</label></div>\n'
-        '      <input type="hidden" name="attachment_ref" value="">\n'
-        '      <button type="submit" class="btn btn-primary">Ingest Rider JSON</button>\n'
-        "    </form>\n"
-        "  </section>\n"
-        '  <section class="card">\n'
-        "    <h2>Declarative x_studio_* Field Mapper &amp; Runbook Seeder</h2>\n"
-        f'    <form data-action="studio-mapping-form" data-tenant-id="{tid_esc}">\n'
-        '      <div class="form-row"><label>StudioMappingSpec JSON</label>'
-        f'<textarea name="mapping_json" class="mono">'
-        f"{_esc(json.dumps(default_mapping, indent=2))}</textarea></div>\n"
-        '      <button type="submit" class="btn">Save Studio Mapping</button>\n'
-        "    </form>\n"
-        f'    <form data-action="runbook-upload-form" data-tenant-id="{tid_esc}">\n'
-        '      <div class="form-row"><label>Runbooks JSON Array (&lt;= 512 KiB)</label>'
-        '<input type="file" accept=".json"><textarea name="runbooks_json" class="mono">'
-        "[]</textarea></div>\n"
-        '      <button type="submit" class="btn">Upsert Runbooks</button>\n'
-        "    </form>\n"
-        "  </section>\n"
-        "</div>\n"
-        '<section class="card">\n'
-        "  <h2>Declarative SOP Predicates (GL010 SAVEPOINT Rules)</h2>\n"
-        "  <table><thead><tr>"
-        "<th>Rule Code</th><th>Scope</th><th>Status</th><th>Effect</th>"
-        "<th>Buckets</th><th>Remediation Hint</th><th>Action</th>"
-        "</tr></thead><tbody>"
-        + (
-            "".join(
-                "<tr>"
-                f'<td class="mono">{_esc(sp.sop_rule_code)}</td>'
-                f'<td class="mono">{_esc(sp.agreement_id or "TENANT-WIDE")}</td>'
-                f'<td><span class="badge '
-                + (
-                    "badge-ok"
-                    if sp.status == "SDM_SIGNED_OFF"
-                    else ("badge-danger" if sp.status == "REVOKED" else "badge-warn")
-                )
-                + f'">{_esc(sp.status)}</span></td>'
-                f'<td class="mono">{_esc(sp.effect)}</td>'
-                f'<td class="mono">{_esc(", ".join(sp.applies_to_buckets))}</td>'
-                f"<td>{_esc(sp.remediation_hint)}</td>"
-                "<td>"
-                + (
-                    f'<button type="button" class="btn btn-primary" '
-                    f'data-action="approve-sop-predicate-btn" data-tenant-id="{tid_esc}" '
-                    f'data-predicate-id="{_esc(sp.predicate_id)}">Approve (Arm GL010)</button> '
-                    if sp.status == "DRAFT"
-                    else ""
-                )
-                + (
-                    f'<button type="button" class="btn" '
-                    f'data-action="revoke-sop-predicate-btn" data-tenant-id="{tid_esc}" '
-                    f'data-predicate-id="{_esc(sp.predicate_id)}">Revoke</button>'
-                    if sp.status != "REVOKED"
-                    else '<span class="muted">Revoked</span>'
-                )
-                + "</td></tr>"
-                for sp in state.sop_predicates
-            )
-            or (
-                '<tr><td colspan="7" class="muted">'
-                "No declarative SOP predicates configured.</td></tr>"
-            )
+    is_admin = operator_role == "SDM_ADMIN"
+    return str(
+        _ONBOARDING_TEMPLATE.render(
+            title=f"Onboarding {state.tenant_id}",
+            tenant_id=state.tenant_id,
+            active_tab="onboarding",
+            auth_required=auth_required,
+            operator_actor=operator_actor,
+            operator_role=operator_role,
+            is_admin=is_admin,
+            actor_default=operator_actor or "sdm@msp",
+            actor_readonly=bool(operator_actor),
+            state=state,
+            required_clearances_label=", ".join(state.required_clearances) or "None",
+            agreements_view=agreements_view,
+            first_ag=first_ag,
+            first_rc=first_rc,
+            first_sched=first_sched,
+            first_routing=first_routing,
+            archetypes=("AYCE", "PREPAID_BLOCK", "RETAINER", "TM"),
+            cadences=("MONTHLY", "AGREEMENT_TERM"),
+            default_mapping=default_mapping,
+            default_sop_json=_DEFAULT_SOP_DRAFT_JSON,
         )
-        + "</tbody></table>\n"
-        f'  <form data-action="sop-predicate-form" data-tenant-id="{tid_esc}">\n'
-        '    <div class="form-row"><label>Upsert Draft SOP Predicate JSON</label>'
-        '<textarea name="sop_predicate_json" class="mono">'
-        + _esc(
-            json.dumps(
-                {
-                    "sop_rule_code": "SOP-SCOPE-ROUTINE",
-                    "source_doc_sha256": "0" * 64,
-                    "applies_to_buckets": ["VARIATION_DRAFT_OR_APPROVED"],
-                    "condition_ast": {
-                        "op": "field_eq",
-                        "source": "custom_fields",
-                        "key": "work_scope",
-                        "value": "in_scope_routine",
-                    },
-                    "effect": "FORBID_BUCKET",
-                    "effect_params": {},
-                    "remediation_hint": (
-                        "Ticket scope is routine in-scope maintenance; "
-                        "book COVERED_AYCE_DELIVERY or abstain."
-                    ),
-                },
-                indent=2,
-            )
-        )
-        + "</textarea></div>\n"
-        '    <button type="submit" class="btn">Upsert Draft SOP Predicate</button>\n'
-        "  </form>\n"
-        "</section>\n"
-        '<section class="card">\n'
-        "  <h2>Active Contract Clauses (Check rows to supersede on next Rider submission)</h2>\n"
-        "  <table><thead><tr>"
-        "<th>Supersede</th><th>Code</th><th>Category</th><th>Sanitized Text</th>"
-        f"</tr></thead><tbody>{clause_rows}</tbody></table>\n"
-        "</section>"
-    )
-    return _render_shell(
-        title=f"Onboarding {state.tenant_id}",
-        body_html=body,
-        tenant_id=state.tenant_id,
-        active_tab="onboarding",
-        auth_required=auth_required,
     )
 
 
@@ -625,96 +706,35 @@ def render_triage_page(
     state: TriageWorkbenchStateResponse,
     *,
     auth_required: bool = False,
+    operator_actor: str | None = None,
+    operator_role: str = "SDM_ADMIN",
 ) -> str:
     """Render Screen C: <10-Minute Batch Triage, Auto-Discovery & [60-Second Undo] Bar."""
-    tid_esc = _esc(state.tenant_id)
-    spike = state.spike_status
-    spike_html = (
-        '<section class="banner-danger">\n'
-        "  <strong>&gt;2-Sigma Ticket Volume Spike — SLA Review Paused</strong>\n"
-        f"  <div>Local Date {_esc(spike.anchor_local_date)} ({_esc(spike.timezone_iana)}): "
-        f"{_esc(spike.today_ticket_count)} tickets vs threshold "
-        f"{_esc(spike.spike_threshold_count)} (mean {_esc(round(spike.baseline_mean_daily, 2))}, "
-        f"stddev {_esc(round(spike.baseline_stddev_daily, 2))}).</div>\n"
-        "</section>\n"
-        if spike.sla_review_paused_spike
-        else ""
-    )
-
-    undo_cards = []
-    for ur in state.undoable_rules:
-        cd_sec = ur.min_seconds_until_dispatch
-        cd_html = (
-            f'<span class="badge badge-warn" data-countdown-seconds="{_esc(cd_sec)}">'
-            f"{_esc(cd_sec)}s grace remaining</span>"
-            if cd_sec is not None
-            else '<span class="badge">Post-grace (retraction note on undo)</span>'
+    triage_rows = [
+        {
+            "triage_id": str(item.triage_id),
+            "queue_kind": item.queue_kind,
+            "label": item.rule_slug or item.episode_id or str(item.event_id or item.triage_id),
+            "payload_json": json.dumps(item.proposed_payload),
+            "status": item.status,
+        }
+        for item in state.triage_items
+    ]
+    is_admin = operator_role == "SDM_ADMIN"
+    return str(
+        _TRIAGE_TEMPLATE.render(
+            title=f"Triage {state.tenant_id}",
+            tenant_id=state.tenant_id,
+            active_tab="triage",
+            auth_required=auth_required,
+            operator_actor=operator_actor,
+            operator_role=operator_role,
+            is_admin=is_admin,
+            actor_default=operator_actor or "sdm@msp",
+            actor_readonly=bool(operator_actor),
+            state=state,
+            spike_mean=round(state.spike_status.baseline_mean_daily, 2),
+            spike_stddev=round(state.spike_status.baseline_stddev_daily, 2),
+            triage_rows=triage_rows,
         )
-        undo_cards.append(
-            '<div class="banner-warn toolbar">'
-            f"<strong>Active Rule: {_esc(ur.rule_slug)}</strong> "
-            f"({_esc(ur.target_bucket)} · {_esc(ur.active_batch_count)} batches · "
-            f"{_esc(ur.pending_outbox_count)} pending notes) {cd_html} "
-            '<span class="badge">'
-            "60s Outbox Cancel Grace · Post-Dispatch Retraction &amp; Ledger Reversal"
-            "</span> "
-            '<button type="button" class="btn btn-danger" data-action="undo-rule-btn" '
-            f'data-tenant-id="{tid_esc}" data-rule-slug="{_esc(ur.rule_slug)}" '
-            f'data-rule-uid="{_esc(ur.rule_entity_uid)}">'
-            "[60-Second Undo Last Rule]</button>"
-            "</div>"
-        )
-
-    item_rows = []
-    for item in state.triage_items:
-        tid_item = _esc(item.triage_id)
-        item_label = item.rule_slug or item.episode_id or str(item.event_id or item.triage_id)
-        item_rows.append(
-            "<tr>"
-            f'<td><input type="checkbox" class="triage-select-box" value="{tid_item}"></td>'
-            f'<td><span class="badge">{_esc(item.queue_kind)}</span></td>'
-            f"<td><strong>{_esc(item_label)}</strong>"
-            f'<div class="mono muted">{_esc(json.dumps(item.proposed_payload))}</div></td>'
-            f"<td>{_esc(item.status)}</td>"
-            "<td>"
-            f'<button type="button" class="btn btn-primary" data-action="single-approve-btn" '
-            f'data-tenant-id="{tid_esc}" data-triage-id="{tid_item}">Approve</button> '
-            f'<button type="button" class="btn" data-action="single-reject-btn" '
-            f'data-tenant-id="{tid_esc}" data-triage-id="{tid_item}">Reject</button>'
-            "</td>"
-            "</tr>"
-        )
-    tbody = "".join(item_rows) or (
-        '<tr><td colspan="5" class="muted">No open triage items.</td></tr>'
-    )
-
-    body = (
-        f"{spike_html}"
-        f"{''.join(undo_cards)}"
-        '<section class="card">\n'
-        '  <div class="toolbar">\n'
-        f"    <h1>Screen C: Daily Batch Triage &amp; Auto-Discovery ({tid_esc})</h1>\n"
-        '    <input id="wb-actor-input" type="text" value="sdm@msp" class="mono">\n'
-        '    <button type="button" class="btn btn-primary" data-action="batch-approve-btn" '
-        f'data-tenant-id="{tid_esc}">Batch Approve Selected</button>\n'
-        '    <button type="button" class="btn" data-action="batch-reject-btn" '
-        f'data-tenant-id="{tid_esc}">Batch Reject Selected</button>\n'
-        '    <button type="button" class="btn" data-action="run-discovery-btn" '
-        f'data-tenant-id="{tid_esc}">Mine Company Brain Rules</button>\n'
-        '    <button type="button" class="btn" data-action="drain-outbox-btn" '
-        f'data-tenant-id="{tid_esc}">Drain Outbox '
-        f"({_esc(state.pending_outbox_total)} pending)</button>\n"
-        "  </div>\n"
-        "  <table><thead><tr>"
-        '<th><input type="checkbox" data-action="select-all-triage"></th>'
-        "<th>Kind</th><th>Escaped Evidence &amp; Proposal</th><th>Status</th><th>Action</th>"
-        f"</tr></thead><tbody>{tbody}</tbody></table>\n"
-        "</section>"
-    )
-    return _render_shell(
-        title=f"Triage {state.tenant_id}",
-        body_html=body,
-        tenant_id=state.tenant_id,
-        active_tab="triage",
-        auth_required=auth_required,
     )

@@ -1,8 +1,11 @@
 # 05: Local SDM Workbench, Dual-Column ROI/QBR Scorecard, Zero-SSH Onboarding & Process Auto-Discovery (`05_workbench_and_dual_scorecard`)
 
 *   **Author:** rsabawi
-*   **Status:** Approved
+*   **Status:** Approved (Amended in `v0.2.1` — see [10_v0_2_0_sop_savepoint_and_commercial_engine.md](./10_v0_2_0_sop_savepoint_and_commercial_engine.md))
 *   **Date:** 2026-12-09
+
+> [!NOTE]
+> **v0.2.1 Errata:** Workbench rendering migrated from stdlib `html.escape` f-strings to `jinja2==3.1.6` (`autoescape=True`, `7 / 24` SBOM) + vendored offline `htmx.min.js`; auth upgraded to `SDM_ADMIN`/`AUDITOR` RBAC, server-derived `actor`, per-IP sliding-window login rate limiting, v3 8-part HMAC cookies, and PostgreSQL-backed `graphlode_ops.wb_revoked_sessions` / `wb_session_watermark`; QBR exports enforce `sha256-` `<style>` CSP (`0` `'unsafe-inline'`), `X-Frame-Options: DENY`, and `COOP: same-origin`; `ScorecardService` uses exact local calendar-month proration, SQL `compute_prepaid_burndown`, $O(\Delta)$ `verify_chain_integrity_tail` (full genesis on QBR export), and `ESC-02` `covered_delivery_salaried_memo_*` segregation; `/triage` `status` accepts all six `TriageQueueStatus` values (`OPEN`, `PROMOTING`, `AUTO_COMMITTED`, `APPROVED`, `REJECTED`, `SUPERSEDED`).
 
 --------------------------------------------------------------------------------
 

@@ -1,7 +1,7 @@
 # 03: Hexagonal External-Odoo & Archive Adapters, Bilingual MSA Parser, PII Scrubber & Planted-Oracle Parity (`03_odoo_adapter_and_scrubber`)
 
 *   **Author:** rsabawi
-*   **Status:** Approved
+*   **Status:** Approved *(Amended by Specs `06`–`10` for `v0.2.1`: `graphlode_scrub.py` `0.2.1`, chunked `mail.message` polling, cached `fields_get` introspection, AGE stored procedures)*
 *   **Date:** 2026-12-09
 
 --------------------------------------------------------------------------------
@@ -22,13 +22,13 @@ Module `03` adds a single permissive top-level runtime dependency (`pypdf==7.3.1
 
 Module `01` provides a four-role PostgreSQL 17 substrate (`graphlode_migrator`, `graphlode_owner`, `graphlode_control`, `graphlode_app`), per-tenant Row-Level Security (`RLS`), per-tenant `Apache AGE` graphs, and a six-table conservation ledger enforcing SQLSTATE invariants `GL001`–`GL008`:
 
-*   `GL001` (`LedgerImbalanceError`): every `tx_batch_id` must balance total debit hours (`COVERED_AYCE_DELIVERY`, `PREPAID_BLOCK_BURNDOWN`, `VARIATION_DRAFT_OR_APPROVED`, `QBR_GOODWILL_LEDGER`, `UNBILLED_WASTE_SINK`) against total credit hours (`ENGINEER_CAPACITY_SOURCE`).
+*   `GL001` (`LedgerImbalanceError`): every `tx_batch_id` must balance total debit hours (`COVERED_AYCE_DELIVERY`, `PREPAID_BLOCK_BURNDOWN`, `VARIATION_DRAFT_OR_APPROVED`, `QBR_GOODWILL_LEDGER`) against total credit hours (`ENGINEER_CAPACITY_SOURCE`).
 *   `GL002` (`RulesetUnsignedError`): variation or goodwill billing requires an agreement with `ruleset_status = 'SDM_SIGNED_OFF'`.
 *   `GL003` (`ClearanceMismatchError`): assigned engineers must hold every clearance in `tenants.required_clearances` and be listed in `allowed_tenant_ids` when restricted.
-*   `GL004` (`ExpiredWaiverError`) and `GL005` (`TemporalWindowViolationError`): cited waivers, contract clauses, and agreements must cover `work_events.service_timestamp`.
-*   `GL006` (`PrepaidCapExceededError`): net prepaid hours (`SUM(debit_hours - credit_hours)`) cannot exceed `agreements.prepaid_hours_cap`.
-*   `GL007` (`TenantContextError`): every tenant-scoped query must bind a valid `graphlode.tenant_id` slug (`^[a-z][a-z0-9_]{2,47}$`).
-*   `GL008` (`CypherInjectionError`): `graphlode.exec_cypher` rejects non-object `$1` parameters or dynamic dollar-quote injection attempts.
+*   `GL004` (`WaiverExpiredError`) and `GL005` (`EntitlementMismatchError`): cited waivers, contract clauses, agreements, and rates must validly cover `work_events.service_timestamp`.
+*   `GL006` (`BlockHoursExhaustedError`): net prepaid hours (`SUM(debit_hours - credit_hours)`) cannot exceed `agreements.prepaid_hours_cap`.
+*   `GL007` (`TenantContextError`): every tenant-scoped query must bind a valid `graphlode.tenant_id` slug (`^[a-z0-9_]{3,48}$`).
+*   `GL008` (`CypherInjectionError`): `graphlode.exec_cypher` and fixed AGE stored procedures reject non-object `$1` parameters, SQL function escapes, destructive verbs, and dollar-quote injection attempts.
 
 Module `02` adds `<1 ms` in-connection `SAVEPOINT` candidate evaluation (supporting `<BACKTRACK>` recovery from failed candidate branches), `<50 ms` 50-ticket historical probes, `.graphlode/skills/<tenant_id>/<rule_slug>.md` rule projections, `[60-Second Undo Last Rule]` (grace-window outbox cancellation plus offsetting double-entry credit-reversal batches), and a `GL009` (`PublicChatterLeakError`)-enforced internal-only `mail.mt_note` outbox queue (`graphlode_ops.outbox_queue`). Before planned Module `04` (`04_runtime_egm_and_fast_cards.md`, the Elephant-Goldfish Model [`EGM`] agent runtime) or planned Module `05` (`05_workbench_and_dual_scorecard.md`, the Service Delivery Manager [`SDM`] Workbench) can evaluate Managed Service Provider (`MSP`) and Managed Security Service Provider (`MSSP`) workloads, six edge-ingestion hazards must be solved:
 

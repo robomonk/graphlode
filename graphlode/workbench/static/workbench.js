@@ -107,10 +107,15 @@
 
     try {
       if (action === "login-form") {
+        var userInput = form.querySelector("input[name='username']");
+        var passInput = form.querySelector("input[name='password']");
         var tokenInput = form.querySelector("input[name='token']");
         var nextPath = form.getAttribute("data-next-path") || "/workbench";
+        var uname = userInput ? userInput.value.trim() : "";
+        var pw = passInput ? passInput.value : "";
         var tok = tokenInput ? tokenInput.value : "";
-        await apiRequest("POST", "/rpc/v1/workbench/session", { token: tok });
+        var loginPayload = uname && pw ? { username: uname, password: pw } : { token: tok };
+        await apiRequest("POST", "/rpc/v1/workbench/session", loginPayload);
         if (nextPath.indexOf("/workbench") !== 0) {
           nextPath = "/workbench";
         }
@@ -379,6 +384,92 @@
         return;
       }
 
+      if (action === "apply-sop-preset-btn") {
+        ev.preventDefault();
+        var presetForm = btn.closest("form[data-action='sop-preset-form']");
+        var sopForm = document.querySelector("form[data-action='sop-predicate-form']");
+        if (!presetForm || !sopForm) {
+          return;
+        }
+        var kindSel = presetForm.querySelector("[name='preset_kind']");
+        var codeInp = presetForm.querySelector("[name='sop_rule_code']");
+        var paramInp = presetForm.querySelector("[name='preset_param']");
+        var targetTa = sopForm.querySelector("[name='sop_predicate_json']");
+        if (!targetTa) {
+          return;
+        }
+        var kind = kindSel ? kindSel.value : "routine_scope";
+        var code = (codeInp && codeInp.value.trim()) ? codeInp.value.trim() : "SOP-RULE-01";
+        var pval = (paramInp && paramInp.value.trim()) ? paramInp.value.trim() : "";
+        var zeroSha = "0000000000000000000000000000000000000000000000000000000000000000";
+        var obj;
+        if (kind === "maintenance_window") {
+          var hrs = Number(pval || "24");
+          obj = {
+            sop_rule_code: code,
+            source_doc_sha256: zeroSha,
+            applies_to_buckets: ["VARIATION_DRAFT_OR_APPROVED"],
+            condition_ast: {
+              op: "within_maintenance_window_hours",
+              hours: isNaN(hrs) || hrs <= 0 ? 24 : hrs,
+              direction: "after"
+            },
+            effect: "FORBID_BUCKET",
+            effect_params: {},
+            remediation_hint: "Post-maintenance fallout within window must be absorbed under covered delivery."
+          };
+        } else if (kind === "vendor_fault") {
+          obj = {
+            sop_rule_code: code,
+            source_doc_sha256: zeroSha,
+            applies_to_buckets: ["VARIATION_DRAFT_OR_APPROVED", "COVERED_AYCE_DELIVERY"],
+            condition_ast: {
+              op: "field_eq",
+              source: "custom_fields",
+              key: "vendor_fault_confirmed",
+              value: false
+            },
+            effect: "REQUIRE_BUCKET",
+            effect_params: { required_bucket: "COVERED_AYCE_DELIVERY" },
+            remediation_hint: "Unconfirmed vendor fault cannot be billed as variation; book COVERED_AYCE_DELIVERY."
+          };
+        } else if (kind === "cap_hours") {
+          var cap = Number(pval || "4.0");
+          obj = {
+            sop_rule_code: code,
+            source_doc_sha256: zeroSha,
+            applies_to_buckets: ["VARIATION_DRAFT_OR_APPROVED"],
+            condition_ast: {
+              op: "field_eq",
+              source: "work_event",
+              key: "priority_level",
+              value: "P2"
+            },
+            effect: "CAP_DEBIT_HOURS",
+            effect_params: { max_debit_hours: isNaN(cap) || cap <= 0 ? 4.0 : cap },
+            remediation_hint: "Debit hours exceed per-ticket SOP cap without written change approval."
+          };
+        } else {
+          obj = {
+            sop_rule_code: code,
+            source_doc_sha256: zeroSha,
+            applies_to_buckets: ["VARIATION_DRAFT_OR_APPROVED"],
+            condition_ast: {
+              op: "field_eq",
+              source: "custom_fields",
+              key: "work_scope",
+              value: pval || "in_scope_routine"
+            },
+            effect: "FORBID_BUCKET",
+            effect_params: {},
+            remediation_hint: "Routine in-scope maintenance must book COVERED_AYCE_DELIVERY or abstain."
+          };
+        }
+        targetTa.value = JSON.stringify(obj, null, 2);
+        setStatus("Populated draft SOP predicate JSON from preset (" + kind + ").", false);
+        return;
+      }
+
       if (action === "approve-sop-predicate-btn" || action === "revoke-sop-predicate-btn") {
         ev.preventDefault();
         var predId = btn.getAttribute("data-predicate-id") || "";
@@ -388,12 +479,20 @@
         var sopBody = action === "approve-sop-predicate-btn"
           ? { actor: sopActor, notes: "Approved in SDM Workbench" }
           : { actor: sopActor, reason: "Revoked in SDM Workbench" };
-        await apiRequest(
+        var sopRes = await apiRequest(
           "POST",
           "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) +
             "/sop_predicates/" + encodeURIComponent(predId) + suffix,
           sopBody
         );
+        if (sopRes && sopRes.impact_probe) {
+          setStatus(
+            "SOP armed. 50-ticket SAVEPOINT impact probe: " +
+              String(sopRes.impact_probe.tickets_would_violate_count || 0) +
+              " / " + String(sopRes.impact_probe.tickets_evaluated || 0) + " historical tickets affected.",
+            false
+          );
+        }
         window.location.reload();
         return;
       }

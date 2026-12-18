@@ -242,6 +242,7 @@ class CanonicalAgreement(_StrictAdapterModel):
     prepaid_reset_cadence: PrepaidResetCadence = "MONTHLY"
     b1_value_covered_delivery: bool = False
     b1_covered_salaried_rate: Decimal | None = Field(default=None, gt=Decimal("0.00"))
+    supersedes_agreement_id: UUID | None = None
     contract_attachments: list[str] = Field(default_factory=list)
     write_date: datetime | None = None
 

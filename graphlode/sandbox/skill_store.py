@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -83,6 +85,17 @@ class SkillProjectionStore:
 
     def __init__(self, runtime_dir: Path) -> None:
         self._runtime_dir = runtime_dir
+        self._locks_guard = threading.Lock()
+        self._path_locks: dict[tuple[str, str], threading.Lock] = {}
+
+    def _get_path_lock(self, tenant_id: str, rule_slug: str) -> threading.Lock:
+        key = (tenant_id, rule_slug)
+        with self._locks_guard:
+            lock = self._path_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._path_locks[key] = lock
+            return lock
 
     @property
     def runtime_dir(self) -> Path:
@@ -143,31 +156,46 @@ class SkillProjectionStore:
         os.chmod(t_dir, 0o700)
 
         target = t_dir / f"{rule.rule_slug}.md"
-        tmp_file = t_dir / f".{rule.rule_slug}.{os.getpid()}.tmp"
         rendered = self._render_markdown(
             entity_uid=entity_uid,
             rule=rule,
             revision_sha256=computed_sha,
         ).encode("utf-8")
 
-        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, rendered)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with self._get_path_lock(tid, rule.rule_slug):
+            tmp_file = t_dir / f".{rule.rule_slug}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_file, flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(rendered)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("Short write while materializing skill projection")
+                    written += n
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                tmp_file.unlink(missing_ok=True)
+                raise
+            else:
+                os.close(fd)
 
-        os.replace(tmp_file, target)
-        os.chmod(target, 0o600)
+            os.replace(tmp_file, target)
+            os.chmod(target, 0o600)
         return target
 
     def remove_skill_md(self, tenant_id: str, rule_slug: str) -> bool:
         """Remove a projected <rule_slug>.md file if present."""
-        path = self.skill_path(tenant_id, rule_slug)
-        if path.exists():
-            path.unlink()
-            return True
+        tid = validate_tenant_slug(tenant_id)
+        slug = _validate_rule_slug(rule_slug)
+        path = self.skill_path(tid, slug)
+        with self._get_path_lock(tid, slug):
+            if path.exists():
+                path.unlink(missing_ok=True)
+                return True
         return False
 
     def read_projected_skill(self, tenant_id: str, rule_slug: str) -> ProjectedSkill | None:
@@ -358,9 +386,7 @@ class SkillProjectionStore:
 
         ent_uid = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
         ver = str(row[1])
-        payload: dict[str, Any] = (
-            row[2] if isinstance(row[2], dict) else json.loads(str(row[2]))
-        )
+        payload: dict[str, Any] = row[2] if isinstance(row[2], dict) else json.loads(str(row[2]))
         rule = parse_rule_from_domain_payload(payload, schema_version=ver, fallback_slug=slug)
         expected_sha = compute_rule_revision_sha256(rule)
 

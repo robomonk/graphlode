@@ -12,6 +12,7 @@ import re
 import socket
 import ssl
 import stat
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,9 +28,15 @@ from graphlode.adapters.odoo_rpc import (
     normalize_origin_string,
     read_bounded_http_response,
 )
+from graphlode.db.tx import read_env_or_file
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", flags=re.DOTALL | re.IGNORECASE)
 _MAX_SUN_PATH_BYTES = 108
+_DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="graphlode-vllm-dns",
+)
+_DNS_SEM = threading.BoundedSemaphore(4)
 
 
 class VllmOriginSecurityError(Exception):
@@ -65,7 +72,7 @@ class VllmConfig:
 
         raw_allowed = os.environ.get("GRAPHLODE_VLLM_ALLOWED_ORIGINS", "")
         allowed = frozenset(part.strip() for part in raw_allowed.split(",") if part.strip())
-        raw_key = os.environ.get("GRAPHLODE_VLLM_API_KEY", "").strip() or None
+        raw_key = read_env_or_file("GRAPHLODE_VLLM_API_KEY", "") or None
         chat_mod = (
             os.environ.get("GRAPHLODE_VLLM_CHAT_MODEL", "").strip()
             or "Qwen/Qwen2.5-14B-Instruct-AWQ"
@@ -229,9 +236,24 @@ class _VllmHttpTransport:
                     f"vLLM origin {canonical!r} is not in allowed_origins"
                 )
 
+            is_loopback_host = host.lower() in ("localhost", "127.0.0.1", "::1")
+            if (
+                scheme == "http"
+                and not is_loopback_host
+                and os.environ.get("GRAPHLODE_ALLOW_INSECURE_HTTP", "0").strip().lower()
+                not in ("1", "true", "yes")
+            ):
+                raise VllmOriginSecurityError(
+                    f"Cleartext http:// is prohibited for non-loopback vLLM origin {canonical!r}; "
+                    "use https:// or explicitly set GRAPHLODE_ALLOW_INSECURE_HTTP=1."
+                )
+
             self._scheme = scheme
             self._host = host
             self._port = port
+            self._dns_cache_lock = threading.Lock()
+            self._dns_cache: tuple[str, float] | None = None
+            self._is_default_resolver = addrinfo_resolver is socket.getaddrinfo
 
             clean_host = host.split("%", 1)[0]
             try:
@@ -260,27 +282,35 @@ class _VllmHttpTransport:
         if self._literal_ip is not None:
             return self._literal_ip
 
-        remaining = deadline - time.monotonic()
+        now_mono = time.monotonic()
+        if self._is_default_resolver:
+            with self._dns_cache_lock:
+                if self._dns_cache is not None and self._dns_cache[1] > now_mono:
+                    return self._dns_cache[0]
+
+        remaining = deadline - now_mono
         if remaining <= 0.0:
             raise VllmTransportError("vLLM deadline expired prior to DNS lookup")
 
         if effective_timeout <= 0.1:
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            fut = executor.submit(self._resolver, self._host, self._port, 0, socket.SOCK_STREAM)
+            if not _DNS_SEM.acquire(blocking=False):
+                raise VllmTransportError(
+                    f"vLLM bounded DNS pool saturated for {self._host!r}; shedding request"
+                )
+            fut = _DNS_EXECUTOR.submit(
+                self._resolver, self._host, self._port, 0, socket.SOCK_STREAM
+            )
+            fut.add_done_callback(lambda _f: _DNS_SEM.release())
             try:
                 infos = fut.result(timeout=max(0.001, remaining))
             except concurrent.futures.TimeoutError as exc:
-                executor.shutdown(wait=False, cancel_futures=True)
                 raise VllmTransportError(
                     f"vLLM DNS lookup exceeded {effective_timeout:.3f}s deadline for {self._host!r}"
                 ) from exc
             except OSError as exc:
-                executor.shutdown(wait=False, cancel_futures=True)
                 raise VllmTransportError(
                     f"vLLM DNS lookup failed for {self._host!r}: {exc}"
                 ) from exc
-            else:
-                executor.shutdown(wait=False)
         else:
             try:
                 infos = self._resolver(self._host, self._port, 0, socket.SOCK_STREAM)
@@ -300,7 +330,11 @@ class _VllmHttpTransport:
                 validated_ips.append(assert_ip_permitted(ip_str, host=self._host))
             except OdooOriginSecurityError as exc:
                 raise VllmOriginSecurityError(str(exc)) from exc
-        return validated_ips[0]
+        pinned = validated_ips[0]
+        if self._is_default_resolver:
+            with self._dns_cache_lock:
+                self._dns_cache = (pinned, time.monotonic() + 30.0)
+        return pinned
 
     def post_json(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shutil
@@ -15,27 +16,49 @@ from graphlode.sandbox.outbox import validate_tenant_slug
 _SEG_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.(\d+)\.jsonl$")
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write (0 bytes) while appending trajectory record")
+        written += n
+
+
 class TrajectorySink:
-    """Thread-safe per-tenant JSONL ring buffer for DFSDT episode trajectories."""
+    """Thread- & multi-process-safe per-tenant JSONL ring buffer for DFSDT episode trajectories."""
 
     def __init__(
         self,
         runtime_dir: Path,
         *,
-        max_bytes_per_file: int = 16 * 1024 * 1024,
-        max_rotated_files_per_tenant: int = 8,
+        max_bytes_per_file: int | None = None,
+        max_rotated_files_per_tenant: int | None = None,
     ) -> None:
-        if max_bytes_per_file < 256:
+        raw_mb = os.environ.get("GRAPHLODE_TRAJECTORY_MAX_BYTES", "").strip()
+        raw_mf = os.environ.get("GRAPHLODE_TRAJECTORY_MAX_FILES", "").strip()
+        eff_max_bytes = (
+            max_bytes_per_file
+            if max_bytes_per_file is not None
+            else (int(raw_mb) if raw_mb else 16 * 1024 * 1024)
+        )
+        eff_max_files = (
+            max_rotated_files_per_tenant
+            if max_rotated_files_per_tenant is not None
+            else (int(raw_mf) if raw_mf else 8)
+        )
+        if eff_max_bytes < 256:
             raise ValueError("max_bytes_per_file must be >= 256 bytes")
-        if max_rotated_files_per_tenant < 1:
+        if eff_max_files < 1:
             raise ValueError("max_rotated_files_per_tenant must be >= 1")
         self._runtime_dir = runtime_dir
-        self._max_bytes = max_bytes_per_file
-        self._max_files = max_rotated_files_per_tenant
+        self._max_bytes = eff_max_bytes
+        self._max_files = eff_max_files
         self._guard = threading.Lock()
         self._tenant_locks: dict[str, threading.Lock] = {}
         self._initialized_dirs: set[str] = set()
-        self._active_seg: dict[str, tuple[str, Path, int]] = {}
 
     @property
     def runtime_dir(self) -> Path:
@@ -100,38 +123,32 @@ class TrajectorySink:
                 os.chmod(t_dir, 0o700)
                 self._initialized_dirs.add(tid)
 
-            cached = self._active_seg.get(tid)
-            rotated_or_init = False
-            if (
-                cached is not None
-                and cached[0] == date_str
-                and cached[1].exists()
-                and (cached[2] == 0 or (cached[2] + len(line_bytes)) <= self._max_bytes)
-            ):
-                target = cached[1]
-                next_size = cached[2] + len(line_bytes)
-                is_new = False
-            else:
+            lock_path = t_dir / ".trajectory.lock"
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.fchmod(lock_fd, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 target = self._resolve_target_file(t_dir, len(line_bytes), date_str)
                 is_new = not target.exists()
-                base_size = 0 if is_new else target.stat().st_size
-                next_size = base_size + len(line_bytes)
-                rotated_or_init = True
 
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    if is_new:
+                        os.fchmod(fd, 0o600)
+                    _write_all(fd, line_bytes)
+                    if record.committed:
+                        os.fsync(fd)
+                finally:
+                    os.close(fd)
+
                 if is_new:
-                    os.fchmod(fd, 0o600)
-                os.write(fd, line_bytes)
-                if record.committed:
-                    os.fsync(fd)
+                    self._prune_excess_files(t_dir)
+                return target
             finally:
-                os.close(fd)
-
-            self._active_seg[tid] = (date_str, target, next_size)
-            if rotated_or_init:
-                self._prune_excess_files(t_dir)
-            return target
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
 
     def read_episode(self, tenant_id: str, episode_id: str) -> list[TrajectoryRecord]:
         """Read all retained TrajectoryRecord attempts for (tenant_id, episode_id)."""

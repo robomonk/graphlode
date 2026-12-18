@@ -282,6 +282,12 @@ class _FakeCursor:
             self._last_results = [
                 (ver, fname, digest) for ver, (fname, digest) in sorted(self.applied_rows.items())
             ]
+        elif "to_regclass('graphlode_ops.schema_functions')" in q_str:
+            self._last_results = [(None,)]
+        elif "SELECT filename, sha256 FROM graphlode_ops.schema_functions" in q_str:
+            self._last_results = []
+        elif "pg_advisory_lock" in q_str or "pg_advisory_unlock" in q_str:
+            self._last_results = [(True,)]
         elif "SELECT 1 FROM pg_roles WHERE rolname = %s" in q_str:
             self._last_results = [(1,)]
         elif "INSERT INTO graphlode.schema_migrations" in q_str and params is not None:
@@ -334,11 +340,12 @@ def test_run_migrations_detects_checksum_drift_and_applies_pending(
 
     applied: dict[str, tuple[str, str]] = {"0001": ("0001_init.sql", compute_sha256(f1))}
     fake_conn = _FakeConn(applied)
-    monkeypatch.setattr(psycopg, "connect", lambda dsn, autocommit=False: fake_conn)
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kwargs: fake_conn)
 
     newly_applied = run_migrations(
         "postgresql://fake",
         migrations_dir=tmp_path,
+        functions_dir=tmp_path / "no_funcs",
         app_password="app_secret_value",
         control_password="control_secret_value",
     )
@@ -346,27 +353,65 @@ def test_run_migrations_detects_checksum_drift_and_applies_pending(
     assert "0002" in applied
 
     # Re-run when all applied -> idempotent empty list
-    assert run_migrations("postgresql://fake", migrations_dir=tmp_path) == []
+    assert (
+        run_migrations(
+            "postgresql://fake", migrations_dir=tmp_path, functions_dir=tmp_path / "no_funcs"
+        )
+        == []
+    )
 
     # Tamper with applied file -> raises MigrationChecksumDriftError
     f1.write_text("CREATE SCHEMA tampered;", encoding="utf-8")
     with pytest.raises(MigrationChecksumDriftError, match=r"0001_init\.sql"):
-        run_migrations("postgresql://fake", migrations_dir=tmp_path)
+        run_migrations(
+            "postgresql://fake", migrations_dir=tmp_path, functions_dir=tmp_path / "no_funcs"
+        )
+
+
+def test_run_migrations_rejects_empty_duplicate_prefix_and_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(RuntimeError, match=r"No numbered .* migrations discovered"):
+        run_migrations("postgresql://fake", migrations_dir=empty_dir)
+
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    (dup_dir / "0001_a.sql").write_text("SELECT 1;", encoding="utf-8")
+    (dup_dir / "0001_b.sql").write_text("SELECT 2;", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Duplicate migration version prefix"):
+        run_migrations("postgresql://fake", migrations_dir=dup_dir)
+
+    dg_dir = tmp_path / "dg"
+    dg_dir.mkdir()
+    f1 = dg_dir / "0001_a.sql"
+    f1.write_text("SELECT 1;", encoding="utf-8")
+    applied = {
+        "0001": ("0001_a.sql", compute_sha256(f1)),
+        "0002": ("0002_newer.sql", "0" * 64),
+    }
+    fake_conn = _FakeConn(applied)
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kwargs: fake_conn)
+    with pytest.raises(MigrationChecksumDriftError, match="downgrade"):
+        run_migrations("postgresql://fake", migrations_dir=dg_dir, functions_dir=tmp_path / "none")
 
 
 def test_migrate_cli_main_requires_dsn_and_invokes_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("GRAPHLODE_MIGRATOR_DSN", raising=False)
+    monkeypatch.delenv("GRAPHLODE_MIGRATOR_DSN_FILE", raising=False)
+    monkeypatch.delenv("GRAPHLODE_PG_HOST", raising=False)
     with pytest.raises(RuntimeError, match="GRAPHLODE_MIGRATOR_DSN"):
         main([])
 
     f1 = tmp_path / "0001_init.sql"
     f1.write_text("SELECT 1;", encoding="utf-8")
     fake_conn = _FakeConn({})
-    monkeypatch.setattr(psycopg, "connect", lambda dsn, autocommit=False: fake_conn)
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kwargs: fake_conn)
     monkeypatch.setenv("GRAPHLODE_MIGRATOR_DSN", "postgresql://fake")
     monkeypatch.setenv("GRAPHLODE_APP_PASSWORD", "pw1")
     monkeypatch.setenv("GRAPHLODE_CONTROL_PASSWORD", "pw2")
 
-    assert main(["--migrations-dir", str(tmp_path)]) == 0
+    assert main(["--migrations-dir", str(tmp_path), "--functions-dir", str(tmp_path / "none")]) == 0

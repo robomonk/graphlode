@@ -154,9 +154,7 @@ def test_verify_chain_integrity_empty_valid_and_tamper_detection(
                 # Mismatched tenant argument raises GL007
                 cur.execute("SAVEPOINT sp_audit_gl7;")
                 with pytest.raises(psycopg.Error) as exc_g7:
-                    cur.execute(
-                        "SELECT * FROM graphlode.verify_chain_integrity('tenant_other');"
-                    )
+                    cur.execute("SELECT * FROM graphlode.verify_chain_integrity('tenant_other');")
                 assert isinstance(map_psycopg_error(exc_g7.value), TenantContextError)
                 cur.execute("ROLLBACK TO SAVEPOINT sp_audit_gl7; RELEASE SAVEPOINT sp_audit_gl7;")
 
@@ -188,14 +186,30 @@ def test_verify_chain_integrity_empty_valid_and_tamper_detection(
                          440.00, %s, repeat('0', 64), repeat('0', 64));
                     """,
                     (
-                        b1, tid, evt, agr,
-                        b1, tid, evt, agr,
-                        b2, tid, evt, agr,
-                        b2, tid, evt, agr, prov,
+                        b1,
+                        tid,
+                        evt,
+                        agr,
+                        b1,
+                        tid,
+                        evt,
+                        agr,
+                        b2,
+                        tid,
+                        evt,
+                        agr,
+                        b2,
+                        tid,
+                        evt,
+                        agr,
+                        prov,
                     ),
                 )
 
+                cur.execute("SET CONSTRAINTS ALL IMMEDIATE;")
                 cur.execute("SELECT * FROM graphlode.verify_chain_integrity(%s);", (tid,))
+                assert cur.fetchone() == (True, 4, None, None, None)
+                cur.execute("SELECT * FROM graphlode.verify_chain_integrity_tail(%s);", (tid,))
                 assert cur.fetchone() == (True, 4, None, None, None)
             aconn.commit()
 

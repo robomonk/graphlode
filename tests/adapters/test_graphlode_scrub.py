@@ -414,7 +414,10 @@ def test_graphlode_scrub_allowlist_fail_closed_pdf_rewrite_hierarchy_and_date_cu
     with zipfile.ZipFile(ok_zip, "r") as zf:
         names = set(zf.namelist())
         assert "contracts/msa_sa.pdf" not in names
-        assert "contracts/msa_sa.txt" in names
+        assert "contracts/msa_sa.txt" not in names
+        doc_contracts = [n for n in names if n.startswith("contracts/DOC_") and n.endswith(".txt")]
+        assert len(doc_contracts) == 1
+        doc_rel = doc_contracts[0]
 
         for entry_name in names:
             content = zf.read(entry_name).decode("utf-8")
@@ -422,10 +425,10 @@ def test_graphlode_scrub_allowlist_fail_closed_pdf_rewrite_hierarchy_and_date_cu
                 assert needle not in content, f"Leaked {needle!r} in {entry_name}"
 
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        assert manifest["contract_files"] == ["contracts/msa_sa.txt"]
+        assert manifest["contract_files"] == [doc_rel]
 
         agr_row = json.loads(zf.read("agreements.jsonl").decode("utf-8").strip())
-        assert agr_row["contract_attachments"] == ["contracts/msa_sa.txt"]
+        assert agr_row["contract_attachments"] == [doc_rel]
         assert agr_row["date_start"] == "2026-01-01"
         assert agr_row["date_end"] == "2026-12-31"
         assert agr_row["monthly_mrr"] == "15000.00"
@@ -446,7 +449,7 @@ def test_graphlode_scrub_allowlist_fail_closed_pdf_rewrite_hierarchy_and_date_cu
 
         # Contract text preserved "Standard Support" (stopword stem guard!) and dates/amounts,
         # and mentions the exact same ORG_<HEX> token as partners.jsonl!
-        msa_txt = zf.read("contracts/msa_sa.txt").decode("utf-8")
+        msa_txt = zf.read(doc_rel).decode("utf-8")
         assert "Standard Support services" in msa_txt
         assert org_tok in msa_txt
         assert "250.00 SAR" in msa_txt
@@ -900,7 +903,12 @@ def test_v0_1_1_defect_2026_002_zero_of_34_canaries_day1_x_studio_and_salt_harde
         assert "&lt;internal&gt;" in ch_out["body"]
         assert "Clause 4.2" in ch_out["body"]
 
-        msa_out = zf.read("contracts/msa_demo.txt").decode("utf-8")
+        doc_contracts = [
+            n for n in zf.namelist() if n.startswith("contracts/DOC_") and n.endswith(".txt")
+        ]
+        assert len(doc_contracts) == 1
+        assert "contracts/msa_demo.txt" not in zf.namelist()
+        msa_out = zf.read(doc_contracts[0]).decode("utf-8")
         assert "Clause 4.2" in msa_out
         assert "Clause 13.1" in msa_out
         assert "البند 4.2" in msa_out

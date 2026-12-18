@@ -6,23 +6,34 @@ import argparse
 import hmac
 import http.client
 import json
+import logging
 import os
+import re
 import socket
 import threading
 import urllib.parse
 import urllib.request
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import UUID, uuid4
 
 import psycopg
 import uvicorn
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from graphlode.db.errors import GraphlodeConstraintError, map_psycopg_error
+from graphlode.db.tx import (
+    audit_log,
+    configure_json_logging,
+    read_env_or_file,
+    resolve_role_dsn,
+    validate_cli_dsn,
+)
 from graphlode.sandbox.engine import ConnectionCheckoutPool, SandboxEngine
 from graphlode.sandbox.models import (
     BehavioralContrastReport,
@@ -46,31 +57,51 @@ from graphlode.sandbox.outbox import (
 )
 from graphlode.sandbox.probe import BehavioralProbeRunner
 from graphlode.sandbox.skill_store import SkillProjectionStore
-from graphlode.sandbox.trajectory import TrajectorySink
+from graphlode.sandbox.trajectory import TrajectorySink, purge_tenant_runtime_artifacts
 from graphlode.sandbox.undo import RuleUndoOrchestrator
 
-_FORBIDDEN_DSN_CREDENTIALS = (
-    "graphlode_dev_migrator_pw",
-    "graphlode_dev_app_pw",
-    "graphlode_dev_control_pw",
-    "change_me_",
-)
+_LOGGER = logging.getLogger("graphlode.sandbox.api")
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_TRANSIENT_PG_SQLSTATES = frozenset({"55P03", "40P01", "57014"})
+
+
+class _RequestIdMiddleware:
+    """Zero-overhead pure ASGI middleware echoing safe X-Request-ID without BaseHTTPMiddleware."""
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+        supplied = ""
+        for k, v in scope.get("headers") or ():
+            if k == b"x-request-id":
+                supplied = v.decode("latin1").strip()
+                break
+        req_id = supplied if _SAFE_REQUEST_ID_RE.fullmatch(supplied) else uuid4().hex
+        scope.setdefault("state", {})["request_id"] = req_id
+
+        async def _send_with_request_id(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or ())
+                headers.append((b"x-request-id", req_id.encode("ascii")))
+                message["headers"] = headers
+            await send(message)
+
+        await self._app(scope, receive, _send_with_request_id)
 
 
 def _validate_cli_dsn(dsn: str, env_label: str) -> None:
-    if ":@" in dsn:
-        raise ValueError(f"{env_label} contains an empty password (':@')")
-    parsed = urllib.parse.urlsplit(dsn)
-    if parsed.password == "":
-        raise ValueError(f"{env_label} contains an empty password")
-    lowered = dsn.lower()
-    for bad in _FORBIDDEN_DSN_CREDENTIALS:
-        if bad in lowered:
-            raise ValueError(f"{env_label} uses prohibited placeholder credential ({bad!r})")
+    try:
+        validate_cli_dsn(dsn, env_name=env_label)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
-    """Serialize a typed GL001-GL009 exception into a standard HTTP 400 JSONResponse."""
+    """Serialize a typed GL001-GL010 exception into a standard HTTP 400 JSONResponse."""
     return JSONResponse(
         status_code=400,
         content={
@@ -78,9 +109,6 @@ def constraint_error_json(exc: GraphlodeConstraintError) -> JSONResponse:
             "explanation": exc.explain(),
         },
     )
-
-
-_constraint_error_json = constraint_error_json
 
 
 def build_internal_token_guard(
@@ -111,9 +139,6 @@ def build_internal_token_guard(
     return _verify_internal_token
 
 
-_build_token_guard = build_internal_token_guard
-
-
 def _query_health(
     pool: ConnectionCheckoutPool,
     *,
@@ -121,10 +146,10 @@ def _query_health(
     verify_chain: bool,
     force_verify_chain: bool = False,
 ) -> SandboxHealthResponse:
-    _ = force_verify_chain
     if tenant_id is None:
         with pool.connection() as conn:
             with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '1s';")
                 cur.execute("SELECT 1;")
                 _ = cur.fetchone()
             conn.rollback()
@@ -151,6 +176,9 @@ def _query_health(
                             SELECT o2.last_error
                               FROM graphlode_ops.outbox_queue o2
                              WHERE o2.tenant_id = %s
+                               AND o2.status IN (
+                                   'PENDING', 'DEAD_LETTER', 'IN_FLIGHT', 'UNDO_REQUESTED'
+                               )
                                AND o2.last_error IS NOT NULL
                              ORDER BY o2.created_at DESC
                              LIMIT 1
@@ -183,9 +211,18 @@ def _query_health(
 
                 chain_valid: bool | None = None
                 chain_rows: int | None = None
-                if verify_chain:
+                if force_verify_chain:
                     cur.execute(
                         "SELECT * FROM graphlode.verify_chain_integrity(%s);",
+                        (tid,),
+                    )
+                    v_row = cur.fetchone()
+                    assert v_row is not None
+                    chain_valid = bool(v_row[0])
+                    chain_rows = int(v_row[1])
+                elif verify_chain:
+                    cur.execute(
+                        "SELECT * FROM graphlode.verify_chain_integrity_tail(%s);",
                         (tid,),
                     )
                     v_row = cur.fetchone()
@@ -229,7 +266,7 @@ def create_sandbox_router(
     max_undo_window_seconds: int | None = None,
 ) -> APIRouter:
     """Build composable /rpc/v1/sandbox/* FastAPI router for standalone or Module 05 mounting."""
-    token_dep = _build_token_guard(
+    token_dep = build_internal_token_guard(
         internal_rpc_token,
         allow_unauthenticated=allow_unauthenticated,
     )
@@ -257,6 +294,7 @@ def create_sandbox_router(
                     default_grace_seconds=default_grace_seconds,
                     require_timesheets_on_commit=require_timesheets_on_commit,
                     forbid_commit_domain_entities=forbid_commit_domain_entities,
+                    forbid_cypher_calls=True,
                 )
                 prb = BehavioralProbeRunner(pool=p_inst)
                 orc = RuleUndoOrchestrator(
@@ -280,7 +318,7 @@ def create_sandbox_router(
             _, runner, _ = _get_services()
             return runner.run_probe(request)
         except GraphlodeConstraintError as exc:
-            return _constraint_error_json(exc)
+            return constraint_error_json(exc)
         except (ValidationError, ValueError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -292,7 +330,7 @@ def create_sandbox_router(
             _, _, orchestrator = _get_services()
             return orchestrator.promote_rule(request)
         except GraphlodeConstraintError as exc:
-            return _constraint_error_json(exc)
+            return constraint_error_json(exc)
         except (ValidationError, ValueError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -304,7 +342,7 @@ def create_sandbox_router(
         except LookupError as exc:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except GraphlodeConstraintError as exc:
-            return _constraint_error_json(exc)
+            return constraint_error_json(exc)
         except (ValidationError, ValueError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
 
@@ -313,10 +351,70 @@ def create_sandbox_router(
         request: OutboxDrainRequest,
     ) -> OutboxDrainResponse | JSONResponse:
         try:
-            worker = OutboxWorker(app_dsn=_get_pool().dsn, transport=transport)
+            p_inst = _get_pool()
+            worker = OutboxWorker(app_dsn=p_inst.dsn, transport=transport, pool=p_inst)
             return worker.drain_tenant_batch(request.tenant_id, limit=request.limit)
         except GraphlodeConstraintError as exc:
-            return _constraint_error_json(exc)
+            return constraint_error_json(exc)
+
+    @router.get("/outbox/dead_letters")
+    def get_dead_letters(
+        tenant_id: Annotated[str, Query()],
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> JSONResponse:
+        try:
+            p_inst = _get_pool()
+            worker = OutboxWorker(app_dsn=p_inst.dsn, transport=transport, pool=p_inst)
+            items = worker.list_dead_letters(tenant_id, limit=limit)
+            return JSONResponse(status_code=200, content={"tenant_id": tenant_id, "items": items})
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+
+    @router.post("/outbox/dead_letters/{outbox_id}/requeue")
+    def post_requeue_dead_letter(
+        outbox_id: UUID,
+        tenant_id: Annotated[str, Query()],
+    ) -> JSONResponse:
+        try:
+            p_inst = _get_pool()
+            worker = OutboxWorker(app_dsn=p_inst.dsn, transport=transport, pool=p_inst)
+            updated = worker.requeue_dead_letter(tenant_id, outbox_id)
+            if not updated:
+                return JSONResponse(
+                    status_code=404,
+                    content={"detail": f"DEAD_LETTER outbox_id {outbox_id} not found"},
+                )
+            return JSONResponse(
+                status_code=200,
+                content={"tenant_id": tenant_id, "outbox_id": str(outbox_id), "status": "PENDING"},
+            )
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+
+    @router.post("/outbox/dead_letters/{outbox_id}/dismiss")
+    def post_dismiss_dead_letter(
+        outbox_id: UUID,
+        tenant_id: Annotated[str, Query()],
+    ) -> JSONResponse:
+        try:
+            p_inst = _get_pool()
+            worker = OutboxWorker(app_dsn=p_inst.dsn, transport=transport, pool=p_inst)
+            updated = worker.dismiss_dead_letter(tenant_id, outbox_id)
+            if not updated:
+                return JSONResponse(
+                    status_code=404,
+                    content={"detail": f"DEAD_LETTER outbox_id {outbox_id} not found"},
+                )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "tenant_id": tenant_id,
+                    "outbox_id": str(outbox_id),
+                    "status": "CANCELLED_BY_UNDO",
+                },
+            )
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
 
     @router.get("/health", response_model=SandboxHealthResponse)
     def get_health(
@@ -332,9 +430,59 @@ def create_sandbox_router(
                 force_verify_chain=force_verify_chain,
             )
         except GraphlodeConstraintError as exc:
-            return _constraint_error_json(exc)
+            return constraint_error_json(exc)
+        except (psycopg.Error, TimeoutError, OSError):
+            _LOGGER.exception("Sandbox health check failed against PostgreSQL")
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "db_reachable": False,
+                    "detail": "Database health probe failed",
+                },
+            )
 
     return router
+
+
+@dataclass
+class _AppContainer:
+    """Unified shared container holding pool, sinks, and config across all mounted routers."""
+
+    app_dsn: str
+    control_dsn: str | None
+    runtime_dir: Path
+    default_grace_seconds: int
+    pool_min_size: int
+    pool_max_size: int
+    trajectory_sink: TrajectorySink
+    skill_store: SkillProjectionStore
+    outbox_transport: OutboxTransport
+    odoo_client: Any | None
+    vllm_client: Any | None
+    embedding_provider: Any | None
+    internal_rpc_token: str | None
+    allow_unauthenticated: bool
+    max_undo_window_seconds: int | None
+    _pool_lock: threading.Lock
+    _pool: ConnectionCheckoutPool | None = None
+
+    def get_pool(self) -> ConnectionCheckoutPool:
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = ConnectionCheckoutPool(
+                    dsn=self.app_dsn,
+                    min_size=self.pool_min_size,
+                    max_size=self.pool_max_size,
+                )
+            return self._pool
+
+    def close(self) -> None:
+        with self._pool_lock:
+            closing = self._pool
+            self._pool = None
+        if closing is not None:
+            closing.close()
 
 
 def create_sandbox_app(
@@ -355,7 +503,7 @@ def create_sandbox_app(
     session_max_age_seconds: int | None = None,
     max_undo_window_seconds: int | None = None,
 ) -> FastAPI:
-    """Create standalone FastAPI application with LifoQueue pool lifespan and skill heal."""
+    """Create standalone FastAPI application with psycopg_pool lifespan and skill heal."""
     from graphlode.adapters.api import create_ingest_router
     from graphlode.adapters.odoo_rpc import (
         ExternalOdooRpcTransport,
@@ -370,14 +518,28 @@ def create_sandbox_app(
     )
     from graphlode.workbench.api import create_workbench_router
 
-    resolved_dsn = (app_dsn or os.environ.get("GRAPHLODE_APP_DSN", "")).strip()
+    resolved_dsn = (
+        app_dsn
+        or resolve_role_dsn(
+            "GRAPHLODE_APP_DSN",
+            role_user="graphlode_app",
+            password_env="GRAPHLODE_APP_PASSWORD",
+        )
+    ).strip()
     if not resolved_dsn:
         raise ValueError("GRAPHLODE_APP_DSN is required to initialize sandbox app")
 
     resolved_control_dsn = (
         control_dsn
         if control_dsn is not None
-        else (os.environ.get("GRAPHLODE_CONTROL_DSN", "").strip() or None)
+        else (
+            resolve_role_dsn(
+                "GRAPHLODE_CONTROL_DSN",
+                role_user="graphlode_control",
+                password_env="GRAPHLODE_CONTROL_PASSWORD",
+            )
+            or None
+        )
     )
     resolved_dir = runtime_dir or Path(
         os.environ.get("GRAPHLODE_RUNTIME_DIR", "/var/lib/graphlode")
@@ -390,7 +552,7 @@ def create_sandbox_app(
     resolved_token = (
         (internal_rpc_token.strip() or None)
         if internal_rpc_token is not None
-        else (os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip() or None)
+        else (read_env_or_file("GRAPHLODE_INTERNAL_RPC_TOKEN", "") or None)
     )
     resolved_allow_unauth = (
         allow_unauthenticated_uds_dev
@@ -419,15 +581,19 @@ def create_sandbox_app(
             raw_origins = os.environ.get("GRAPHLODE_ODOO_ALLOWED_ORIGINS", "")
             origins = frozenset(part.strip() for part in raw_origins.split(",") if part.strip())
             proto_raw = os.environ.get("GRAPHLODE_ODOO_PROTOCOL", "json2").strip().lower()
-            proto = "jsonrpc" if proto_raw == "jsonrpc" else "json2"
+            if proto_raw not in {"json2", "jsonrpc"}:
+                raise ValueError(
+                    f"Unsupported GRAPHLODE_ODOO_PROTOCOL {proto_raw!r}; "
+                    "expected 'json2' or 'jsonrpc'"
+                )
             uid_raw = os.environ.get("GRAPHLODE_ODOO_UID", "").strip()
             ca_raw = os.environ.get("GRAPHLODE_ODOO_CA_BUNDLE", "").strip()
             resolved_odoo_client = OdooRpcClient(
                 OdooRpcConfig(
                     base_url=env_odoo_url,
                     allowed_origins=origins,
-                    api_key=os.environ.get("GRAPHLODE_ODOO_API_KEY", ""),
-                    protocol=proto,  # type: ignore[arg-type]
+                    api_key=read_env_or_file("GRAPHLODE_ODOO_API_KEY", ""),
+                    protocol=proto_raw,  # type: ignore[arg-type]
                     db_name=os.environ.get("GRAPHLODE_ODOO_DB", "").strip() or None,
                     uid=int(uid_raw) if uid_raw else None,
                     ca_bundle_path=Path(ca_raw) if ca_raw else None,
@@ -443,8 +609,6 @@ def create_sandbox_app(
         else LocalSpoolTransport(runtime_dir=resolved_dir)
     )
 
-    pool_holder: dict[str, ConnectionCheckoutPool] = {}
-    pool_lock = threading.Lock()
     trajectory_sink = TrajectorySink(runtime_dir=resolved_dir)
     skill_store = SkillProjectionStore(runtime_dir=resolved_dir)
 
@@ -458,57 +622,166 @@ def create_sandbox_app(
             if resolved_embedder is None:
                 resolved_embedder = VllmEmbeddingProvider(env_vllm_cfg)
 
-    def _ensure_pool() -> ConnectionCheckoutPool:
-        with pool_lock:
-            existing = pool_holder.get("pool")
-            if existing is None:
-                existing = ConnectionCheckoutPool(
-                    dsn=resolved_dsn,
-                    min_size=pool_min_size,
-                    max_size=pool_max_size,
-                )
-                pool_holder["pool"] = existing
-            return existing
+    container = _AppContainer(
+        app_dsn=resolved_dsn,
+        control_dsn=resolved_control_dsn,
+        runtime_dir=resolved_dir,
+        default_grace_seconds=resolved_grace,
+        pool_min_size=pool_min_size,
+        pool_max_size=pool_max_size,
+        trajectory_sink=trajectory_sink,
+        skill_store=skill_store,
+        outbox_transport=resolved_transport,
+        odoo_client=resolved_odoo_client,
+        vllm_client=resolved_vllm_client,
+        embedding_provider=resolved_embedder,
+        internal_rpc_token=resolved_token,
+        allow_unauthenticated=resolved_allow_unauth,
+        max_undo_window_seconds=resolved_max_undo_window,
+        _pool_lock=threading.Lock(),
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        active_pool = _ensure_pool()
+        active_pool = container.get_pool()
+        tenant_ids_to_heal: set[str] = set()
+        try:
+            with active_pool.connection() as conn, conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '2s';")
+                cur.execute("SELECT tenant_id FROM graphlode_ops.list_tenant_directory();")
+                for row in cur.fetchall():
+                    if row and row[0]:
+                        tenant_ids_to_heal.add(str(row[0]))
+                conn.rollback()
+        except Exception:
+            _LOGGER.exception(
+                "Startup tenant directory enumeration failed; falling back to disk scan"
+            )
+
         skills_root = resolved_dir / ".graphlode" / "skills"
         if skills_root.exists():
             for child in sorted(skills_root.iterdir()):
                 if not child.is_dir():
                     continue
                 try:
-                    tid = validate_tenant_slug(child.name)
+                    tenant_ids_to_heal.add(validate_tenant_slug(child.name))
                 except GraphlodeConstraintError:
                     continue
+
+        for tid in sorted(tenant_ids_to_heal):
+            try:
                 with active_pool.connection() as conn:
                     skill_store.reconcile_tenant_skills(conn, tid)
                     conn.rollback()
+            except Exception:
+                _LOGGER.exception("Startup skill reconciliation failed for tenant %s", tid)
+                audit_log(_LOGGER, "startup_skill_reconcile_failed", tenant_id=tid)
+
         try:
             yield
         finally:
-            with pool_lock:
-                closing = pool_holder.pop("pool", None)
-            if closing is not None:
-                closing.close()
+            container.close()
 
     app = FastAPI(
         title="Graphlode Savepoint Sandbox & 60s Undo RPC",
-        version="0.2.0",
+        version="0.2.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
         lifespan=_lifespan,
     )
+    app.add_middleware(_RequestIdMiddleware)
+
+    @app.exception_handler(psycopg.Error)
+    async def _pg_error_handler(request: Request, exc: psycopg.Error) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", uuid4().hex)
+        sqlstate = getattr(exc, "sqlstate", None)
+        if sqlstate in _TRANSIENT_PG_SQLSTATES:
+            _LOGGER.warning("Transient PostgreSQL contention (%s) req_id=%s", sqlstate, req_id)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "Database busy or lock contention; retry shortly",
+                    "sqlstate": sqlstate,
+                    "request_id": req_id,
+                },
+                headers={"Retry-After": "1", "X-Request-ID": req_id},
+            )
+        _LOGGER.exception("Unhandled PostgreSQL error req_id=%s", req_id)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": req_id},
+            headers={"X-Request-ID": req_id},
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", uuid4().hex)
+        _LOGGER.exception("Unhandled application error (%s) req_id=%s", type(exc).__name__, req_id)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": req_id},
+            headers={"X-Request-ID": req_id},
+        )
 
     @app.get("/healthz")
     def get_healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    admin_token_dep = build_internal_token_guard(
+        resolved_token,
+        allow_unauthenticated=resolved_allow_unauth,
+    )
+
+    @app.post(
+        "/rpc/v1/admin/tenants/{tenant_id}/offboard",
+        dependencies=[Depends(admin_token_dep)],
+    )
+    async def post_offboard_tenant(tenant_id: str, request: Request) -> JSONResponse:
+        if not resolved_control_dsn:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "GRAPHLODE_CONTROL_DSN is not configured on this service; "
+                        "run graphlode-offboard on worker-vlan."
+                    )
+                },
+            )
+        try:
+            tid = validate_tenant_slug(tenant_id)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        actor = "admin_rpc"
+        raw_body = (await request.body()).strip()
+        if raw_body:
+            try:
+                body_obj = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+            if not isinstance(body_obj, dict):
+                return JSONResponse(status_code=400, content={"detail": "Body must be JSON object"})
+            confirm_tid = body_obj.get("confirm_tenant_id")
+            if confirm_tid is not None and str(confirm_tid).strip() != tid:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "confirm_tenant_id does not match tenant_id"},
+                )
+            raw_actor = str(body_obj.get("actor") or "").strip()
+            if raw_actor:
+                actor = raw_actor
+        with (
+            psycopg.connect(resolved_control_dsn, autocommit=True) as cconn,
+            cconn.cursor() as ccur,
+        ):
+            ccur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
+        purge_tenant_runtime_artifacts(resolved_dir, tid)
+        audit_log(_LOGGER, "tenant_offboarded", tenant_id=tid, actor=actor)
+        return JSONResponse(status_code=200, content={"tenant_id": tid, "offboarded": True})
+
     app.include_router(
         create_sandbox_router(
-            pool=_ensure_pool,
+            pool=container.get_pool,
             runtime_dir=resolved_dir,
             trajectory_sink=trajectory_sink,
             skill_store=skill_store,
@@ -521,7 +794,7 @@ def create_sandbox_app(
     )
     app.include_router(
         create_ingest_router(
-            pool=_ensure_pool,
+            pool=container.get_pool,
             control_dsn=resolved_control_dsn,
             runtime_dir=resolved_dir,
             odoo_client=resolved_odoo_client,
@@ -532,7 +805,7 @@ def create_sandbox_app(
     )
     app.include_router(
         create_runtime_router(
-            pool=_ensure_pool,
+            pool=container.get_pool,
             runtime_dir=resolved_dir,
             trajectory_sink=trajectory_sink,
             skill_store=skill_store,
@@ -541,18 +814,19 @@ def create_sandbox_app(
             vllm_client=resolved_vllm_client,
             internal_rpc_token=resolved_token,
             allow_unauthenticated=resolved_allow_unauth,
+            max_undo_window_seconds=resolved_max_undo_window,
         )
     )
     app.include_router(
         create_context_router(
-            pool=_ensure_pool,
+            pool=container.get_pool,
             internal_rpc_token=resolved_token,
             allow_unauthenticated=resolved_allow_unauth,
         )
     )
     app.include_router(
         create_workbench_router(
-            pool=_ensure_pool,
+            pool=container.get_pool,
             runtime_dir=resolved_dir,
             trajectory_sink=trajectory_sink,
             skill_store=skill_store,
@@ -595,7 +869,7 @@ def check_sandbox_health(
     token = (
         internal_rpc_token
         if internal_rpc_token is not None
-        else os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip()
+        else read_env_or_file("GRAPHLODE_INTERNAL_RPC_TOKEN", "")
     )
     headers: dict[str, str] = {"Accept": "application/json"}
     if token:
@@ -662,14 +936,23 @@ def main(argv: list[str] | None = None) -> int:
             "GRAPHLODE_ALLOW_INSECURE_UDS_DEV=1 is strictly forbidden in TCP --host/--port mode"
         )
 
-    env_app_dsn = os.environ.get("GRAPHLODE_APP_DSN", "").strip()
+    configure_json_logging()
+    env_app_dsn = resolve_role_dsn(
+        "GRAPHLODE_APP_DSN",
+        role_user="graphlode_app",
+        password_env="GRAPHLODE_APP_PASSWORD",
+    )
     if env_app_dsn:
         _validate_cli_dsn(env_app_dsn, "GRAPHLODE_APP_DSN")
-    env_ctrl_dsn = os.environ.get("GRAPHLODE_CONTROL_DSN", "").strip()
+    env_ctrl_dsn = resolve_role_dsn(
+        "GRAPHLODE_CONTROL_DSN",
+        role_user="graphlode_control",
+        password_env="GRAPHLODE_CONTROL_PASSWORD",
+    )
     if env_ctrl_dsn:
         _validate_cli_dsn(env_ctrl_dsn, "GRAPHLODE_CONTROL_DSN")
 
-    cli_token = os.environ.get("GRAPHLODE_INTERNAL_RPC_TOKEN", "").strip()
+    cli_token = read_env_or_file("GRAPHLODE_INTERNAL_RPC_TOKEN", "")
     if not (is_uds_mode and allow_unauth_env) and len(cli_token.encode("utf-8")) < 32:
         raise ValueError(
             "GRAPHLODE_INTERNAL_RPC_TOKEN must be at least 32 UTF-8 bytes for CLI startup"
