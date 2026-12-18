@@ -19,12 +19,16 @@ import psycopg
 from graphlode.db.errors import map_psycopg_error
 
 # Canonical per-tenant advisory lock namespaces (`hashtextextended(tenant_id, domain)`).
-# Canonical lock order: LOCK_DOMAIN_METADATA (1) -> LOCK_DOMAIN_LEDGER (0) -> LOCK_DOMAIN_OPS (2).
+# Canonical lock order:
+#   LOCK_DOMAIN_METADATA (1) -> LOCK_DOMAIN_LEDGER (0)
+#   -> LOCK_DOMAIN_OPS (2) -> LOCK_DOMAIN_BRAIN_AUDIT (3).
 LOCK_DOMAIN_LEDGER: int = 0
 LOCK_DOMAIN_METADATA: int = 1
 LOCK_DOMAIN_OPS: int = 2
+LOCK_DOMAIN_BRAIN_AUDIT: int = 3
 
 _TENANT_SLUG_RE = re.compile(r"^[a-z0-9_]{3,48}$")
+_ACCESS_SCOPE_RE = re.compile(r"^[a-z0-9_]{2,24}:[a-z0-9_.-]{1,64}$")
 
 FORBIDDEN_CREDENTIAL_SUBSTRINGS: tuple[str, ...] = (
     "graphlode_dev_migrator_pw",
@@ -44,6 +48,20 @@ def validate_tenant_slug(tenant_id: str) -> str:
     if not _TENANT_SLUG_RE.match(cleaned):
         raise ValueError(f"Invalid tenant_id slug: {tenant_id!r}")
     return cleaned
+
+
+def validate_access_scopes(access_scopes: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Validate non-empty `graphlode.access_scopes` values (`domain:slug` regex)."""
+    cleaned: list[str] = []
+    for raw in access_scopes:
+        s = raw.strip()
+        if not _ACCESS_SCOPE_RE.match(s):
+            raise ValueError(f"Invalid access_scope: {raw!r}")
+        if s not in cleaned:
+            cleaned.append(s)
+    if not cleaned:
+        raise ValueError("access_scopes must contain at least one valid scope")
+    return tuple(cleaned)
 
 
 def read_env_or_file(env_name: str, default: str = "") -> str:
@@ -153,14 +171,17 @@ def tenant_transaction(
     pool: _PoolProtocol,
     tenant_id: str,
     *,
+    access_scopes: tuple[str, ...] | list[str] = ("org:default",),
     advisory_lock_domain: int | None = None,
     lock_timeout: str = "250ms",
     statement_timeout: str = "2s",
     read_only: bool = False,
     commit: bool = False,
 ) -> Iterator[tuple[psycopg.Connection[Any], psycopg.Cursor[Any]]]:
-    """Unified fail-closed tenant DB transaction with RLS GUC, timeouts, and error mapping."""
+    """Unified fail-closed tenant DB transaction with RLS GUCs, timeouts, and error mapping."""
     tid = validate_tenant_slug(tenant_id)
+    validated_scopes = validate_access_scopes(access_scopes)
+    scopes_csv = ",".join(validated_scopes)
     with pool.connection() as conn:
         try:
             with conn.cursor() as cur:
@@ -177,6 +198,10 @@ def tenant_transaction(
                 cur.execute(
                     "SELECT pg_catalog.set_config('graphlode.tenant_id', %s, true);",
                     (tid,),
+                )
+                cur.execute(
+                    "SELECT pg_catalog.set_config('graphlode.access_scopes', %s, true);",
+                    (scopes_csv,),
                 )
                 if advisory_lock_domain is not None:
                     cur.execute(
@@ -237,6 +262,7 @@ def audit_log(logger: logging.Logger, event: str, **fields: Any) -> None:
 
 __all__ = [
     "FORBIDDEN_CREDENTIAL_SUBSTRINGS",
+    "LOCK_DOMAIN_BRAIN_AUDIT",
     "LOCK_DOMAIN_LEDGER",
     "LOCK_DOMAIN_METADATA",
     "LOCK_DOMAIN_OPS",
@@ -246,6 +272,7 @@ __all__ = [
     "read_env_or_file",
     "resolve_role_dsn",
     "tenant_transaction",
+    "validate_access_scopes",
     "validate_cli_dsn",
     "validate_secret_value",
     "validate_tenant_slug",

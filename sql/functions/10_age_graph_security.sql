@@ -711,12 +711,12 @@ BEGIN
 END;
 $$;
 
--- 5. Updated Zero-SSH tenant offboarding (purges `chain_checkpoints` + all tenant tables + AGE graph)
+-- 5. Updated Zero-SSH tenant offboarding (purges `graphlode_brain.*` + `graphlode_ops.*` + `graphlode.*` + AGE graph)
 CREATE OR REPLACE FUNCTION graphlode.deprovision_tenant_graph(p_tenant_id TEXT)
 RETURNS VOID
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, ag_catalog, graphlode, graphlode_ops, extensions
+SET search_path = pg_catalog, ag_catalog, graphlode, graphlode_ops, graphlode_brain, extensions
 AS $$
 DECLARE
     v_prev_tid TEXT;
@@ -736,6 +736,12 @@ BEGIN
         );
     END IF;
 
+    -- Acquire canonical per-tenant advisory locks in strict order: 1 -> 0 -> 2 -> 3
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_tenant_id, 1));
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_tenant_id, 0));
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_tenant_id, 2));
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_tenant_id, 3));
+
     v_prev_tid := COALESCE(pg_catalog.current_setting('graphlode.tenant_id', true), '');
     PERFORM pg_catalog.set_config('graphlode.tenant_id', p_tenant_id, true);
 
@@ -743,6 +749,14 @@ BEGIN
        SET allowed_tenant_ids = pg_catalog.array_remove(allowed_tenant_ids, p_tenant_id)
      WHERE allowed_tenant_ids IS NOT NULL
        AND allowed_tenant_ids @> ARRAY[p_tenant_id];
+
+    -- Purge v2.0 `graphlode_brain` bottom-up (owner DELETE policies permit cleanup across all scopes)
+    DELETE FROM graphlode_brain.audit_trail   WHERE tenant_id = p_tenant_id;
+    DELETE FROM graphlode_brain.evidence_docs WHERE tenant_id = p_tenant_id;
+    DELETE FROM graphlode_brain.mined_rules   WHERE tenant_id = p_tenant_id;
+    DELETE FROM graphlode_brain.process_maps  WHERE tenant_id = p_tenant_id;
+    DELETE FROM graphlode_brain.edges         WHERE tenant_id = p_tenant_id;
+    DELETE FROM graphlode_brain.nodes         WHERE tenant_id = p_tenant_id;
 
     DELETE FROM graphlode_ops.chain_checkpoints   WHERE tenant_id = p_tenant_id;
     DELETE FROM graphlode_ops.triage_queue        WHERE tenant_id = p_tenant_id;

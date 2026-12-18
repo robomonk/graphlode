@@ -44,6 +44,9 @@ DECLARE
 BEGIN
     EXECUTE format('REVOKE CREATE ON DATABASE %I FROM PUBLIC', db_name);
     EXECUTE format('GRANT CREATE ON DATABASE %I TO graphlode_owner', db_name);
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'graphlode_brain') THEN
+        EXECUTE 'REVOKE ALL ON SCHEMA graphlode_brain FROM PUBLIC, graphlode_control, graphlode_graph_writer';
+    END IF;
     EXECUTE format(
         'ALTER DATABASE %I SET search_path = pg_catalog, ag_catalog, graphlode, extensions',
         db_name

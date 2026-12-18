@@ -22,6 +22,7 @@ from graphlode.db.errors import (
 )
 from graphlode.db.tx import (
     FORBIDDEN_CREDENTIAL_SUBSTRINGS,
+    LOCK_DOMAIN_BRAIN_AUDIT,
     LOCK_DOMAIN_LEDGER,
     LOCK_DOMAIN_METADATA,
     LOCK_DOMAIN_OPS,
@@ -30,6 +31,7 @@ from graphlode.db.tx import (
     configure_json_logging,
     read_env_or_file,
     tenant_transaction,
+    validate_access_scopes,
     validate_cli_dsn,
     validate_secret_value,
     validate_tenant_slug,
@@ -52,6 +54,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "FORBIDDEN_CREDENTIAL_SUBSTRINGS",
+    "LOCK_DOMAIN_BRAIN_AUDIT",
     "LOCK_DOMAIN_LEDGER",
     "LOCK_DOMAIN_METADATA",
     "LOCK_DOMAIN_OPS",
@@ -76,6 +79,7 @@ __all__ = [
     "read_env_or_file",
     "run_migrations",
     "tenant_transaction",
+    "validate_access_scopes",
     "validate_cli_dsn",
     "validate_secret_value",
     "validate_tenant_slug",
