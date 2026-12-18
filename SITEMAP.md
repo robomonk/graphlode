@@ -2,10 +2,10 @@
 
 Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and drift reviews.
 
-## 1. Active Engineering, Operations & Scope Governance (`v4.4` / `v0.2.1`)
+## 1. Active Engineering, Operations & Scope Governance (`v5.0` / `v2.0` Company Brain + Frozen `v0.2.1`)
 - [README.md](./README.md) — Day-1 Quickstart (`archive-pov` & `private-vlan`), architecture overview, `GL001`–`GL010` constraint matrix, domain glossary, and dual-versioning guide.
-- [AGENTS.md](./AGENTS.md) — Immutable repository engineering laws (`v4.4`): `<25` (`7 / 24`) hash-pinned permissive SBOM with codified narrow `psycopg*` (`LGPL-3.0-only`) carve-out, ratified `7` `graphlode` + `7` `graphlode_ops` tables, PostgreSQL `SAVEPOINT`, `FORCE RLS`, parameterized AGE isolation, `private-vlan`/`archive-pov` profiles, and `mail.mt_note` non-leakage.
-- [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md) — Frozen Elephant scope, YAGNI cut-list, ratified `7` core tables + `GL001`–`GL010`, and `ESC-02` covered-delivery memo segregation.
+- [AGENTS.md](./AGENTS.md) — Immutable repository engineering laws (`v5.0`): `<25` (`7 / 24`) hash-pinned permissive SBOM with codified narrow `psycopg*` (`LGPL-3.0-only`) carve-out, additive `graphlode_brain` Two-Tier Hybrid Graph (`ESC-08`), Customer Validation Sign-Off Gate (`ESC-09`), Two-Speed Learning & Quarterly Certification Gate (`ESC-10`), Opt-In Connector Sidecars (`ESC-11`), `FORCE RLS`, parameterized AGE isolation, `private-vlan`/`archive-pov` profiles, and `mail.mt_note` non-leakage.
+- [docs/PRODUCT_INVARIANTS.md](./docs/PRODUCT_INVARIANTS.md) — Active `v5.0` Elephant scope, YAGNI freeze, Two-Loop commercial invariants, and ratified Module `01`–`11` lineage.
 - [docs/OPERATIONS.md](./docs/OPERATIONS.md) — Production install (`docker-compose.private-vlan.override.yml.example`), RBAC/session auth, upgrades (`graphlode-migrate`), atomic `--snapshot`/`--restore` DR runbook, secret rotation, `worker-vlan`, dead-letter triage, Zero-SSH tenant offboarding, and Customer Shared-Responsibility (`CUEC`) matrix.
 - [docs/milestone_report_master_memory_v0_2_0.md](./docs/milestone_report_master_memory_v0_2_0.md) — Active `v0.2.1` Elephant Master Handoff Memory covering shipped `v0.1.4` -> `v0.2.0` -> `v0.2.1` and locked `v0.2.2` UI / `v0.3.0` DFSDT QLoRA + Opt-In MCP Sidecar / `v0.3.x`+ SOC 2 roadmap commitments.
 - [docs/milestone_report_master_memory_v0_1_3.md](./docs/milestone_report_master_memory_v0_1_3.md) — Historical `v0.1.3` Master Handoff Memory (`219d500`, `12` SQL migrations, `107/107` tests @ `90.08%`).
@@ -22,19 +22,15 @@ Maintained automatically during Elephant-Goldfish Model (`EGM`) drafting and dri
   - [docs/designs/08_v0_1_3_enclave_c_intake_hardening.md](./docs/designs/08_v0_1_3_enclave_c_intake_hardening.md) — `v0.1.3` Enclave C Intake & Black-Box Settlement Hardening (`DEFECT-2026-007`..`011`).
   - [docs/designs/09_v0_1_4_enclave_c_parser_waiver_scrubber_hardening.md](./docs/designs/09_v0_1_4_enclave_c_parser_waiver_scrubber_hardening.md) — `v0.1.4` Enclave C Parser, Waiver, Scrubber & Manifest Hardening (`DEFECT-2026-012`..`015`).
   - [docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md](./docs/designs/10_v0_2_0_sop_savepoint_and_commercial_engine.md) — `v0.2.0` Declarative SOP-SAVEPOINT (`tenant_sop_predicates`, `GL010`) & Commercial Engine (`DEFECT-2026-016`..`017`) + `v0.2.1` Security, Concurrency, SQL Modularization (`sql/functions/`), RBAC, `worker-vlan`, and `private-vlan` TLS Hardening.
+  - [docs/designs/11_v2_0_company_brain_platform.md](./docs/designs/11_v2_0_company_brain_platform.md) — `v2.0` Sovereign Company Brain Platform (`v5.0` / `ESC-08`–`ESC-11`): additive `graphlode_brain` Two-Tier Hybrid Graph, Front-Door Process & Policy Miner (4 conflict/quality detectors), Customer Validation Workbench (`Screen D`), Connector #1 (Odoo 19), `strip_thinking_for_user()`, and Quarterly Model Certification Harness.
 
-## 2. Canonical Empirical Validation Artifacts & Strategic Roadmap (`founder/` — v4.2 / v4.4)
-- [founder/roadmap.md](./founder/roadmap.md) — Re-baselined `v0.1.4` -> `v0.2.1` -> `v0.4.0` Product, Sovereignty & Commercial Roadmap (`v0.2.2` Workbench UI Polish, Sprint 2 real-data PoVs, `v0.3.0` DFSDT QLoRA + Opt-In MCP Sidecar, `v0.3.x`/`v0.4.0` Enterprise OIDC/SOC 2 Type I & HaloPSA).
-- [founder/CONTEXT.md](./founder/CONTEXT.md) & [founder/idea.md](./founder/idea.md) — Scrubbed v4.2 business context and product definition.
-- [founder/board.md](./founder/board.md) & `founder/board/{brief.md, monopoly.md, offers.md, product.md}` — Post-empirical Board evaluation (`7.7/10`, `8/8/7`, 7-gate checklist).
-- [founder/competitors.md](./founder/competitors.md) & [founder/competitors.csv](./founder/competitors.csv) — Bottom-up GCC/ANZ/UK External-Odoo vs. HaloPSA market verification & competitor teardown.
-- [founder/customer.json](./founder/customer.json), [founder/pitch.md](./founder/pitch.md), [founder/pitch-v1.md](./founder/pitch-v1.md) — Phase-1A External-Odoo + CISO buyer personas and Charter pitch.
-- [founder/panel/results.md](./founder/panel/results.md) (mirrored at [founder/results.md](./founder/results.md)) — 100-buyer v4.2 panel (`98/100` buy; `20/20` CISOs), plus archived 20-buyer v4.1 baseline ([founder/results_quick20_v4_1.md](./founder/results_quick20_v4_1.md)).
-- [founder/pricing.md](./founder/pricing.md) & [founder/pricing-curve.md](./founder/pricing-curve.md) — 100-buyer Van Westendorp (`A$2,008.50–A$7,510.79`) & `A$5,000/mo` BYO-VPC revenue optimization.
-- [founder/offer.md](./founder/offer.md) — *The Sovereign Zero-Trust AYCE Margin & SLA Recovery Charter*.
-- [founder/cfo.md](./founder/cfo.md), [founder/cfo-sources.md](./founder/cfo-sources.md), [founder/numbers.json](./founder/numbers.json) — Bottom-up unit economics (`76.5%` contribution, `7`-MSP break-even, `A$112,124` Month-6 trough).
+## 2. Canonical Empirical Validation Artifacts & Strategic Roadmap (`founder/` — `v5.0` Company Brain Pivot)
+- [founder/CONTEXT.md](./founder/CONTEXT.md) — `v5.0` Sovereign Executable Company Brain strategy, Two-Loop Fast/Slow model, `tau-bench` (`3,650` eps) + `CRMArena-Pro` (`660` blind tasks) empirical evidence.
+- [founder/roadmap.md](./founder/roadmap.md) — `v5.0` Sequenced Execution Roadmap (Phase 1B complete -> `v2.0` Core Platform -> 14-Day Paid Diagnostics -> Core + Quarterly Model Evolution Upsell).
+- [founder/idea.md](./founder/idea.md), [founder/offer.md](./founder/offer.md), [founder/pricing.md](./founder/pricing.md), [founder/cfo.md](./founder/cfo.md), [founder/business-plan.md](./founder/business-plan.md), [founder/one-pager.md](./founder/one-pager.md), [founder/board.md](./founder/board.md), [founder/competitors.md](./founder/competitors.md), [founder/launch.md](./founder/launch.md), [founder/marketing.md](./founder/marketing.md), [founder/ops.md](./founder/ops.md) — Active `v5.0` commercial & board validation pack.
 
-## 3. Historical Snapshots (`docs/archive/v4_0/` — Do Not Reference in Active Specs)
+## 3. Historical Snapshots (`docs/archive/` — Do Not Reference in Active Specs)
+- `docs/archive/v4_2_founder/` — Archived pre-pivot `v4.2` MSP/External-Odoo-only founder pack (`100`-buyer panel, AYCE billing charter).
 - `docs/archive/v4_0/graphlode_master_context_technical_moat_v4_0.md`
 - `docs/archive/v4_0/graphlode_sovereign_technical_stack_methodology_specification_v4_0.md`
 - `docs/archive/v4_0/idea_v4_0.md`
