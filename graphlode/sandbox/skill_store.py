@@ -187,6 +187,43 @@ class SkillProjectionStore:
             os.chmod(target, 0o600)
         return target
 
+    def project_brain_markdown(self, tenant_id: str, markdown: str) -> Path:
+        """Atomically materialize `<skills>/<tenant_id>/brain/company_brain_skill.md` (0600)."""
+        tid = validate_tenant_slug(tenant_id)
+        t_dir = self.tenant_skills_dir(tid)
+        t_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(t_dir, 0o700)
+        brain_dir = t_dir / "brain"
+        brain_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(brain_dir, 0o700)
+
+        target = brain_dir / "company_brain_skill.md"
+        rendered = markdown.encode("utf-8")
+        with self._get_path_lock(tid, "__company_brain__"):
+            tmp_file = brain_dir / f".company_brain_skill.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_file, flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(rendered)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("Short write while materializing brain skill projection")
+                    written += n
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                tmp_file.unlink(missing_ok=True)
+                raise
+            else:
+                os.close(fd)
+
+            os.replace(tmp_file, target)
+            os.chmod(target, 0o600)
+        return target
+
     def remove_skill_md(self, tenant_id: str, rule_slug: str) -> bool:
         """Remove a projected <rule_slug>.md file if present."""
         tid = validate_tenant_slug(tenant_id)

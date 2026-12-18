@@ -31,6 +31,7 @@ from graphlode.adapters.odoo_rpc import (
 from graphlode.db.tx import read_env_or_file
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", flags=re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<\s*(/)?\s*think(?:\b[^>]*)?>?", flags=re.IGNORECASE)
 _MAX_SUN_PATH_BYTES = 108
 _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=4,
@@ -56,7 +57,7 @@ class VllmConfig:
     allowed_origins: frozenset[str] = frozenset()
     allowed_uds_root: Path = Path("/var/lib/graphlode")
     api_key: str | None = None
-    chat_model: str = "Qwen/Qwen2.5-14B-Instruct-AWQ"
+    chat_model: str = "Qwen/Qwen3-8B"
     embed_model: str = "bge-m3"
     ca_bundle_path: Path | None = None
     chat_timeout_sec: float = 8.0
@@ -73,10 +74,7 @@ class VllmConfig:
         raw_allowed = os.environ.get("GRAPHLODE_VLLM_ALLOWED_ORIGINS", "")
         allowed = frozenset(part.strip() for part in raw_allowed.split(",") if part.strip())
         raw_key = read_env_or_file("GRAPHLODE_VLLM_API_KEY", "") or None
-        chat_mod = (
-            os.environ.get("GRAPHLODE_VLLM_CHAT_MODEL", "").strip()
-            or "Qwen/Qwen2.5-14B-Instruct-AWQ"
-        )
+        chat_mod = os.environ.get("GRAPHLODE_VLLM_CHAT_MODEL", "").strip() or "Qwen/Qwen3-8B"
         emb_mod = os.environ.get("GRAPHLODE_VLLM_EMBED_MODEL", "").strip() or "bge-m3"
         raw_ca = os.environ.get("GRAPHLODE_VLLM_CA_BUNDLE", "").strip()
         ca_path = Path(raw_ca) if raw_ca else None
@@ -443,6 +441,118 @@ class _VllmHttpTransport:
         return decoded
 
 
+@dataclass(frozen=True)
+class VllmChatResponse:
+    """Decoupled user-facing output & private reasoning trace (ESC-09, Bhambri et al. ACL 2026)."""
+
+    content: str
+    reasoning_trace: str | None
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+
+
+def has_thinking_leak(text: str) -> bool:
+    """Return True if any `<think>` / `</think>` tag or truncated fragment appears in text."""
+    return bool(text) and (_THINK_TAG_RE.search(text) is not None)
+
+
+def _sanitize_json_thinking_leaves(value: Any) -> Any:
+    """Recursively strip `<think>` leaks from JSON string values (defeats \\u003cthink\\u003e)."""
+    if isinstance(value, str):
+        return strip_thinking_for_user(value) if has_thinking_leak(value) else value
+    if isinstance(value, list):
+        return [_sanitize_json_thinking_leaves(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_json_thinking_leaves(v) for k, v in value.items()}
+    return value
+
+
+def split_thinking_and_output(
+    raw_text: str,
+    *,
+    reasoning_content: str | None = None,
+) -> tuple[str, str]:
+    """Single-pass depth-tracking fail-closed splitter for private model reasoning (ESC-09).
+
+    Handles:
+    1. Separate vLLM/OpenAI `reasoning_content` field (kept strictly in private trace).
+    2. Complete and arbitrarily nested `<think>...</think>` blocks (including truncated nested).
+    3. Unmatched leading `</think>` when the chat template injects `<think>` in the prompt.
+    4. Truncated unclosed `<think>...` or partial `<think` fragments (stripped to EOF fail-closed).
+    5. Multiple malformed/attributed tags (`</think x>`, `<think y>`), never leaking trailing CoT.
+    """
+    thoughts: list[str] = []
+    if isinstance(reasoning_content, str) and reasoning_content.strip():
+        thoughts.append(reasoning_content.strip())
+
+    text = raw_text or ""
+    out_parts: list[str] = []
+    thought_buf: list[str] = []
+    depth = 0
+    cursor = 0
+
+    for match in _THINK_TAG_RE.finditer(text):
+        seg = text[cursor : match.start()]
+        is_close = match.group(1) == "/"
+        is_complete_tag = match.group(0).endswith(">")
+
+        if not is_close:
+            if depth == 0:
+                if seg:
+                    out_parts.append(seg)
+            elif seg:
+                thought_buf.append(seg)
+            if not is_complete_tag:
+                tail = text[match.end() :].strip()
+                if tail:
+                    thought_buf.append(tail)
+                depth = max(depth, 1)
+                cursor = len(text)
+                break
+            depth += 1
+        else:
+            if depth > 0:
+                if seg:
+                    thought_buf.append(seg)
+                depth -= 1
+                if depth == 0:
+                    joined = "".join(thought_buf).strip()
+                    if joined:
+                        thoughts.append(joined)
+                    thought_buf.clear()
+            else:
+                prior = ("".join(out_parts) + seg).strip()
+                if prior:
+                    thoughts.append(prior)
+                out_parts.clear()
+        cursor = match.end()
+
+    tail_seg = text[cursor:]
+    if depth > 0:
+        if tail_seg:
+            thought_buf.append(tail_seg)
+        joined_tail = "".join(thought_buf).strip()
+        if joined_tail:
+            thoughts.append(joined_tail)
+    elif tail_seg:
+        out_parts.append(tail_seg)
+
+    clean = "".join(out_parts).strip()
+    return clean, "\n\n".join(thoughts).strip()
+
+
+def strip_thinking_for_user(
+    raw_text: str,
+    *,
+    reasoning_content: str | None = None,
+) -> str:
+    """Fail-closed helper stripping private `<think>` / `reasoning_content` before user output."""
+    clean, _ = split_thinking_and_output(raw_text, reasoning_content=reasoning_content)
+    return clean
+
+
 class VllmInferenceClient:
     """OpenAI-compatible /v1/chat/completions JSON client over SSRF-pinned HTTP/HTTPS or UDS."""
 
@@ -458,10 +568,102 @@ class VllmInferenceClient:
             ssl_context=ssl_context,
             addrinfo_resolver=addrinfo_resolver,
         )
+        self._thread_local = threading.local()
 
     @property
     def config(self) -> VllmConfig:
         return self._transport.config
+
+    @property
+    def last_reasoning_trace(self) -> str | None:
+        """Private reasoning trace captured from this thread's most recent chat call, if any."""
+        val = getattr(self._thread_local, "last_reasoning_trace", None)
+        return str(val) if isinstance(val, str) and val else None
+
+    @staticmethod
+    def _extract_reasoning_content(msg: Mapping[str, Any]) -> str | None:
+        raw_rc = msg.get("reasoning_content")
+        if not isinstance(raw_rc, str) or not raw_rc.strip():
+            raw_rc = msg.get("reasoning")
+        if isinstance(raw_rc, str) and raw_rc.strip():
+            return raw_rc.strip()
+        return None
+
+    def chat_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+        timeout_sec: float | None = None,
+        enable_thinking: bool = True,
+    ) -> VllmChatResponse:
+        """Call /v1/chat/completions and return thinking-stripped user text + private trace."""
+        self._thread_local.last_reasoning_trace = None
+        eff_timeout = timeout_sec if timeout_sec is not None else self.config.chat_timeout_sec
+        payload: dict[str, Any] = {
+            "model": self.config.chat_model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        }
+        t0 = time.perf_counter()
+        envelope = self._transport.post_json(
+            "/v1/chat/completions",
+            payload,
+            timeout_sec=eff_timeout,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        choices = envelope.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+            raise VllmTransportError("Missing choices[0] in vLLM /v1/chat/completions response")
+        msg = choices[0].get("message")
+        if not isinstance(msg, Mapping):
+            raise VllmTransportError("Missing choices[0].message object in vLLM response")
+        raw_content = msg.get("content")
+        reasoning_raw = self._extract_reasoning_content(msg)
+        if raw_content is None:
+            if reasoning_raw is None:
+                raise VllmTransportError(
+                    "Missing choices[0].message.content string in vLLM response"
+                )
+            raw_content_str = ""
+        elif isinstance(raw_content, str):
+            raw_content_str = raw_content
+        else:
+            raise VllmTransportError("Missing choices[0].message.content string in vLLM response")
+
+        clean_text, private_trace = split_thinking_and_output(
+            raw_content_str,
+            reasoning_content=reasoning_raw,
+        )
+        self._thread_local.last_reasoning_trace = private_trace or None
+
+        usage = envelope.get("usage")
+        prompt_toks = 0
+        completion_toks = 0
+        if isinstance(usage, Mapping):
+            raw_pt = usage.get("prompt_tokens", 0)
+            raw_ct = usage.get("completion_tokens", 0)
+            if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
+                prompt_toks = raw_pt
+            if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct >= 0:
+                completion_toks = raw_ct
+
+        return VllmChatResponse(
+            content=clean_text,
+            reasoning_trace=private_trace or None,
+            model=str(envelope.get("model") or self.config.chat_model),
+            prompt_tokens=prompt_toks,
+            completion_tokens=completion_toks,
+            latency_ms=latency_ms,
+        )
 
     def chat_json(
         self,
@@ -470,7 +672,9 @@ class VllmInferenceClient:
         user_prompt: str,
         max_tokens: int = 1024,
         timeout_sec: float | None = None,
+        enable_thinking: bool | None = None,
     ) -> dict[str, Any]:
+        self._thread_local.last_reasoning_trace = None
         eff_timeout = timeout_sec if timeout_sec is not None else self.config.chat_timeout_sec
         payload: dict[str, Any] = {
             "model": self.config.chat_model,
@@ -482,6 +686,8 @@ class VllmInferenceClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
         envelope = self._transport.post_json(
             "/v1/chat/completions",
             payload,
@@ -491,10 +697,19 @@ class VllmInferenceClient:
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
             raise VllmTransportError("Missing choices[0] in vLLM /v1/chat/completions response")
         msg = choices[0].get("message")
-        if not isinstance(msg, Mapping) or not isinstance(msg.get("content"), str):
+        if not isinstance(msg, Mapping):
+            raise VllmTransportError("Missing choices[0].message.content string in vLLM response")
+        reasoning_raw = self._extract_reasoning_content(msg)
+        if not isinstance(msg.get("content"), str):
+            self._thread_local.last_reasoning_trace = reasoning_raw
             raise VllmTransportError("Missing choices[0].message.content string in vLLM response")
 
-        content_str = msg["content"].strip()
+        content_str, private_trace = split_thinking_and_output(
+            msg["content"],
+            reasoning_content=reasoning_raw,
+        )
+        self._thread_local.last_reasoning_trace = private_trace or None
+
         fence_match = _JSON_FENCE_RE.match(content_str)
         if fence_match is not None:
             content_str = fence_match.group(1).strip()
@@ -508,7 +723,9 @@ class VllmInferenceClient:
 
         if not isinstance(parsed, dict):
             raise VllmTransportError("vLLM chat_json output must be a JSON object")
-        return parsed
+        sanitized = _sanitize_json_thinking_leaves(parsed)
+        assert isinstance(sanitized, dict)
+        return sanitized
 
 
 class VllmEmbeddingProvider:

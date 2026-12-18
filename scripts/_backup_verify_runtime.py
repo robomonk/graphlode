@@ -49,8 +49,8 @@ def seed_source(sock: str, mig_pw: str, ctrl_pw: str, app_pw: str) -> None:
 
     expected_migs = len(discover_migrations())
     expected_fns = len(discover_function_modules())
-    assert expected_migs >= 14, f"Expected >= 14 migrations, discovered={expected_migs}"
-    assert expected_fns >= 6, f"Expected >= 6 function modules, discovered={expected_fns}"
+    assert expected_migs >= 15, f"Expected >= 15 migrations, discovered={expected_migs}"
+    assert expected_fns >= 7, f"Expected >= 7 function modules, discovered={expected_fns}"
     applied = run_migrations(mig_dsn, app_password=app_pw, control_password=ctrl_pw)
     assert len(applied) == expected_migs + expected_fns, (
         f"Expected {expected_migs + expected_fns} migrations+functions, applied={applied}"
@@ -296,6 +296,70 @@ def seed_source(sock: str, mig_pw: str, ctrl_pw: str, app_pw: str) -> None:
                 (str(evt_id), str(ent_id)),
             )
             assert cur.fetchone() is not None
+
+            # Seed v2.0.0 graphlode_brain Two-Tier Hybrid Graph + approved rule + audit row
+            cur.execute("SELECT set_config('graphlode.access_scopes', 'org:default', true);")
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.nodes (
+                    tenant_id, node_id, node_type, external_id, display_name,
+                    attributes, source_system
+                ) VALUES (
+                    %s, 'product:SKU-BAK', 'Product', 'SKU-BAK', 'Backup Core Server',
+                    '{"list_price": 1000.0}'::jsonb, 'odoo_ext'
+                );
+                """,
+                (tid,),
+            )
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.evidence_docs (
+                    tenant_id, evidence_id, source_system, doc_type, external_id,
+                    title, body_text, linked_node_id
+                ) VALUES (
+                    %s, 'ev:bak:pol1', 'odoo_ext', 'PolicyDoc', 'POL-BAK-1',
+                    'Backup Discount Policy', 'Maximum 10%% discount for SKU-BAK.',
+                    'product:SKU-BAK'
+                );
+                """,
+                (tid,),
+            )
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.mined_rules (
+                    tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
+                    severity, ast_predicate, source_kind, source_doc_id, status
+                ) VALUES (
+                    %s, 'rule_bak_qtycap', 'MUTATION_GUARD', 'product_quantity_cap',
+                    'Backup Quantity Cap', 'Limit SKU-BAK to 5 units.',
+                    'BLOCK',
+                    '{"op":"collection_qty_cap","collection_path":"line_items","id_field":"product_id","target_id":"SKU-BAK","qty_field":"quantity","max_qty":5}'::jsonb,
+                    'DOCUMENT_MINED', 'ev:bak:pol1', 'DRAFT'
+                );
+                """,
+                (tid,),
+            )
+            cur.execute(
+                """
+                UPDATE graphlode_brain.mined_rules
+                   SET status = 'CUSTOMER_APPROVED',
+                       approved_by = 'sdm@bak',
+                       approved_at = now()
+                 WHERE tenant_id = %s AND rule_id = 'rule_bak_qtycap';
+                """,
+                (tid,),
+            )
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.audit_trail (
+                    tenant_id, event_type, actor, subject_id, verdict, payload
+                ) VALUES (
+                    %s, 'RULE_SIGN_OFF_DECISION', 'sdm@bak', 'rule_bak_qtycap',
+                    'CUSTOMER_APPROVED', '{"rule_id":"rule_bak_qtycap"}'::jsonb
+                );
+                """,
+                (tid,),
+            )
             ac.commit()
 
 
@@ -314,12 +378,36 @@ def verify_restored(
     with psycopg.connect(mig_dsn, autocommit=True) as mc, mc.cursor() as mcur:
         mcur.execute("SELECT count(*) FROM graphlode.schema_migrations;")
         mrow = mcur.fetchone()
-        assert mrow is not None and int(mrow[0]) >= 14, f"Expected >= 14 migrations, got {mrow}"
+        assert mrow is not None and int(mrow[0]) >= 15, f"Expected >= 15 migrations, got {mrow}"
         mcur.execute("SELECT count(*) FROM graphlode_ops.schema_functions;")
         frow = mcur.fetchone()
-        assert frow is not None and int(frow[0]) >= 6, f"Expected >= 6 function modules, got {frow}"
+        assert frow is not None and int(frow[0]) >= 7, f"Expected >= 7 function modules, got {frow}"
+        # Verify graphlode_brain stays revoked from graphlode_control & graphlode_graph_writer
+        for restricted_role in ("graphlode_control", "graphlode_graph_writer"):
+            mcur.execute(
+                "SELECT has_schema_privilege(%s, 'graphlode_brain', 'USAGE');",
+                (restricted_role,),
+            )
+            assert mcur.fetchone() == (False,), (
+                f"{restricted_role} must NOT have USAGE on graphlode_brain after restore"
+            )
 
     skill_store = SkillProjectionStore(runtime_dir=Path(blank_skills_dir))
+    from typing import cast
+
+    from psycopg_pool import ConnectionPool
+
+    from graphlode.brain.store import project_brain_skill_md
+    from graphlode.sandbox.engine import ConnectionCheckoutPool
+
+    with ConnectionPool(conninfo=app_dsn, min_size=1, max_size=2, open=True) as brain_pool:
+        for tid in ("tenant_bak_au", "tenant_bak_sa"):
+            brain_proj = project_brain_skill_md(
+                cast(ConnectionCheckoutPool, brain_pool), tid, skill_store=skill_store
+            )
+            assert brain_proj is not None, f"Brain skill recovery returned None for {tid}"
+            md_text, md_path = brain_proj
+            assert md_path.is_file() and "rule_bak_qtycap" in md_text
 
     with psycopg.connect(app_dsn, autocommit=False) as dir_ac, dir_ac.cursor() as dcur:
         dcur.execute(
@@ -447,6 +535,43 @@ def verify_restored(
 
                 cur.execute("SELECT * FROM graphlode_ops.probe_candidate_batches('[]'::jsonb);")
                 assert cur.fetchall() == []
+
+                # Verify restored graphlode_brain audit chain, SAVEPOINT rule & fail-closed doc gate
+                cur.execute("SELECT set_config('graphlode.access_scopes', 'org:default', true);")
+                cur.execute("SELECT * FROM graphlode_brain.verify_brain_audit_chain(%s);", (tid,))
+                brain_chain = cur.fetchone()
+                assert brain_chain == (True, 1, None, None, None), (
+                    f"Restored graphlode_brain audit chain failed for {tid}: {brain_chain}"
+                )
+                cur.execute(
+                    "SELECT * FROM graphlode_brain.verify_brain_audit_chain_tail(%s);",
+                    (tid,),
+                )
+                brain_tail = cur.fetchone()
+                assert brain_tail is not None and brain_tail[0] is True, (
+                    f"Restored graphlode_brain tail verification failed for {tid}: {brain_tail}"
+                )
+                cur.execute(
+                    """
+                    SELECT rule_id, violation_code
+                      FROM graphlode_brain.sp_verify_payload(
+                          %s,
+                          '{"line_items":[{"product_id":"SKU-BAK","quantity":9}]}'::jsonb
+                      );
+                    """,
+                    (tid,),
+                )
+                assert cur.fetchall() == [("rule_bak_qtycap", "CB_QUANTITY_CAP_EXCEEDED")]
+                cur.execute(
+                    """
+                    SELECT violation_code
+                      FROM graphlode_brain.sp_verify_data_access(
+                          %s, 'EXTERNAL_CUSTOMER', 'c1', 'EVIDENCE_DOC', 'ev:bak:pol1'
+                      );
+                    """,
+                    (tid,),
+                )
+                assert cur.fetchall() == [("CB_CONFIDENTIAL_INTERNAL_DOC",)]
 
                 cur.execute(
                     "SELECT source_model, last_external_id, synced_count "
@@ -663,6 +788,28 @@ def verify_restored(
                 (str(uuid.uuid4()),),
             )
             assert cur.fetchone() is not None
+            cur.execute("SELECT set_config('graphlode.access_scopes', 'org:default', true);")
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.nodes (
+                    tenant_id, node_id, node_type, external_id, display_name,
+                    attributes, source_system
+                ) VALUES (
+                    'tenant_post_restore', 'node:post:1', 'Account', 'POST-1',
+                    'Post Restore Account', '{}'::jsonb, 'odoo_ext'
+                );
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.audit_trail (
+                    tenant_id, event_type, actor, subject_id, verdict, payload
+                ) VALUES (
+                    'tenant_post_restore', 'POST_RESTORE_TEST', 'sdm@bak',
+                    'node:post:1', 'OK', '{}'::jsonb
+                );
+                """
+            )
         ac.commit()
 
     # Verify COMMERCIAL_APPROVER GL004/GL003 & deprovision_tenant_graph post-restore
@@ -737,9 +884,29 @@ def verify_restored(
         ccur2.execute("SELECT graphlode.deprovision_tenant_graph('tenant_post_restore');")
         cc2.commit()
 
+    # Verify deprovision_tenant_graph purged all graphlode_brain rows for tenant_post_restore
+    with psycopg.connect(mig_dsn, autocommit=True) as mc2, mc2.cursor() as mcur2:
+        for tbl in (
+            "nodes",
+            "edges",
+            "evidence_docs",
+            "process_maps",
+            "mined_rules",
+            "audit_trail",
+            "audit_checkpoints",
+        ):
+            mcur2.execute(
+                f"SELECT count(*) FROM graphlode_brain.{tbl} "
+                "WHERE tenant_id = 'tenant_post_restore';"
+            )
+            assert mcur2.fetchone() == (0,), (
+                f"graphlode_brain.{tbl} still has rows after deprovision_tenant_graph!"
+            )
+
     print(
-        "  OK: Restored SHA-256 chains, tail checkpoints, outbox RLS/GL009, GL010, "
-        "graphlode_graph_writer AGE graphs, .md skill recovery, and offboarding verified."
+        "  OK: Restored SHA-256 chains, graphlode_brain FORCE RLS/SAVEPOINT/audit chains, "
+        "tail checkpoints, outbox RLS/GL009, GL010, graphlode_graph_writer AGE graphs, "
+        ".md skill recovery, and offboarding verified."
     )
 
 

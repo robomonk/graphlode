@@ -554,7 +554,14 @@ def test_50_ticket_cumulative_gl006_prepaid_neutralization_active_slug_and_p95_l
         assert last_rep.delta_hard_cash == Decimal("2200.00")  # 10 * 1.00h * 220.00 STANDARD rate
 
         p95_probe = sorted(probe_ms)[int(len(probe_ms) * 0.95)]
-        probe_budget = 50.0 if (os.cpu_count() or 2) >= 8 and sys.gettrace() is None else 95.0
+        cov_active = sys.gettrace() is not None or (
+            hasattr(sys, "monitoring")
+            and sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is not None
+        )
+        if (os.cpu_count() or 2) >= 8 and not cov_active:
+            probe_budget = 50.0
+        else:
+            probe_budget = 120.0 if cov_active else 95.0
         assert p95_probe < probe_budget, (
             f"50-ticket probe p95={p95_probe:.2f}ms >= {probe_budget}ms"
         )

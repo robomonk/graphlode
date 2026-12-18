@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from graphlode.db.tx import validate_access_scopes
 from graphlode.sandbox.outbox import validate_tenant_slug
@@ -195,6 +195,20 @@ class BrainEdgeIn(_StrictBrainModel):
         return _validate_single_scope(value)
 
 
+def validate_evidence_id(evidence_id: str) -> str:
+    """Validate Tier-2 evidence_id against path-traversal, backslash, and control-byte attacks."""
+    cleaned = evidence_id.strip()
+    if not cleaned or len(cleaned) > 256:
+        raise ValueError("evidence_id must be 1..256 non-whitespace characters")
+    if "\\" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"evidence_id {cleaned!r} contains prohibited control or backslash chars")
+    if cleaned.startswith("/") or cleaned.endswith("/") or "//" in cleaned:
+        raise ValueError(f"evidence_id {cleaned!r} contains leading, trailing, or duplicate '/'")
+    if any(seg in {".", ".."} for seg in cleaned.split("/")):
+        raise ValueError(f"evidence_id {cleaned!r} must not contain '.' or '..' traversal segments")
+    return cleaned
+
+
 class BrainEvidenceDocIn(_StrictBrainModel):
     """Canonical Tier-2 evidence document for `graphlode_brain.evidence_docs` (fail-closed)."""
 
@@ -211,7 +225,12 @@ class BrainEvidenceDocIn(_StrictBrainModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     access_scope: str = "org:default"
 
-    @field_validator("evidence_id", "doc_type", "external_id")
+    @field_validator("evidence_id")
+    @classmethod
+    def _check_evidence_id(cls, value: str) -> str:
+        return validate_evidence_id(value)
+
+    @field_validator("doc_type", "external_id")
     @classmethod
     def _strip_required(cls, value: str) -> str:
         cleaned = value.strip()
@@ -420,6 +439,12 @@ class RuleDecisionRequest(_StrictBrainModel):
     note: str = Field(default="", max_length=512)
 
 
+class BrainMineBacktestRequest(_StrictBrainModel):
+    """Strict Screen D payload for `POST .../brain/mine_and_backtest` (forbids extra keys)."""
+
+    run_backtest: StrictBool = True
+
+
 class ProcessDecisionRequest(_StrictBrainModel):
     """Screen D Workbench sign-off payload for `POST .../brain/processes/{process_id}/decision`."""
 
@@ -427,12 +452,34 @@ class ProcessDecisionRequest(_StrictBrainModel):
     contradiction_resolutions: dict[str, str] = Field(default_factory=dict)
     note: str = Field(default="", max_length=512)
 
+    @field_validator("contradiction_resolutions")
+    @classmethod
+    def _validate_resolutions(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 64:
+            raise ValueError("contradiction_resolutions exceeds max 64 entries")
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            ck = k.strip()
+            cv = v.strip()
+            if not ck or len(ck) > 128 or not cv or len(cv) > 128:
+                raise ValueError("contradiction_resolutions keys and values must be 1..128 chars")
+            cleaned[ck] = cv
+        return cleaned
+
 
 class DocClassificationRequest(_StrictBrainModel):
-    """Screen D Workbench payload for `POST .../brain/docs/{evidence_id}/classification`."""
+    """Screen D Workbench payload for confirming document confidentiality."""
 
-    is_internal_only: bool
+    evidence_id: str | None = Field(default=None, max_length=256)
+    is_internal_only: StrictBool
     note: str = Field(default="", max_length=512)
+
+    @field_validator("evidence_id")
+    @classmethod
+    def _validate_opt_evidence_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_evidence_id(value)
 
 
 class BrainBacktestSummary(_StrictBrainModel):
@@ -551,6 +598,43 @@ class BrainMineAndBacktestResult(_StrictBrainModel):
     audit_seq: int
     entry_hash: str
     wall_ms: float
+
+
+class BrainWorkbenchStateResponse(_StrictBrainModel):
+    """Complete Screen D Customer Validation Workbench snapshot for a single tenant."""
+
+    tenant_id: str
+    kpis: BrainKpiSnapshot
+    rules: list[BrainRuleRecord] = Field(default_factory=list)
+    processes: list[BrainProcessMapRecord] = Field(default_factory=list)
+    evidence_docs: list[BrainEvidenceDocSummary] = Field(default_factory=list)
+
+
+class BrainRuleDecisionResponse(_StrictBrainModel):
+    """Audited response returned after approving/rejecting/editing a mined rule on Screen D."""
+
+    rule: BrainRuleRecord
+    audit_seq: int
+    entry_hash: str
+
+
+class BrainProcessDecisionResponse(_StrictBrainModel):
+    """Audited response returned after approving/rejecting a mined process map on Screen D."""
+
+    process: BrainProcessMapRecord
+    audit_seq: int
+    entry_hash: str
+
+
+class BrainDocClassificationResponse(_StrictBrainModel):
+    """Audited response returned after confirming Public vs. Internal-Only doc classification."""
+
+    tenant_id: str
+    evidence_id: str
+    is_internal_only: bool
+    classification_status: BrainClassificationStatus = "CUSTOMER_CONFIRMED"
+    audit_seq: int
+    entry_hash: str
 
 
 def validate_rule_or_process_id(identifier: str) -> str:

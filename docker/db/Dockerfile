@@ -53,7 +53,9 @@ RUN apt-get update \
         libuuid1=2.38.1-5+deb12u4 \
         libzstd1=1.5.4+dfsg2-5+deb12u1 \
         locales=2.36-9+deb12u15 \
+        login=1:4.13.1+dfsg1-0+deb12u1 \
         mount=2.38.1-5+deb12u4 \
+        passwd=1:4.13.1+dfsg1-0+deb12u1 \
         util-linux=2.38.1-5+deb12u4 \
         util-linux-extra=2.38.1-5+deb12u4 \
         zlib1g=1:1.2.13.dfsg-1+deb12u1 \

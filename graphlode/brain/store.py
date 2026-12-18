@@ -6,9 +6,13 @@ import json
 import re
 import time
 from collections.abc import Sequence
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import psycopg
+
+if TYPE_CHECKING:
+    from graphlode.sandbox.skill_store import SkillProjectionStore
 
 from graphlode.brain.models import (
     BrainApprovalStatus,
@@ -22,8 +26,10 @@ from graphlode.brain.models import (
     BrainRetrieveRequest,
     BrainRetrieveResponse,
     BrainRuleRecord,
+    BrainWorkbenchStateResponse,
     CanonicalBrainIngestionBundle,
     compute_canonical_payload_sha256,
+    validate_evidence_id,
     validate_rule_or_process_id,
 )
 from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
@@ -540,113 +546,109 @@ def list_process_maps(
         return [_row_to_process_record(r) for r in cur.fetchall()]
 
 
-def list_evidence_docs(
-    pool: ConnectionCheckoutPool,
-    tenant_id: str,
+def _fetch_evidence_docs_cur(
+    cur: psycopg.Cursor[Any],
+    tid: str,
     *,
-    access_scopes: Sequence[str] = ("org:default",),
-    limit: int = 200,
+    capped_limit: int,
 ) -> list[BrainEvidenceDocSummary]:
-    """List Tier-2 evidence documents for Screen D confidentiality confirmation."""
-    tid = validate_tenant_slug(tenant_id)
-    capped_limit = max(1, min(limit, 500))
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
-        cur.execute(
-            """
-            SELECT evidence_id, source_system, doc_type, external_id, title,
-                   linked_node_id, is_internal_only, classification_status, access_scope
-              FROM graphlode_brain.evidence_docs
-             WHERE tenant_id = %s
-             ORDER BY CASE classification_status WHEN 'AUTO_INFERRED' THEN 0 ELSE 1 END,
-                      doc_type ASC,
-                      evidence_id ASC
-             LIMIT %s;
-            """,
-            (tid, capped_limit),
+    cur.execute(
+        """
+        SELECT evidence_id, source_system, doc_type, external_id, title,
+               linked_node_id, is_internal_only, classification_status, access_scope
+          FROM graphlode_brain.evidence_docs
+         WHERE tenant_id = %s
+         ORDER BY CASE WHEN doc_type IN ('PolicyDoc', 'KnowledgeDoc') THEN 0 ELSE 1 END,
+                  CASE classification_status WHEN 'AUTO_INFERRED' THEN 0 ELSE 1 END,
+                  doc_type ASC,
+                  evidence_id ASC
+         LIMIT %s;
+        """,
+        (tid, capped_limit),
+    )
+    return [
+        BrainEvidenceDocSummary(
+            evidence_id=str(r[0]),
+            source_system=str(r[1]),
+            doc_type=str(r[2]),
+            external_id=str(r[3]),
+            title=str(r[4] or ""),
+            linked_node_id=str(r[5]) if r[5] is not None else None,
+            is_internal_only=bool(r[6]),
+            classification_status=r[7],
+            access_scope=str(r[8]),
         )
-        return [
-            BrainEvidenceDocSummary(
-                evidence_id=str(r[0]),
-                source_system=str(r[1]),
-                doc_type=str(r[2]),
-                external_id=str(r[3]),
-                title=str(r[4] or ""),
-                linked_node_id=str(r[5]) if r[5] is not None else None,
-                is_internal_only=bool(r[6]),
-                classification_status=r[7],
-                access_scope=str(r[8]),
-            )
-            for r in cur.fetchall()
-        ]
+        for r in cur.fetchall()
+    ]
 
 
-def get_brain_kpis(
-    pool: ConnectionCheckoutPool,
-    tenant_id: str,
+def _fetch_brain_kpis_cur(
+    cur: psycopg.Cursor[Any],
+    tid: str,
     *,
-    access_scopes: Sequence[str] = ("org:default",),
+    include_audit_tail: bool,
 ) -> BrainKpiSnapshot:
-    """Fetch Screen D KPI summary + O(delta) audit chain tail status in a single read-only tx."""
-    tid = validate_tenant_slug(tenant_id)
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
-        cur.execute(
-            "SELECT count(*) FROM graphlode_brain.nodes WHERE tenant_id = %s;",
-            (tid,),
-        )
-        nodes_cnt = int((cur.fetchone() or (0,))[0])
-        cur.execute(
-            "SELECT count(*) FROM graphlode_brain.edges WHERE tenant_id = %s;",
-            (tid,),
-        )
-        edges_cnt = int((cur.fetchone() or (0,))[0])
-        cur.execute(
-            """
-            SELECT count(*),
-                   count(*) FILTER (
-                       WHERE is_internal_only = FALSE
-                         AND classification_status = 'CUSTOMER_CONFIRMED'
-                   )
-              FROM graphlode_brain.evidence_docs
-             WHERE tenant_id = %s;
-            """,
-            (tid,),
-        )
-        doc_row = cur.fetchone() or (0, 0)
-        cur.execute(
-            """
-            SELECT count(*) FILTER (WHERE status = 'DRAFT'),
-                   count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED'),
-                   count(*) FILTER (WHERE status = 'CUSTOMER_REJECTED'),
-                   count(*) FILTER (
-                       WHERE prose_vs_data_conflict IS NOT NULL
-                         AND COALESCE(prose_vs_data_conflict->>'resolution_status', 'UNRESOLVED')
-                             = 'UNRESOLVED'
-                   ),
-                   max((backtest_summary->>'savepoint_p50_ms')::DOUBLE PRECISION)
-                       FILTER (WHERE backtest_summary ? 'savepoint_p50_ms'),
-                   max((backtest_summary->>'savepoint_p95_ms')::DOUBLE PRECISION)
-                       FILTER (WHERE backtest_summary ? 'savepoint_p95_ms')
-              FROM graphlode_brain.mined_rules
-             WHERE tenant_id = %s;
-            """,
-            (tid,),
-        )
-        r_row = cur.fetchone() or (0, 0, 0, 0, None, None)
-        cur.execute(
-            """
-            SELECT count(*) FILTER (WHERE status = 'DRAFT'),
-                   count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED')
-              FROM graphlode_brain.process_maps
-             WHERE tenant_id = %s;
-            """,
-            (tid,),
-        )
-        p_row = cur.fetchone() or (0, 0)
+    cur.execute(
+        "SELECT count(*) FROM graphlode_brain.nodes WHERE tenant_id = %s;",
+        (tid,),
+    )
+    nodes_cnt = int((cur.fetchone() or (0,))[0])
+    cur.execute(
+        "SELECT count(*) FROM graphlode_brain.edges WHERE tenant_id = %s;",
+        (tid,),
+    )
+    edges_cnt = int((cur.fetchone() or (0,))[0])
+    cur.execute(
+        """
+        SELECT count(*),
+               count(*) FILTER (
+                   WHERE is_internal_only = FALSE
+                     AND classification_status = 'CUSTOMER_CONFIRMED'
+               )
+          FROM graphlode_brain.evidence_docs
+         WHERE tenant_id = %s;
+        """,
+        (tid,),
+    )
+    doc_row = cur.fetchone() or (0, 0)
+    cur.execute(
+        """
+        SELECT count(*) FILTER (WHERE status = 'DRAFT'),
+               count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED'),
+               count(*) FILTER (WHERE status = 'CUSTOMER_REJECTED'),
+               count(*) FILTER (
+                   WHERE prose_vs_data_conflict IS NOT NULL
+                     AND COALESCE(prose_vs_data_conflict->>'resolution_status', 'UNRESOLVED')
+                         = 'UNRESOLVED'
+               ),
+               max((backtest_summary->>'savepoint_p50_ms')::DOUBLE PRECISION)
+                   FILTER (WHERE backtest_summary ? 'savepoint_p50_ms'),
+               max((backtest_summary->>'savepoint_p95_ms')::DOUBLE PRECISION)
+                   FILTER (WHERE backtest_summary ? 'savepoint_p95_ms')
+          FROM graphlode_brain.mined_rules
+         WHERE tenant_id = %s;
+        """,
+        (tid,),
+    )
+    r_row = cur.fetchone() or (0, 0, 0, 0, None, None)
+    cur.execute(
+        """
+        SELECT count(*) FILTER (WHERE status = 'DRAFT'),
+               count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED')
+          FROM graphlode_brain.process_maps
+         WHERE tenant_id = %s;
+        """,
+        (tid,),
+    )
+    p_row = cur.fetchone() or (0, 0)
+    if include_audit_tail:
         cur.execute(
             "SELECT valid, checked_rows FROM graphlode_brain.verify_brain_audit_chain_tail(%s);",
             (tid,),
         )
         a_row = cur.fetchone() or (True, 0)
+    else:
+        a_row = (True, 0)
 
     return BrainKpiSnapshot(
         tenant_id=tid,
@@ -664,6 +666,103 @@ def get_brain_kpis(
         savepoint_p95_ms=round(float(r_row[5]), 3) if r_row[5] is not None else None,
         audit_chain_valid=bool(a_row[0]),
         audit_tail_checked_rows=int(a_row[1] or 0),
+    )
+
+
+def list_evidence_docs(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+    limit: int = 200,
+) -> list[BrainEvidenceDocSummary]:
+    """List Tier-2 evidence documents for Screen D confidentiality confirmation."""
+    tid = validate_tenant_slug(tenant_id)
+    capped_limit = max(1, min(limit, 500))
+    with tenant_transaction(pool, tid, read_only=True, access_scopes=access_scopes) as (_, cur):
+        return _fetch_evidence_docs_cur(cur, tid, capped_limit=capped_limit)
+
+
+def get_brain_kpis(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> BrainKpiSnapshot:
+    """Fetch Screen D KPI summary + O(delta) audit chain tail status in a single read-only tx."""
+    tid = validate_tenant_slug(tenant_id)
+    scopes = validate_access_scopes(access_scopes)
+    with tenant_transaction(
+        pool,
+        tid,
+        read_only=True,
+        repeatable_read=True,
+        access_scopes=scopes,
+    ) as (_, cur):
+        return _fetch_brain_kpis_cur(cur, tid, include_audit_tail=("org:default" in scopes))
+
+
+def get_brain_workbench_snapshot(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+    docs_limit: int = 200,
+) -> BrainWorkbenchStateResponse:
+    """Fetch Screen D KPIs, rules, process maps & docs in one REPEATABLE READ snapshot."""
+    tid = validate_tenant_slug(tenant_id)
+    scopes = validate_access_scopes(access_scopes)
+    capped_limit = max(1, min(docs_limit, 500))
+    with tenant_transaction(
+        pool,
+        tid,
+        read_only=True,
+        repeatable_read=True,
+        access_scopes=scopes,
+    ) as (_, cur):
+        cur.execute("SELECT 1 FROM graphlode.tenants WHERE tenant_id = %s;", (tid,))
+        if cur.fetchone() is None:
+            raise LookupError(f"Tenant {tid!r} not found")
+        kpis = _fetch_brain_kpis_cur(cur, tid, include_audit_tail=("org:default" in scopes))
+        cur.execute(
+            """
+            SELECT tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
+                   severity, ast_predicate, source_kind, source_doc_id, evidence_refs,
+                   prose_vs_data_conflict, backtest_summary, access_scope, status,
+                   approved_by, approved_at
+              FROM graphlode_brain.mined_rules
+             WHERE tenant_id = %s
+             ORDER BY CASE status
+                          WHEN 'DRAFT' THEN 0
+                          WHEN 'CUSTOMER_APPROVED' THEN 1
+                          ELSE 2
+                      END,
+                      rule_kind ASC,
+                      rule_id ASC;
+            """,
+            (tid,),
+        )
+        rules = [_row_to_rule_record(r) for r in cur.fetchall()]
+        cur.execute(
+            """
+            SELECT tenant_id, process_id, process_name, process_type, plain_english,
+                   stages, transitions, model_config, anomalies, empirical_support,
+                   anomalies_detected, access_scope, status, approved_by, approved_at
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s
+             ORDER BY process_id ASC;
+            """,
+            (tid,),
+        )
+        procs = [_row_to_process_record(r) for r in cur.fetchall()]
+        docs = _fetch_evidence_docs_cur(cur, tid, capped_limit=capped_limit)
+
+    return BrainWorkbenchStateResponse(
+        tenant_id=tid,
+        kpis=kpis,
+        rules=rules,
+        processes=procs,
+        evidence_docs=docs,
     )
 
 
@@ -841,13 +940,14 @@ def record_process_decision(
         if contradiction_resolutions:
             updated_anomalies: list[dict[str, Any]] = []
             for anomaly in anomalies:
-                key = (
-                    f"{anomaly.get('node_type', '')}:"
-                    f"{anomaly.get('field_a', '')}:{anomaly.get('field_b', '')}"
-                )
-                if key in contradiction_resolutions:
-                    anomaly["customer_resolution"] = contradiction_resolutions[key]
-                    anomaly["resolved_by"] = clean_actor
+                if anomaly.get("anomaly_kind") == "FIELD_CONTRADICTION":
+                    key = (
+                        f"{anomaly.get('node_type', '')}:"
+                        f"{anomaly.get('field_a', '')}:{anomaly.get('field_b', '')}"
+                    )
+                    if key in contradiction_resolutions:
+                        anomaly["customer_resolution"] = contradiction_resolutions[key]
+                        anomaly["resolved_by"] = clean_actor
                 updated_anomalies.append(anomaly)
             anomalies = updated_anomalies
 
@@ -908,10 +1008,10 @@ def record_doc_classification(
 ) -> tuple[bool, int, str]:
     """Confirm Public vs. Internal-Only confidentiality on an evidence_docs row."""
     tid = validate_tenant_slug(tenant_id)
-    ev_id = evidence_id.strip()
+    ev_id = validate_evidence_id(evidence_id)
     clean_actor = actor.strip()
-    if not ev_id or not clean_actor:
-        raise ValueError("evidence_id and actor must be non-empty")
+    if not clean_actor:
+        raise ValueError("actor must be non-empty")
 
     with tenant_transaction(
         pool,
@@ -951,46 +1051,14 @@ def record_doc_classification(
     return bool(row[0]), audit_seq, entry_hash
 
 
-def export_approved_skill_markdown(
-    pool: ConnectionCheckoutPool,
-    tenant_id: str,
-    *,
-    access_scopes: Sequence[str] = ("org:default",),
+def _render_approved_skill_markdown(
+    tid: str,
+    rules: Sequence[BrainRuleRecord],
+    procs: Sequence[BrainProcessMapRecord],
 ) -> str:
-    """Export deterministic executable SKILL.md strictly from CUSTOMER_APPROVED artifacts.
-
-    Runs inside a single REPEATABLE READ, READ ONLY snapshot to prevent torn reads and
-    neutralizes control bytes / Markdown fence / YAML delimiter injection.
-    """
-    tid = validate_tenant_slug(tenant_id)
-    with tenant_transaction(
-        pool, tid, read_only=True, repeatable_read=True, access_scopes=access_scopes
-    ) as (_, cur):
-        cur.execute(
-            """
-            SELECT tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
-                   severity, ast_predicate, source_kind, source_doc_id, evidence_refs,
-                   prose_vs_data_conflict, backtest_summary, access_scope, status,
-                   approved_by, approved_at
-              FROM graphlode_brain.mined_rules
-             WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
-             ORDER BY rule_kind ASC, rule_id ASC;
-            """,
-            (tid,),
-        )
-        rules = [_row_to_rule_record(r) for r in cur.fetchall()]
-        cur.execute(
-            """
-            SELECT tenant_id, process_id, process_name, process_type, plain_english,
-                   stages, transitions, model_config, anomalies, empirical_support,
-                   anomalies_detected, access_scope, status, approved_by, approved_at
-              FROM graphlode_brain.process_maps
-             WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
-             ORDER BY process_id ASC;
-            """,
-            (tid,),
-        )
-        procs = [_row_to_process_record(r) for r in cur.fetchall()]
+    def _single_line(text: str, *, max_chars: int = 256) -> str:
+        collapsed = " ".join(_sanitize_markdown_text(text, max_chars=max_chars).splitlines())
+        return collapsed.strip()
 
     lines: list[str] = [
         "---",
@@ -1014,12 +1082,8 @@ def export_approved_skill_markdown(
             lines.append(_sanitize_markdown_text(r.plain_english or r.rule_title))
             lines.append("")
             lines.append("```json")
-            lines.append(
-                _sanitize_markdown_text(
-                    json.dumps(r.ast_predicate, indent=2, sort_keys=True, allow_nan=False),
-                    max_chars=8000,
-                )
-            )
+            ast_json = json.dumps(r.ast_predicate, indent=2, sort_keys=True, allow_nan=False)
+            lines.append(ast_json.replace("```", "` ` `"))
             lines.append("```")
             lines.append("")
 
@@ -1030,17 +1094,93 @@ def export_approved_skill_markdown(
         lines.append("")
     else:
         for p in procs:
-            safe_name = _sanitize_markdown_text(p.process_name, max_chars=256)
+            safe_name = _single_line(p.process_name, max_chars=256)
             lines.append(f"### `{p.process_id}` — {safe_name} ({p.process_type})")
             lines.append(_sanitize_markdown_text(p.plain_english))
             lines.append("")
             if p.transitions:
                 seq = ", ".join(
-                    f"{_sanitize_markdown_text(str(t.get('from', '?')), max_chars=64)} -> "
-                    f"{_sanitize_markdown_text(str(t.get('to', '?')), max_chars=64)}"
+                    f"{_single_line(str(t.get('from', '?')), max_chars=64)} -> "
+                    f"{_single_line(str(t.get('to', '?')), max_chars=64)}"
                     for t in p.transitions[:20]
                 )
                 lines.append(f"- **Observed Transitions:** {seq}")
                 lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _fetch_approved_skill_artifacts(
+    cur: psycopg.Cursor[Any],
+    tid: str,
+) -> tuple[list[BrainRuleRecord], list[BrainProcessMapRecord]]:
+    cur.execute(
+        """
+        SELECT tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
+               severity, ast_predicate, source_kind, source_doc_id, evidence_refs,
+               prose_vs_data_conflict, backtest_summary, access_scope, status,
+               approved_by, approved_at
+          FROM graphlode_brain.mined_rules
+         WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
+         ORDER BY rule_kind ASC, rule_id ASC;
+        """,
+        (tid,),
+    )
+    rules = [_row_to_rule_record(r) for r in cur.fetchall()]
+    cur.execute(
+        """
+        SELECT tenant_id, process_id, process_name, process_type, plain_english,
+               stages, transitions, model_config, anomalies, empirical_support,
+               anomalies_detected, access_scope, status, approved_by, approved_at
+          FROM graphlode_brain.process_maps
+         WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
+         ORDER BY process_id ASC;
+        """,
+        (tid,),
+    )
+    procs = [_row_to_process_record(r) for r in cur.fetchall()]
+    return rules, procs
+
+
+def export_approved_skill_markdown(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> str:
+    """Export deterministic executable SKILL.md strictly from CUSTOMER_APPROVED artifacts.
+
+    Runs inside a single REPEATABLE READ, READ ONLY snapshot to prevent torn reads and
+    neutralizes control bytes / Markdown fence / YAML delimiter injection.
+    """
+    tid = validate_tenant_slug(tenant_id)
+    with tenant_transaction(
+        pool, tid, read_only=True, repeatable_read=True, access_scopes=access_scopes
+    ) as (_, cur):
+        rules, procs = _fetch_approved_skill_artifacts(cur, tid)
+    return _render_approved_skill_markdown(tid, rules, procs)
+
+
+def project_brain_skill_md(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    skill_store: SkillProjectionStore,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> tuple[str, Path] | None:
+    """Serialize under LOCK_DOMAIN_METADATA & project `brain/company_brain_skill.md` atomically."""
+    tid = validate_tenant_slug(tenant_id)
+    with tenant_transaction(
+        pool,
+        tid,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        access_scopes=access_scopes,
+        commit=False,
+    ) as (_, cur):
+        cur.execute("SELECT 1 FROM graphlode.tenants WHERE tenant_id = %s;", (tid,))
+        if cur.fetchone() is None:
+            return None
+        rules, procs = _fetch_approved_skill_artifacts(cur, tid)
+        markdown = _render_approved_skill_markdown(tid, rules, procs)
+        target = skill_store.project_brain_markdown(tid, markdown)
+    return markdown, target

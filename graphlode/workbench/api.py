@@ -29,6 +29,12 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from graphlode.adapters.embeddings import EmbeddingProvider
 from graphlode.adapters.models import StudioMappingSpec
+from graphlode.brain.models import (
+    BrainMineBacktestRequest,
+    DocClassificationRequest,
+    ProcessDecisionRequest,
+    RuleDecisionRequest,
+)
 from graphlode.db.errors import GraphlodeConstraintError
 from graphlode.db.tx import audit_log, read_env_or_file
 from graphlode.runtime.models import RunbookUpsertSpec, TriageQueueStatus
@@ -58,6 +64,7 @@ from graphlode.workbench.models import (
 from graphlode.workbench.scorecard import QBR_REPORT_STYLE_SHA256_B64, ScorecardService
 from graphlode.workbench.service import WorkbenchService
 from graphlode.workbench.templates import (
+    render_brain_page,
     render_directory_page,
     render_login_page,
     render_onboarding_page,
@@ -559,6 +566,8 @@ def _json_error(status_code: int, detail: str, *, sqlstate: str | None = None) -
 
 
 def _map_service_exception(exc: Exception) -> JSONResponse:
+    if isinstance(exc, PermissionError):
+        return _json_error(403, str(exc))
     if isinstance(exc, LookupError):
         return _json_error(404, str(exc))
     if isinstance(exc, GraphlodeConstraintError):
@@ -575,7 +584,12 @@ async def _parse_json_body(request: Request) -> Any:
     if not raw.strip():
         return {}
     try:
-        return json.loads(raw.decode("utf-8"))
+        return json.loads(
+            raw.decode("utf-8"),
+            parse_constant=lambda tok: (_ for _ in ()).throw(
+                ValueError(f"Non-finite JSON constant {tok!r} rejected")
+            ),
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Malformed UTF-8 JSON body: {exc}") from exc
 
@@ -1351,6 +1365,157 @@ def create_workbench_router(
         return await _exec_rpc(request, mutating=True, work=_work)
 
     # ------------------------------------------------------------------
+    # Screen D: v2.0.0 Sovereign Company Brain Validation RPCs & Export
+    # ------------------------------------------------------------------
+
+    @router.get("/rpc/v1/workbench/tenants/{tenant_id}/brain")
+    async def get_tenant_brain_state(tenant_id: str, request: Request) -> Response:
+        return await _exec_rpc(
+            request,
+            mutating=False,
+            work=lambda _id: run_in_threadpool(wb_service.get_brain_workbench_state, tenant_id),
+        )
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/mine_and_backtest")
+    async def post_brain_mine_and_backtest(tenant_id: str, request: Request) -> Response:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            req = BrainMineBacktestRequest.model_validate(body)
+            res = await run_in_threadpool(
+                lambda: wb_service.mine_and_backtest_brain(
+                    tenant_id,
+                    actor=identity.actor,
+                    run_backtest=req.run_backtest,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_mine_and_backtest",
+                tenant_id=tenant_id,
+                actor=identity.actor,
+                rules_upserted=res.rules_upserted,
+                processes_upserted=res.processes_upserted,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/rules/{rule_id}/decision")
+    async def post_brain_rule_decision(
+        tenant_id: str,
+        rule_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            req = RuleDecisionRequest.model_validate(body)
+            res = await run_in_threadpool(
+                lambda: wb_service.decide_brain_rule(
+                    tenant_id,
+                    rule_id,
+                    req,
+                    actor=identity.actor,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_rule_decision",
+                tenant_id=tenant_id,
+                rule_id=rule_id,
+                actor=identity.actor,
+                decision=res.rule.status,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/processes/{process_id}/decision")
+    async def post_brain_process_decision(
+        tenant_id: str,
+        process_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            req = ProcessDecisionRequest.model_validate(body)
+            res = await run_in_threadpool(
+                lambda: wb_service.decide_brain_process(
+                    tenant_id,
+                    process_id,
+                    req,
+                    actor=identity.actor,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_process_decision",
+                tenant_id=tenant_id,
+                process_id=process_id,
+                actor=identity.actor,
+                decision=res.process.status,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/docs/classification")
+    async def post_brain_doc_classification_body(
+        tenant_id: str,
+        request: Request,
+    ) -> Response:
+        """Fixed-path doc classification endpoint (immune to browser URL `..` normalization)."""
+
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            req = DocClassificationRequest.model_validate(body)
+            if not req.evidence_id:
+                raise ValueError("evidence_id is required in request body")
+            ev_id = req.evidence_id
+            res = await run_in_threadpool(
+                lambda: wb_service.classify_brain_doc(
+                    tenant_id,
+                    ev_id,
+                    req,
+                    actor=identity.actor,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_doc_classification",
+                tenant_id=tenant_id,
+                evidence_id=ev_id,
+                actor=identity.actor,
+                is_internal_only=res.is_internal_only,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.get("/workbench/tenants/{tenant_id}/brain/skill.md")
+    async def get_brain_skill_markdown(tenant_id: str, request: Request) -> Response:
+        async def _work(_id: _OperatorIdentity) -> Response:
+            clean_tid, md_text = await run_in_threadpool(
+                wb_service.export_brain_skill_markdown,
+                tenant_id,
+            )
+            return Response(
+                content=md_text,
+                status_code=200,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                    "Content-Disposition": f'attachment; filename="company_brain_{clean_tid}.md"',
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Cross-Origin-Opener-Policy": "same-origin",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        return await _exec_rpc(request, mutating=False, work=_work)
+
+    # ------------------------------------------------------------------
     # Browser Server-Side Rendered (SSR) HTML Views (/workbench/*)
     # ------------------------------------------------------------------
 
@@ -1396,6 +1561,18 @@ def create_workbench_router(
             request,
             lambda auth_req, ident: render_triage_page(
                 wb_service.get_triage_workbench_state(tenant_id),
+                auth_required=auth_req,
+                operator_actor=ident.actor if ident.is_named_operator else None,
+                operator_role=ident.role,
+            ),
+        )
+
+    @router.get("/workbench/tenants/{tenant_id}/brain")
+    async def view_brain(tenant_id: str, request: Request) -> Response:
+        return await _exec_ssr(
+            request,
+            lambda auth_req, ident: render_brain_page(
+                wb_service.get_brain_workbench_state(tenant_id),
                 auth_required=auth_req,
                 operator_actor=ident.actor if ident.is_named_operator else None,
                 operator_role=ident.role,

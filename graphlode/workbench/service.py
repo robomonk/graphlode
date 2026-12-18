@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -35,6 +36,25 @@ from graphlode.adapters.models import (
     StudioMappingUpsertResponse,
 )
 from graphlode.adapters.msa_parser import BilingualMsaParser
+from graphlode.brain.miner import mine_and_backtest_company_brain
+from graphlode.brain.models import (
+    BrainDocClassificationResponse,
+    BrainMineAndBacktestResult,
+    BrainProcessDecisionResponse,
+    BrainRuleDecisionResponse,
+    BrainWorkbenchStateResponse,
+    DocClassificationRequest,
+    ProcessDecisionRequest,
+    RuleDecisionRequest,
+)
+from graphlode.brain.store import (
+    export_approved_skill_markdown,
+    get_brain_workbench_snapshot,
+    project_brain_skill_md,
+    record_doc_classification,
+    record_process_decision,
+    record_rule_decision,
+)
 from graphlode.db.errors import GraphlodeConstraintError, map_psycopg_error
 from graphlode.db.tx import LOCK_DOMAIN_METADATA
 from graphlode.runtime.api import list_triage_queue, resolve_triage_item
@@ -2436,3 +2456,111 @@ class WorkbenchService:
             pool=pool,
         )
         return worker.drain_tenant_batch(tid, limit=limit)
+
+    # ------------------------------------------------------------------
+    # Screen D: v2.0.0 Sovereign Company Brain Customer Validation Gate
+    # ------------------------------------------------------------------
+
+    def get_brain_workbench_state(self, tenant_id: str) -> BrainWorkbenchStateResponse:
+        return get_brain_workbench_snapshot(self._get_pool(), tenant_id, docs_limit=200)
+
+    def mine_and_backtest_brain(
+        self,
+        tenant_id: str,
+        *,
+        actor: str,
+        run_backtest: bool = True,
+    ) -> BrainMineAndBacktestResult:
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        return mine_and_backtest_company_brain(
+            self._get_pool(),
+            tid,
+            actor=actor,
+            run_backtest=run_backtest,
+        )
+
+    def _safe_project_brain_skill_md(self, tid: str) -> None:
+        try:
+            project_brain_skill_md(self._get_pool(), tid, skill_store=self._skill_store)
+        except OSError:
+            logging.getLogger("graphlode.workbench").exception(
+                "Post-commit company_brain_skill.md projection failed for tenant %s",
+                tid,
+            )
+
+    def decide_brain_rule(
+        self,
+        tenant_id: str,
+        rule_id: str,
+        request: RuleDecisionRequest,
+        *,
+        actor: str,
+    ) -> BrainRuleDecisionResponse:
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        pool = self._get_pool()
+        rule, audit_seq, entry_hash = record_rule_decision(
+            pool,
+            tenant_id=tid,
+            rule_id=rule_id,
+            actor=actor,
+            decision=request.decision,
+            conflict_resolution=request.conflict_resolution,
+            custom_ast_predicate=request.custom_ast_predicate,
+            note=request.note,
+        )
+        self._safe_project_brain_skill_md(tid)
+        return BrainRuleDecisionResponse(rule=rule, audit_seq=audit_seq, entry_hash=entry_hash)
+
+    def decide_brain_process(
+        self,
+        tenant_id: str,
+        process_id: str,
+        request: ProcessDecisionRequest,
+        *,
+        actor: str,
+    ) -> BrainProcessDecisionResponse:
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        pool = self._get_pool()
+        proc, audit_seq, entry_hash = record_process_decision(
+            pool,
+            tenant_id=tid,
+            process_id=process_id,
+            actor=actor,
+            decision=request.decision,
+            contradiction_resolutions=request.contradiction_resolutions,
+            note=request.note,
+        )
+        self._safe_project_brain_skill_md(tid)
+        return BrainProcessDecisionResponse(
+            process=proc, audit_seq=audit_seq, entry_hash=entry_hash
+        )
+
+    def classify_brain_doc(
+        self,
+        tenant_id: str,
+        evidence_id: str,
+        request: DocClassificationRequest,
+        *,
+        actor: str,
+    ) -> BrainDocClassificationResponse:
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        is_internal, audit_seq, entry_hash = record_doc_classification(
+            self._get_pool(),
+            tenant_id=tid,
+            evidence_id=evidence_id,
+            actor=actor,
+            is_internal_only=request.is_internal_only,
+            note=request.note,
+        )
+        return BrainDocClassificationResponse(
+            tenant_id=tid,
+            evidence_id=evidence_id.strip(),
+            is_internal_only=is_internal,
+            classification_status="CUSTOMER_CONFIRMED",
+            audit_seq=audit_seq,
+            entry_hash=entry_hash,
+        )
+
+    def export_brain_skill_markdown(self, tenant_id: str) -> tuple[str, str]:
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        return tid, export_approved_skill_markdown(self._get_pool(), tid)

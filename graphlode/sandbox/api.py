@@ -583,6 +583,17 @@ def create_sandbox_app(
             "internal_rpc_token (or GRAPHLODE_INTERNAL_RPC_TOKEN) is required unless "
             "allow_unauthenticated_uds_dev=True"
         )
+    if (
+        resolved_ingest_sidecar_token is not None
+        and resolved_token is not None
+        and hmac.compare_digest(
+            resolved_ingest_sidecar_token.encode("utf-8"),
+            resolved_token.encode("utf-8"),
+        )
+    ):
+        raise ValueError(
+            "ingest_sidecar_token must be strictly distinct from internal_rpc_token (ESC-11)"
+        )
     raw_undo_win = os.environ.get("GRAPHLODE_MAX_UNDO_WINDOW_SECONDS", "").strip()
     resolved_max_undo_window = (
         max_undo_window_seconds
@@ -684,11 +695,14 @@ def create_sandbox_app(
                 except GraphlodeConstraintError:
                     continue
 
+        from graphlode.brain.store import project_brain_skill_md
+
         for tid in sorted(tenant_ids_to_heal):
             try:
                 with active_pool.connection() as conn:
                     skill_store.reconcile_tenant_skills(conn, tid)
                     conn.rollback()
+                project_brain_skill_md(active_pool, tid, skill_store=skill_store)
             except Exception:
                 _LOGGER.exception("Startup skill reconciliation failed for tenant %s", tid)
                 audit_log(_LOGGER, "startup_skill_reconcile_failed", tenant_id=tid)
@@ -699,8 +713,8 @@ def create_sandbox_app(
             container.close()
 
     app = FastAPI(
-        title="Graphlode Savepoint Sandbox & 60s Undo RPC",
-        version="0.2.1",
+        title="Graphlode Sovereign Company Brain & Savepoint Sandbox RPC",
+        version="2.0.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

@@ -270,6 +270,17 @@ textarea {
   margin: 56px auto;
 }
 
+.brain-pre {
+  overflow-x: auto;
+  padding: 10px 12px;
+  background: #f1f5f9;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media print {
   .topbar,
   .no-print,

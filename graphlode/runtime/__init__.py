@@ -67,11 +67,15 @@ from graphlode.runtime.models import (
 )
 from graphlode.runtime.vllm_client import (
     SafeUnixHTTPConnection,
+    VllmChatResponse,
     VllmConfig,
     VllmEmbeddingProvider,
     VllmInferenceClient,
     VllmOriginSecurityError,
     VllmTransportError,
+    has_thinking_leak,
+    split_thinking_and_output,
+    strip_thinking_for_user,
 )
 
 __all__ = [
@@ -120,6 +124,7 @@ __all__ = [
     "TriageResolveRequest",
     "TriageResolveResponse",
     "TriageStageStatus",
+    "VllmChatResponse",
     "VllmConfig",
     "VllmElephantPlanner",
     "VllmEmbeddingProvider",
@@ -131,9 +136,12 @@ __all__ = [
     "create_context_router",
     "create_runtime_router",
     "escape_untrusted_evidence",
+    "has_thinking_leak",
     "list_triage_queue",
     "resolve_triage_item",
     "retrieve_context",
+    "split_thinking_and_output",
+    "strip_thinking_for_user",
 ]
 
 _LAZY_API_EXPORTS = frozenset(

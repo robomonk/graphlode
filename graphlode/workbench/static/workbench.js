@@ -580,6 +580,130 @@
           null
         );
         window.location.reload();
+        return;
+      }
+
+      if (action === "brain-mine-backtest-btn") {
+        ev.preventDefault();
+        setStatus("Running Two-Tier Company Brain Miner & SAVEPOINT historical backtest...", false);
+        var mineRes = await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) + "/brain/mine_and_backtest",
+          { run_backtest: true }
+        );
+        setStatus(
+          "Mined " + String(mineRes.rules_upserted || 0) + " rules and " +
+            String(mineRes.processes_upserted || 0) + " processes (" +
+            String(mineRes.records_backtested || 0) + " records backtested).",
+          false
+        );
+        window.location.reload();
+        return;
+      }
+
+      if (action === "brain-rule-decision-btn") {
+        ev.preventDefault();
+        var ruleForm = btn.closest("form.brain-rule-form");
+        if (!ruleForm) {
+          return;
+        }
+        var ruleTid = ruleForm.getAttribute("data-tenant-id") || "";
+        var ruleId = ruleForm.getAttribute("data-rule-id") || "";
+        var decision = btn.getAttribute("data-decision") || "DRAFT";
+        var noteEl = ruleForm.querySelector("input[name='note']");
+        var resRadio = ruleForm.querySelector("input[name='conflict_resolution']:checked");
+        var customAstEl = ruleForm.querySelector("textarea[name='custom_ast_json']");
+        var rulePayload = {
+          decision: decision,
+          note: noteEl ? noteEl.value.trim() : ""
+        };
+        if (decision === "CUSTOMER_APPROVED") {
+          if (resRadio && resRadio.value) {
+            rulePayload.conflict_resolution = resRadio.value;
+          }
+          var rawAst = customAstEl ? customAstEl.value.trim() : "";
+          if (rulePayload.conflict_resolution === "CUSTOM_OVERRIDE" && !rawAst) {
+            setStatus("CUSTOM_OVERRIDE requires a valid closed-AST JSON object in the textarea.", true);
+            return;
+          }
+          if (rawAst) {
+            var parsedAst;
+            try {
+              parsedAst = JSON.parse(rawAst);
+            } catch (_parseErr) {
+              setStatus("Custom Closed-AST JSON is invalid; please enter a valid JSON object.", true);
+              return;
+            }
+            if (!parsedAst || typeof parsedAst !== "object" || Array.isArray(parsedAst)) {
+              setStatus("Custom Closed-AST must be a JSON object (not an array or primitive).", true);
+              return;
+            }
+            rulePayload.custom_ast_predicate = parsedAst;
+          }
+        }
+        var ruleRes = await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(ruleTid) +
+            "/brain/rules/" + encodeURIComponent(ruleId) + "/decision",
+          rulePayload
+        );
+        if (decision === "CUSTOMER_APPROVED" && ruleRes && ruleRes.rule && ruleRes.rule.status === "DRAFT") {
+          setStatus(
+            "AST predicate updated; rule was auto-demoted to DRAFT for mandatory re-approval (GL010).",
+            false
+          );
+        }
+        window.location.reload();
+        return;
+      }
+
+      if (action === "brain-process-decision-btn") {
+        ev.preventDefault();
+        var procForm = btn.closest("form.brain-process-form");
+        if (!procForm) {
+          return;
+        }
+        var procTid = procForm.getAttribute("data-tenant-id") || "";
+        var procId = procForm.getAttribute("data-process-id") || "";
+        var procDecision = btn.getAttribute("data-decision") || "DRAFT";
+        var procNoteEl = procForm.querySelector("input[name='note']");
+        var resolutions = {};
+        if (procDecision === "CUSTOMER_APPROVED") {
+          procForm.querySelectorAll("select.brain-contradiction-select").forEach(function (sel) {
+            var key = sel.getAttribute("data-contradiction-key") || "";
+            if (key && sel.value) {
+              resolutions[key] = sel.value;
+            }
+          });
+        }
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(procTid) +
+            "/brain/processes/" + encodeURIComponent(procId) + "/decision",
+          {
+            decision: procDecision,
+            contradiction_resolutions: resolutions,
+            note: procNoteEl ? procNoteEl.value.trim() : ""
+          }
+        );
+        window.location.reload();
+        return;
+      }
+
+      if (action === "brain-doc-classify-btn") {
+        ev.preventDefault();
+        var evId = btn.getAttribute("data-evidence-id") || "";
+        var isInternal = btn.getAttribute("data-is-internal") !== "false";
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) + "/brain/docs/classification",
+          {
+            evidence_id: evId,
+            is_internal_only: isInternal,
+            note: "Confirmed in Screen D Workbench"
+          }
+        );
+        window.location.reload();
       }
     } catch (err) {
       setStatus(err && err.message ? err.message : "Action failed", true);

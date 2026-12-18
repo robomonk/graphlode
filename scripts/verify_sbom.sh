@@ -6,6 +6,9 @@ cd "${ROOT_DIR}"
 
 # Isolate Compose verification project so running verify_sbom.sh NEVER touches live stacks (C-B02).
 export COMPOSE_PROJECT_NAME="graphlode-sbom-verify-$$"
+IMAGE_TAG="${GRAPHLODE_VERSION:-latest}"
+DB_IMAGE="graphlode-db:${IMAGE_TAG}"
+APP_IMAGE="graphlode-app:${IMAGE_TAG}"
 
 mkdir -p artifacts/sbom
 
@@ -30,7 +33,7 @@ for dep in deps:
 PY
 
 echo "[2/5] Verifying zero C/LLVM compiler, zero git binaries, and non-root UID 10001 in runtime images..."
-for img in graphlode-db:latest graphlode-app:latest; do
+for img in "${DB_IMAGE}" "${APP_IMAGE}"; do
     docker image inspect "${img}" >/dev/null
     docker run --rm --entrypoint /bin/sh "${img}" -c '
         for bin in gcc g++ clang cc ld make bison flex; do
@@ -42,18 +45,24 @@ for img in graphlode-db:latest graphlode-app:latest; do
     '
     echo "  OK: ${img} contains zero compiler/linker toolchains."
 done
-docker run --rm --entrypoint /bin/sh graphlode-app:latest -c '
+docker run --rm --entrypoint /bin/sh "${APP_IMAGE}" -c '
     if command -v git >/dev/null 2>&1; then
-        echo "FAIL: disallowed GPL git binary found in graphlode-app:latest" >&2
+        echo "FAIL: disallowed GPL git binary found in ${APP_IMAGE}" >&2
         exit 1
     fi
     uid="$(id -u)"
     if [ "${uid}" != "10001" ]; then
-        echo "FAIL: graphlode-app:latest runs as uid=${uid}, expected 10001" >&2
+        echo "FAIL: ${APP_IMAGE} runs as uid=${uid}, expected 10001" >&2
         exit 1
     fi
 '
-echo "  OK: graphlode-app:latest contains zero git binaries and executes as UID 10001."
+docker run --rm --network none --entrypoint python "${APP_IMAGE}" -c '
+import importlib.util
+from pathlib import Path
+assert importlib.util.find_spec("scripts") is None, "Offline eval scripts leaked into Core image"
+assert not Path("/app/scripts").exists(), "/app/scripts must not exist in Core image"
+'
+echo "  OK: ${APP_IMAGE} contains zero git binaries, zero offline eval scripts, and executes as UID 10001."
 
 run_syft() {
     local image="$1"
@@ -95,7 +104,7 @@ run_trivy_fs_secrets() {
 }
 
 echo "[3/5] Generating SPDX SBOMs via syft and enforcing strict permissive Python license allowlist..."
-PY_META_LICENSES="$(docker run --rm --network none --entrypoint python graphlode-app:latest -c '
+PY_META_LICENSES="$(docker run --rm --network none --entrypoint python "${APP_IMAGE}" -c '
 import importlib.metadata as md, json
 out = {}
 for dist in md.distributions():
@@ -106,10 +115,10 @@ for dist in md.distributions():
 print(json.dumps(out))
 ')"
 for tag in db app; do
-    img="graphlode-${tag}:latest"
+    img="graphlode-${tag}:${IMAGE_TAG}"
     sbom_path="artifacts/sbom/graphlode-${tag}.spdx.json"
     run_syft "${img}" "${sbom_path}"
-    python3 - "${sbom_path}" "${img}" "${PY_META_LICENSES}" <<'PY'
+    python3 - "${sbom_path}" "${img}" "${PY_META_LICENSES}" "${APP_IMAGE}" <<'PY'
 import json
 import re
 import sys
@@ -117,7 +126,7 @@ from pathlib import Path
 
 sbom = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 image_name = sys.argv[2]
-py_meta = json.loads(sys.argv[3]) if sys.argv[2] == "graphlode-app:latest" else {}
+py_meta = json.loads(sys.argv[3]) if sys.argv[2] == sys.argv[4] else {}
 packages = sbom.get("packages", [])
 
 # Approved ESC-03 narrow carve-out for PostgreSQL dynamic client driver (`psycopg*` LGPL-3.0-only)
@@ -192,7 +201,7 @@ done
 
 echo "[4/5] Running trivy fixable HIGH/CRITICAL CVE gate (plus full unfixed advisory report) and secret scan..."
 for tag in db app; do
-    img="graphlode-${tag}:latest"
+    img="graphlode-${tag}:${IMAGE_TAG}"
     adv_out="artifacts/sbom/trivy-${tag}-all-high-crit.json"
     run_trivy "${img}" "${adv_out}"
     echo "  OK: ${img} passed fixable HIGH/CRITICAL CVE gate (full report written to ${adv_out})."
@@ -214,6 +223,8 @@ lines = [
     f"GRAPHLODE_APP_PASSWORD=a@:/?%#{secrets.token_hex(24)}",
     f"GRAPHLODE_CONTROL_PASSWORD=c@:{secrets.token_hex(24)}",
     f"GRAPHLODE_INTERNAL_RPC_TOKEN={secrets.token_hex(32)}",
+    f"GRAPHLODE_INGEST_SIDECAR_TOKEN={secrets.token_hex(32)}",
+    "GRAPHLODE_INGEST_SIDECAR_TOKEN_FILE=",
 ]
 env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
@@ -230,15 +241,15 @@ docker compose --env-file "${EPHEMERAL_ENV}" --profile archive-pov down -v --rem
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan down -v --remove-orphans >/dev/null 2>&1 || true
 
 # Verify fail-closed rejection when POSTGRES_PASSWORD or GRAPHLODE_INTERNAL_RPC_TOKEN is empty
-if docker run --rm --network none -e POSTGRES_PASSWORD="" graphlode-db:latest postgres >/dev/null 2>&1; then
-    echo "FAIL: graphlode-db:latest booted with empty POSTGRES_PASSWORD" >&2
+if docker run --rm --network none -e POSTGRES_PASSWORD="" "${DB_IMAGE}" postgres >/dev/null 2>&1; then
+    echo "FAIL: ${DB_IMAGE} booted with empty POSTGRES_PASSWORD" >&2
     exit 1
 fi
 if docker run --rm --network none \
     -e GRAPHLODE_APP_DSN="postgresql://graphlode_app:$(openssl rand -hex 16)@db-vlan:5432/graphlode" \
     -e GRAPHLODE_INTERNAL_RPC_TOKEN="" \
-    graphlode-app:latest graphlode-api --host 127.0.0.1 --port 8000 >/dev/null 2>&1; then
-    echo "FAIL: graphlode-app:latest booted in TCP mode with empty GRAPHLODE_INTERNAL_RPC_TOKEN" >&2
+    "${APP_IMAGE}" graphlode-api --host 127.0.0.1 --port 8000 >/dev/null 2>&1; then
+    echo "FAIL: ${APP_IMAGE} booted in TCP mode with empty GRAPHLODE_INTERNAL_RPC_TOKEN" >&2
     exit 1
 fi
 echo "  OK: empty POSTGRES_PASSWORD and empty GRAPHLODE_INTERNAL_RPC_TOKEN fail closed at container startup."
@@ -291,32 +302,44 @@ for svc in sandbox-vlan worker-vlan; do
         exit 1
     fi
 done
-# Verify schema_migrations >= 14 and schema_functions >= 6 inside private-vlan DB
+# Verify schema_migrations >= 15, schema_functions >= 7, and graphlode_brain FORCE RLS inside private-vlan DB
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
     sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM graphlode.schema_migrations;"' \
-    | awk '{ if ($1+0 < 14) exit 1; }'
+    | awk '{ if ($1+0 < 15) exit 1; }'
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
     sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM graphlode_ops.schema_functions;"' \
-    | awk '{ if ($1+0 < 6) exit 1; }'
+    | awk '{ if ($1+0 < 7) exit 1; }'
+docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
+    sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '\''graphlode_brain'\'' AND c.relkind = '\''r'\'' AND c.relrowsecurity AND c.relforcerowsecurity;"' \
+    | awk '{ if ($1+0 < 7) exit 1; }'
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T sandbox-vlan \
     python -c '
-import urllib.error, urllib.request
+import os, urllib.error, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-for url, expected in (
-    ("http://127.0.0.1:8000/docs", 404),
-    ("http://127.0.0.1:8000/openapi.json", 404),
-    ("http://127.0.0.1:8000/rpc/v1/workbench/tenants", 401),
-    ("http://127.0.0.1:8000/rpc/v1/sandbox/health", 401),
+int_tok = os.environ["GRAPHLODE_INTERNAL_RPC_TOKEN"]
+side_tok = os.environ["GRAPHLODE_INGEST_SIDECAR_TOKEN"]
+assert int_tok and side_tok and int_tok != side_tok
+for url, method, headers, expected in (
+    ("http://127.0.0.1:8000/docs", "GET", {}, 404),
+    ("http://127.0.0.1:8000/openapi.json", "GET", {}, 404),
+    ("http://127.0.0.1:8000/rpc/v1/workbench/tenants", "GET", {}, 401),
+    ("http://127.0.0.1:8000/rpc/v1/workbench/tenants", "GET", {"X-Graphlode-Internal-Token": side_tok}, 401),
+    ("http://127.0.0.1:8000/rpc/v1/sandbox/health", "GET", {}, 401),
+    ("http://127.0.0.1:8000/rpc/v1/sandbox/health", "GET", {"X-Graphlode-Internal-Token": side_tok}, 401),
+    ("http://127.0.0.1:8000/rpc/v1/brain/verify", "POST", {"Content-Type": "application/json", "X-Graphlode-Internal-Token": side_tok}, 401),
+    ("http://127.0.0.1:8000/rpc/v1/brain/ingest", "POST", {"Content-Type": "application/json", "X-Graphlode-Internal-Token": int_tok}, 401),
+    ("http://127.0.0.1:8000/rpc/v1/brain/ingest", "POST", {"Content-Type": "application/json", "X-Graphlode-Ingest-Token": side_tok}, 400),
 ):
+    data = b"{}" if method == "POST" else None
     try:
-        resp = opener.open(urllib.request.Request(url, method="GET"), timeout=3.0)
+        resp = opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=3.0)
         code = resp.status
     except urllib.error.HTTPError as exc:
         code = exc.code
-    assert code == expected, f"URL {url} returned {code}, expected {expected}"
+    assert code == expected, f"URL {url} ({method}) returned {code}, expected {expected}"
 '
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T sandbox-vlan \
     graphlode-api --check-health --url http://127.0.0.1:8000/rpc/v1/sandbox/health
-echo "  OK: private-vlan verified under Internal==true, 0 host ports, worker-vlan isolation, ReadonlyRootfs==true, CapDrop==['ALL'], schema_migrations>=14, 404 /docs, 401 unauth, and authenticated HTTP health."
+echo "  OK: private-vlan verified under Internal==true, 0 host ports, worker-vlan isolation, ReadonlyRootfs==true, CapDrop==['ALL'], schema_migrations>=15, schema_functions>=7, graphlode_brain FORCE RLS, sidecar token isolation, 404 /docs, 401 unauth, and authenticated HTTP health."
 
 echo "ALL SBOM, TOOLCHAIN, CVE, SECRET, FAIL-CLOSED AUTH, AND NETWORK PROFILE GATES PASSED."

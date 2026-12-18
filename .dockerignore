@@ -10,8 +10,12 @@ founder/
 scripts/
 tests/
 *.md
-*.tar.gz
-*.sha256
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.parquet
+**/*.tar.gz
+**/*.sha256
 __pycache__/
 *.py[cod]
 .mypy_cache/

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "graphlode"
-version = "0.2.1"
-description = "Sovereign PostgreSQL 17 Substrate & Double-Entry Conservation Ledger"
+version = "2.0.0"
+description = "Sovereign Executable Company Brain Platform & Double-Entry Conservation Ledger"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [

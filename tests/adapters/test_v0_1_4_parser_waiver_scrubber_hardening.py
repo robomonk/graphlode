@@ -1181,9 +1181,14 @@ def test_defect_2026_014_scrub_only_non_customer_entities_and_odoo_export(tmp_pa
     )
     assert res_cli.returncode == 0, res_cli.stderr
     with zipfile.ZipFile(out_cli_zip) as zf:
-        assert "scrub_entities.jsonl" not in set(zf.namelist())
-        assert "Quokka Synth MSP Pty Ltd" not in zf.read("contracts/msa.txt").decode("utf-8")
-        assert "Kestrel Qorath" not in zf.read("contracts/msa.txt").decode("utf-8")
+        cli_names = set(zf.namelist())
+        assert "scrub_entities.jsonl" not in cli_names
+        assert "contracts/msa.txt" not in cli_names
+        cli_docs = [n for n in cli_names if n.startswith("contracts/DOC_") and n.endswith(".txt")]
+        assert len(cli_docs) == 1
+        cli_msa = zf.read(cli_docs[0]).decode("utf-8")
+        assert "Quokka Synth MSP Pty Ltd" not in cli_msa
+        assert "Kestrel Qorath" not in cli_msa
 
     # 3. Fail-closed normalized & transitive customer-collision checks (exit 2)
     collision_payloads = [

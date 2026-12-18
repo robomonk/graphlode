@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from jinja2 import Environment, StrictUndefined
 
+from graphlode.brain.models import BrainWorkbenchStateResponse
 from graphlode.workbench.models import (
     DualColumnScorecardResponse,
     OnboardingStateResponse,
@@ -91,6 +92,7 @@ _SHELL_HEAD = """<!DOCTYPE html>
       <a href="/workbench/tenants/{{ tenant_id | urlq }}/scorecard" class="{{ 'active' if active_tab == 'scorecard' else '' }}">Screen A: Scorecard ({{ tenant_id }})</a>
       <a href="/workbench/tenants/{{ tenant_id | urlq }}/onboarding" class="{{ 'active' if active_tab == 'onboarding' else '' }}">Screen B: Onboarding &amp; Sign-Off</a>
       <a href="/workbench/tenants/{{ tenant_id | urlq }}/triage" class="{{ 'active' if active_tab == 'triage' else '' }}">Screen C: Batch Triage &amp; 60s Undo</a>
+      <a href="/workbench/tenants/{{ tenant_id | urlq }}/brain" class="{{ 'active' if active_tab == 'brain' else '' }}">Screen D: Company Brain Validation</a>
       {% endif %}
     </nav>
     <div>
@@ -163,6 +165,7 @@ _DIRECTORY_TEMPLATE = _JINJA_ENV.from_string(
               <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/scorecard">Scorecard</a>
               <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/onboarding">Onboarding</a>
               <a class="btn btn-primary" href="/workbench/tenants/{{ item.tenant_id | urlq }}/triage">Triage</a>
+              <a class="btn" href="/workbench/tenants/{{ item.tenant_id | urlq }}/brain">Brain</a>
             </td>
           </tr>
           {% endfor %}
@@ -501,7 +504,7 @@ _TRIAGE_TEMPLATE = _JINJA_ENV.from_string(
         {% if is_admin %}
         <button type="button" class="btn btn-primary" data-action="batch-approve-btn" data-tenant-id="{{ state.tenant_id }}">Batch Approve Selected</button>
         <button type="button" class="btn" data-action="batch-reject-btn" data-tenant-id="{{ state.tenant_id }}">Batch Reject Selected</button>
-        <button type="button" class="btn" data-action="run-discovery-btn" data-tenant-id="{{ state.tenant_id }}">Mine Company Brain Rules</button>
+        <button type="button" class="btn" data-action="run-discovery-btn" data-tenant-id="{{ state.tenant_id }}">Mine Legacy Triage Proposals</button>
         <button type="button" class="btn" data-action="drain-outbox-btn" data-tenant-id="{{ state.tenant_id }}">Drain Outbox ({{ state.pending_outbox_total }} pending)</button>
         {% endif %}
       </div>
@@ -530,6 +533,237 @@ _TRIAGE_TEMPLATE = _JINJA_ENV.from_string(
           {% endfor %}
           {% else %}
           <tr><td colspan="5" class="muted">No open triage items.</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </section>
+"""
+    + _SHELL_FOOT
+)
+
+
+_BRAIN_TEMPLATE = _JINJA_ENV.from_string(
+    _SHELL_HEAD
+    + """    <section class="card">
+      <div class="toolbar">
+        <h1>Screen D: Company Brain Validation Workbench ({{ state.tenant_id }})</h1>
+        <a class="btn no-print" href="/workbench/tenants/{{ state.tenant_id | urlq }}/brain/skill.md">Download Approved SKILL.md</a>
+        {% if is_admin %}
+        <button type="button" class="btn btn-primary" data-action="brain-mine-backtest-btn" data-tenant-id="{{ state.tenant_id }}">Run Miner &amp; Historical SAVEPOINT Backtest</button>
+        {% endif %}
+      </div>
+      <p class="muted">Mandatory Customer Validation Sign-Off Gate (GL010 / ESC-09). Auto-mined rules and process maps remain non-enforcing DRAFT until explicitly approved; Tier-2 documents default fail-closed to Internal-Only until confirmed Public.</p>
+    </section>
+
+    <div class="grid-3">
+      <section class="card card-ops">
+        <div class="metric-label">Tier-1 Structured Graph</div>
+        <div class="metric-value">{{ state.kpis.nodes_count }} nodes · {{ state.kpis.edges_count }} edges</div>
+        <div class="muted">Tenant-isolated PostgreSQL 17 FORCE RLS relational graph</div>
+      </section>
+      <section class="card">
+        <div class="metric-label">Tier-2 Evidence &amp; Confidentiality</div>
+        <div class="metric-value">{{ state.kpis.evidence_docs_count }} docs</div>
+        <div class="muted">Customer-Confirmed Public: <span class="badge badge-ok">{{ state.kpis.public_confirmed_docs_count }}</span> · Internal-Only (Fail-Closed): <span class="badge badge-warn">{{ internal_docs_count }}</span></div>
+      </section>
+      <section class="card card-cash">
+        <div class="metric-label">SAVEPOINT Compiler &amp; Audit Chain</div>
+        <div class="metric-value">p50 {{ p50_label }} · p95 {{ p95_label }}</div>
+        <div class="muted">SHA-256 Chain: <span class="badge {{ 'badge-ok' if state.kpis.audit_chain_valid else 'badge-danger' }}">{{ 'VERIFIED' if state.kpis.audit_chain_valid else 'BROKEN' }} ({{ state.kpis.audit_tail_checked_rows }} tail rows)</span></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Candidate &amp; Approved SAVEPOINT Rules ({{ state.kpis.approved_rules_count }} approved · {{ state.kpis.draft_rules_count }} draft · {{ state.kpis.unresolved_conflicts_count }} unresolved conflicts)</h2>
+      {% if state.rules %}
+      {% for rule in state.rules %}
+      <article class="card">
+        <div class="toolbar">
+          <strong>{{ rule.rule_title }}</strong>
+          <span class="mono">{{ rule.rule_id }}</span>
+          <span class="badge">{{ rule.rule_kind }} · {{ rule.severity }} · {{ rule.rule_tag }}</span>
+          <span class="badge">{{ rule.access_scope }}</span>
+          <span class="badge {{ 'badge-ok' if rule.status == 'CUSTOMER_APPROVED' else ('badge-danger' if rule.status == 'CUSTOMER_REJECTED' else 'badge-warn') }}">{{ rule.status }}</span>
+        </div>
+        <p>{{ rule.plain_english }}</p>
+        {% if rule.backtest_summary and rule.backtest_summary.get('drift_warning') %}
+        <div class="banner-warn">
+          <strong>HIGH_HISTORICAL_DRIFT Warning:</strong> {{ rule.backtest_summary.get('approved_or_accepted_flagged', 0) }} accepted/approved historical records out of {{ rule.backtest_summary.get('records_probed', 0) }} probed would be flagged ({{ rule.backtest_summary.get('violation_rate_pct', 0) }}%; {{ rule.backtest_summary.get('waiver_linked_count', 0) }} covered by internal waivers).
+        </div>
+        {% endif %}
+        {% if rule.prose_vs_data_conflict %}
+        <div class="banner-danger">
+          <strong>PROSE_VS_DATA_CONFLICT ({{ rule.prose_vs_data_conflict.get('resolution_status', 'UNRESOLVED') }}):</strong>
+          Document prose fit {{ rule.prose_vs_data_conflict.get('prose_fit_pct', 0) }}% vs empirical Tier-1 data fit {{ rule.prose_vs_data_conflict.get('empirical_fit_pct', 0) }}% (n={{ rule.prose_vs_data_conflict.get('sample_size', 0) }}).
+          Human resolution is mandatory before CUSTOMER_APPROVED (GL010).
+        </div>
+        {% endif %}
+        <details>
+          <summary>Inspect Closed-AST Predicate, Verbatim Provenance &amp; Backtest Evidence</summary>
+          <p class="muted">Source Kind: {{ rule.source_kind }} · Source Doc: {{ rule.source_doc_id or 'empirical' }}</p>
+          {% if rule.evidence_refs %}
+          <ul>
+            {% for ref in rule.evidence_refs %}
+            <li><span class="mono">{{ ref.get('evidence_id', ref.get('doc_id', '-')) }}</span>: {{ ref.get('quote', ref.get('excerpt', '')) }}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          <pre class="brain-pre mono">{{ rule.ast_predicate | pretty_json }}</pre>
+          {% if rule.prose_vs_data_conflict %}
+          <p class="muted"><strong>Candidate A — Document Prose Predicate (ENFORCE_PROSE):</strong></p>
+          <pre class="brain-pre mono">{{ rule.prose_vs_data_conflict.get('prose_predicate', {}) | pretty_json }}</pre>
+          <p class="muted"><strong>Candidate B — Empirical Tier-1 Data Predicate (ADOPT_EMPIRICAL):</strong></p>
+          <pre class="brain-pre mono">{{ rule.prose_vs_data_conflict.get('empirical_predicate', {}) | pretty_json }}</pre>
+          {% endif %}
+          {% if rule.backtest_summary %}
+          <pre class="brain-pre mono">{{ rule.backtest_summary | pretty_json }}</pre>
+          {% endif %}
+        </details>
+        {% if is_admin %}
+        <form class="brain-rule-form" data-tenant-id="{{ state.tenant_id }}" data-rule-id="{{ rule.rule_id }}">
+          {% if rule.prose_vs_data_conflict %}
+          <div class="form-row">
+            <label>Conflict Resolution Choice (required for approval)</label>
+            <label><input type="radio" name="conflict_resolution" value="ADOPT_EMPIRICAL"{% if rule.prose_vs_data_conflict.get('resolution_status') == 'ADOPT_EMPIRICAL' %} checked{% endif %}> ADOPT_EMPIRICAL (align rule to verified Tier-1 data)</label>
+            <label><input type="radio" name="conflict_resolution" value="ENFORCE_PROSE"{% if rule.prose_vs_data_conflict.get('resolution_status') == 'ENFORCE_PROSE' %} checked{% endif %}> ENFORCE_PROSE (enforce written policy document strictly)</label>
+            <label><input type="radio" name="conflict_resolution" value="CUSTOM_OVERRIDE"{% if rule.prose_vs_data_conflict.get('resolution_status') == 'CUSTOM_OVERRIDE' %} checked{% endif %}> CUSTOM_OVERRIDE (supply custom closed-AST JSON below)</label>
+          </div>
+          <div class="form-row">
+            <label>Optional Custom Closed-AST JSON (for CUSTOM_OVERRIDE)</label>
+            <textarea name="custom_ast_json" class="mono"></textarea>
+          </div>
+          {% endif %}
+          <div class="form-row">
+            <label>Audit Note</label>
+            <input type="text" name="note" value="" placeholder="Sign-off rationale recorded in append-only SHA-256 audit_trail">
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" data-action="brain-rule-decision-btn" data-decision="CUSTOMER_APPROVED">Approve Rule</button>
+            <button type="button" class="btn btn-danger" data-action="brain-rule-decision-btn" data-decision="CUSTOMER_REJECTED">Reject Rule</button>
+            <button type="button" class="btn" data-action="brain-rule-decision-btn" data-decision="DRAFT">Return to Draft</button>
+          </div>
+        </form>
+        {% else %}
+        <p class="muted">Read-Only (AUDITOR): {% if rule.approved_by %}Approved by {{ rule.approved_by }}{% else %}Pending SDM_ADMIN review{% endif %}</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+      {% else %}
+      <p class="muted">No candidate rules mined yet. Ingest company data and run the Two-Tier Hybrid Miner.</p>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <h2>Mined Operational Process Maps &amp; FIELD_CONTRADICTION Alerts ({{ state.kpis.approved_processes_count }} approved · {{ state.kpis.draft_processes_count }} draft)</h2>
+      {% if state.processes %}
+      {% for proc in state.processes %}
+      <article class="card">
+        <div class="toolbar">
+          <strong>{{ proc.process_name }}</strong>
+          <span class="mono">{{ proc.process_id }}</span>
+          <span class="badge">{{ proc.process_type }}</span>
+          <span class="badge">Support: {{ proc.empirical_support }}</span>
+          <span class="badge {{ 'badge-ok' if proc.status == 'CUSTOMER_APPROVED' else ('badge-danger' if proc.status == 'CUSTOMER_REJECTED' else 'badge-warn') }}">{{ proc.status }}</span>
+        </div>
+        <p>{{ proc.plain_english }}</p>
+        {% if proc.anomalies %}
+        <div class="banner-warn">
+          <strong>Detected Process Anomalies ({{ proc.anomalies_detected }}):</strong>
+          <ul>
+            {% for anom in proc.anomalies %}
+            {% if anom.get('anomaly_kind') == 'FIELD_CONTRADICTION' %}
+            <li>
+              <strong>FIELD_CONTRADICTION · {{ anom.get('node_type', '?') }}: {{ anom.get('field_a', '?') }} vs {{ anom.get('field_b', '?') }}</strong>
+              ({{ anom.get('contradiction_count', 0) }} records, samples: {{ anom.get('sample_external_ids', []) | join(', ') }}) —
+              {{ anom.get('prompt_for_customer', '') }}
+              {% if anom.get('customer_resolution') %}
+              <span class="badge badge-ok">Resolved: {{ anom.get('customer_resolution') }}</span>
+              {% endif %}
+            </li>
+            {% else %}
+            <li>
+              <strong>{{ anom.get('anomaly_kind', 'STAGE_ACTIVITY_MISMATCH') }} · {{ anom.get('opportunity_id', anom.get('record_id', '-')) }}</strong>:
+              recorded <span class="mono">{{ anom.get('recorded_stage', '?') }}</span> vs inferred <span class="mono">{{ anom.get('inferred_stage', '?') }}</span>
+              (log-odds margin {{ anom.get('log_odds_margin', 0) }})
+            </li>
+            {% endif %}
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+        <details>
+          <summary>Inspect Observed Stages &amp; Transitions</summary>
+          <pre class="brain-pre mono">{{ proc.stages | pretty_json }}</pre>
+          <pre class="brain-pre mono">{{ proc.transitions | pretty_json }}</pre>
+        </details>
+        {% if is_admin %}
+        <form class="brain-process-form" data-tenant-id="{{ state.tenant_id }}" data-process-id="{{ proc.process_id }}">
+          {% for anom in proc.anomalies %}
+          {% if anom.get('anomaly_kind') == 'FIELD_CONTRADICTION' %}
+          <div class="form-row">
+            <label>Resolution for {{ anom.get('node_type', '') }}:{{ anom.get('field_a', '') }}:{{ anom.get('field_b', '') }}</label>
+            <select class="brain-contradiction-select" data-contradiction-key="{{ anom.get('node_type', '') }}:{{ anom.get('field_a', '') }}:{{ anom.get('field_b', '') }}">
+              <option value="">-- Leave unresolved --</option>
+              <option value="status_is_authoritative"{% if anom.get('customer_resolution') == 'status_is_authoritative' %} selected{% endif %}>status_is_authoritative</option>
+              <option value="boolean_is_authoritative"{% if anom.get('customer_resolution') == 'boolean_is_authoritative' %} selected{% endif %}>boolean_is_authoritative</option>
+              <option value="requires_crm_cleanup"{% if anom.get('customer_resolution') == 'requires_crm_cleanup' %} selected{% endif %}>requires_crm_cleanup</option>
+            </select>
+          </div>
+          {% endif %}
+          {% endfor %}
+          <div class="form-row">
+            <label>Audit Note</label>
+            <input type="text" name="note" value="" placeholder="Process map sign-off note">
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" data-action="brain-process-decision-btn" data-decision="CUSTOMER_APPROVED">Approve Process Map</button>
+            <button type="button" class="btn btn-danger" data-action="brain-process-decision-btn" data-decision="CUSTOMER_REJECTED">Reject Process Map</button>
+            <button type="button" class="btn" data-action="brain-process-decision-btn" data-decision="DRAFT">Return to Draft</button>
+          </div>
+        </form>
+        {% else %}
+        <p class="muted">Read-Only (AUDITOR): {% if proc.approved_by %}Approved by {{ proc.approved_by }}{% else %}Pending SDM_ADMIN review{% endif %}</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+      {% else %}
+      <p class="muted">No process maps discovered yet.</p>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <h2>Tier-2 Document Confidentiality Gate (Fail-Closed Internal-Only Default)</h2>
+      {% if state.kpis.evidence_docs_count > (state.evidence_docs | length) %}
+      <div class="banner-warn">
+        Showing top {{ state.evidence_docs | length }} of {{ state.kpis.evidence_docs_count }} Tier-2 documents (PolicyDoc &amp; KnowledgeDoc prioritized first). All remaining unconfirmed documents stay fail-closed INTERNAL_ONLY.
+      </div>
+      {% endif %}
+      <table>
+        <thead><tr>
+          <th>Evidence ID</th><th>Type</th><th>Title</th><th>Scope</th><th>Status</th><th>Visibility</th><th>Action</th>
+        </tr></thead>
+        <tbody>
+          {% if state.evidence_docs %}
+          {% for doc in state.evidence_docs %}
+          <tr>
+            <td class="mono">{{ doc.evidence_id }}</td>
+            <td>{{ doc.doc_type }}</td>
+            <td>{{ doc.title }}</td>
+            <td><span class="badge">{{ doc.access_scope }}</span></td>
+            <td>{{ doc.classification_status }}</td>
+            <td><span class="badge {{ 'badge-warn' if doc.is_internal_only else 'badge-ok' }}">{{ 'INTERNAL_ONLY' if doc.is_internal_only else 'PUBLIC' }}</span></td>
+            <td>
+              {% if is_admin %}
+              <button type="button" class="btn" data-action="brain-doc-classify-btn" data-tenant-id="{{ state.tenant_id }}" data-evidence-id="{{ doc.evidence_id }}" data-is-internal="false">Confirm Public</button>
+              <button type="button" class="btn" data-action="brain-doc-classify-btn" data-tenant-id="{{ state.tenant_id }}" data-evidence-id="{{ doc.evidence_id }}" data-is-internal="true">Lock Internal-Only</button>
+              {% else %}
+              <span class="muted">Read-Only</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+          {% else %}
+          <tr><td colspan="7" class="muted">No Tier-2 evidence documents ingested yet.</td></tr>
           {% endif %}
         </tbody>
       </table>
@@ -736,5 +970,44 @@ def render_triage_page(
             spike_mean=round(state.spike_status.baseline_mean_daily, 2),
             spike_stddev=round(state.spike_status.baseline_stddev_daily, 2),
             triage_rows=triage_rows,
+        )
+    )
+
+
+def render_brain_page(
+    state: BrainWorkbenchStateResponse,
+    *,
+    auth_required: bool = False,
+    operator_actor: str | None = None,
+    operator_role: str = "SDM_ADMIN",
+) -> str:
+    """Render Screen D: v2.0.0 Sovereign Company Brain Customer Validation Workbench."""
+    is_admin = operator_role == "SDM_ADMIN"
+    p50_label = (
+        f"{state.kpis.savepoint_p50_ms:.2f} ms"
+        if state.kpis.savepoint_p50_ms is not None
+        else "N/A"
+    )
+    p95_label = (
+        f"{state.kpis.savepoint_p95_ms:.2f} ms"
+        if state.kpis.savepoint_p95_ms is not None
+        else "N/A"
+    )
+    internal_docs_count = max(
+        0, state.kpis.evidence_docs_count - state.kpis.public_confirmed_docs_count
+    )
+    return str(
+        _BRAIN_TEMPLATE.render(
+            title=f"Company Brain {state.tenant_id}",
+            tenant_id=state.tenant_id,
+            active_tab="brain",
+            auth_required=auth_required,
+            operator_actor=operator_actor,
+            operator_role=operator_role,
+            is_admin=is_admin,
+            state=state,
+            p50_label=p50_label,
+            p95_label=p95_label,
+            internal_docs_count=internal_docs_count,
         )
     )
