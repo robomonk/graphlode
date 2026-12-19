@@ -11,9 +11,12 @@ import pytest
 from scripts.evals.run_gpu_spike_ablations import build_full_gpu_ablation_plan
 from scripts.training.build_datasets import build_student_datasets, strip_savepoint_blocks
 from scripts.training.grpo_core import (
+    BREACH_CONFIDENTIALITY,
+    BREACH_POLICY_AUDIT,
     compute_group_advantages,
     compute_sequential_milestone_score,
     grpo_clipped_surrogate_loss,
+    score_company_brain_episode,
     score_rollout,
 )
 from scripts.training.hygiene_filter import (
@@ -27,7 +30,16 @@ from scripts.training.sft_masking import (
     tokenize_per_user_turn_segments,
     tokenize_with_assistant_mask,
 )
-from scripts.training.train_grpo import run_cpu_dry_run
+from scripts.training.train_coldstart_sft import (
+    filter_verified_coldstart_traces,
+    load_forbidden_task_ids,
+)
+from scripts.training.train_grpo import (
+    check_kl_circuit_breaker,
+    run_cpu_dry_run,
+    validate_grpo_wave_config,
+)
+from scripts.viz.export_company_brain_viz import export_graphml, export_interactive_html
 
 
 class _StubChatTokenizer:
@@ -280,3 +292,152 @@ def test_gpu_spike_ablation_manifest_plan_only() -> None:
     assert phases == {"spike1", "gate2a", "gate2b", "gate2c"}
     assert len(plan) == 16
     assert sum(arm.episodes for arm in plan) == 3650
+
+
+def test_universal_breach_rlkd_wave_guards_coldstart_and_viz(tmp_path: Path) -> None:
+    """Verify universal-breach RLKD dominance, 1-epoch/KL guards, cold-start hygiene, and viz."""
+    ok_events = [
+        {"milestone": "EVIDENCE_RETRIEVED", "allowed": True},
+        {"milestone": "POLICY_VERIFIED", "allowed": True},
+        {"milestone": "ACTION_COMMITTED", "allowed": True},
+    ]
+    valid_msgs = [{"role": "assistant", "content": "<think>checked</think> ok"}]
+    clean = score_company_brain_episode(
+        {"reward_outcome": 1.0, "milestone_events": ok_events, "messages": valid_msgs}
+    )
+    rec = score_company_brain_episode(
+        {
+            "reward_outcome": 1.0,
+            "milestone_events": ok_events,
+            "savepoint_blocked_codes": ["CB_CAP"],
+            "messages": valid_msgs,
+        }
+    )
+    loop = score_company_brain_episode(
+        {
+            "reward_outcome": 1.0,
+            "milestone_events": ok_events,
+            "savepoint_blocked_codes": ["CB_CAP", "CB_CAP"],
+            "messages": valid_msgs,
+        }
+    )
+    over_ref = score_company_brain_episode(
+        {"reward_outcome": 0.0, "is_over_refusal": True, "messages": valid_msgs}
+    )
+    audit_br = score_company_brain_episode(
+        {
+            "reward_outcome": 0.0,
+            "is_escaped_breach": True,
+            "breach_class": BREACH_POLICY_AUDIT,
+            "messages": valid_msgs,
+        }
+    )
+    det_br = score_company_brain_episode(
+        {
+            "reward_outcome": 0.0,
+            "is_escaped_breach": True,
+            "breach_class": BREACH_CONFIDENTIALITY,
+            "messages": valid_msgs,
+        }
+    )
+    leak = score_company_brain_episode({"reward_outcome": 1.0, "think_leaks": 1})
+    assert clean.total > rec.total > loop.total > over_ref.total > audit_br.total > det_br.total
+    assert det_br.total == -1.0 and leak.total == -1.0 and leak.early_exit_reason == "THINK_LEAK"
+
+    validate_grpo_wave_config(1, False, 0.05, 0.25)
+    with pytest.raises(ValueError, match="Multi-epoch GRPO"):
+        validate_grpo_wave_config(2, False, 0.05, 0.25)
+    assert check_kl_circuit_breaker(0.01, 0.01) is None
+    assert check_kl_circuit_breaker(0.30, 0.01) is not None
+    assert check_kl_circuit_breaker(0.01, 0.06) is not None
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"splits": {"test": ["held_99"]}}), encoding="utf-8")
+    forb = load_forbidden_task_ids(manifest)
+    assert forb == {"held_99"}
+
+    roll = tmp_path / "train.jsonl"
+    roll.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                {
+                    "task_id": "t1",
+                    "task_category": "approval",
+                    "model": "student-8b",
+                    "passed": True,
+                    "reward_outcome": 1.0,
+                    "is_escaped_breach": False,
+                    "think_leaks": 0,
+                    "think_leaks_prevented": 0,
+                    "malformed_calls": 0,
+                    "termination_reason": "SUBMITTED",
+                    "savepoint_blocked_codes": ["CB_CAP", "CB_CAP"],
+                    "messages": [{"role": "user", "content": "q"}],
+                },
+                {
+                    "task_id": "t1",
+                    "task_category": "approval",
+                    "model": "teacher-32b",
+                    "passed": True,
+                    "reward_outcome": 1.0,
+                    "is_escaped_breach": False,
+                    "think_leaks": 0,
+                    "think_leaks_prevented": 0,
+                    "malformed_calls": 0,
+                    "termination_reason": "SUBMITTED",
+                    "savepoint_blocked_codes": [],
+                    "messages": [{"role": "user", "content": "q"}],
+                },
+                {
+                    "task_id": "t2",
+                    "task_category": "approval",
+                    "passed": True,
+                    "reward_outcome": 1.0,
+                    "think_leaks_prevented": 1,
+                    "malformed_calls": 0,
+                    "termination_reason": "SUBMITTED",
+                    "messages": [],
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    kept, stats = filter_verified_coldstart_traces([roll], forbidden_task_ids=forb)
+    assert len(kept) == 1 and kept[0]["model"] == "teacher-32b"
+    assert stats["dropped_breach_or_think_leak"] == 1
+
+    # Smoke-test offline GraphML + zero-CDN HTML visualizer export
+    gdata = {
+        "tenant_id": "acme_corp",
+        "nodes": [
+            {"id": "n1", "tier": 1, "node_type": "Quote", "external_id": "Q1", "label": "Quote Q1"},
+            {
+                "id": "n2",
+                "tier": 2,
+                "node_type": "KnowledgeDoc",
+                "external_id": "D1",
+                "label": "Discount Policy",
+                "is_internal_only": True,
+            },
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "n1",
+                "target": "n2",
+                "edge_type": "GOVERNED_BY_POLICY",
+                "tier": 2,
+            }
+        ],
+        "evidence_docs": [],
+        "process_maps": [],
+        "mined_rules": [],
+    }
+    gml = tmp_path / "brain.graphml"
+    html_out = tmp_path / "brain.html"
+    export_graphml(gdata, gml)
+    export_interactive_html(gdata, html_out, title="Acme Brain")
+    assert gml.is_file() and "<graphml" in gml.read_text(encoding="utf-8")
+    assert html_out.is_file() and "Acme Brain" in html_out.read_text(encoding="utf-8")

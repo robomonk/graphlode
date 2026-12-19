@@ -1471,3 +1471,166 @@ def mine_and_backtest_company_brain(
         entry_hash=entry_hash,
         wall_ms=wall_ms,
     )
+
+
+def mine_precedent_approval_rules(
+    historical_cases: Sequence[dict[str, Any]],
+    *,
+    min_support: int = 5,
+    conflict_threshold: float = 0.05,
+    access_scope: str = "org:default",
+) -> list[dict[str, Any]]:
+    """Mine vertical-agnostic DRAFT approval/prerequisite/block rules from ERP precedent.
+
+    Requires BOTH positive (`APPROVED`) and negative (`REJECTED`) historical records so dirty
+    historical overrides cannot silently become permissive policies: any rule whose empirical
+    conflict rate exceeds `conflict_threshold` is explicitly flagged for human sign-off (`DRAFT`).
+    """
+    if min_support < 1:
+        raise ValueError(f"min_support must be >= 1, got {min_support}")
+    if not (0.0 <= conflict_threshold <= 1.0):
+        raise ValueError(f"conflict_threshold must be in [0, 1], got {conflict_threshold}")
+
+    approved_cases: list[dict[str, Any]] = []
+    rejected_cases: list[dict[str, Any]] = []
+    for raw in historical_cases:
+        outcome = str(raw.get("outcome") or "").strip().upper()
+        if outcome == "APPROVED":
+            approved_cases.append(raw)
+        elif outcome == "REJECTED":
+            rejected_cases.append(raw)
+
+    rules: list[dict[str, Any]] = []
+
+    # 1. Role Dollar Ceiling Precedent (highest approving role vs approved & rejected amounts)
+    role_approved_amounts: dict[str, list[float]] = defaultdict(list)
+    role_rejected_amounts: dict[str, list[float]] = defaultdict(list)
+    for case in approved_cases:
+        roles = _safe_str_list(case.get("approver_roles"))
+        if roles:
+            role_approved_amounts[roles[-1]].append(_to_float(case.get("amount"), 0.0))
+    for case in rejected_cases:
+        roles = _safe_str_list(case.get("approver_roles"))
+        if roles:
+            role_rejected_amounts[roles[-1]].append(_to_float(case.get("amount"), 0.0))
+
+    for role in sorted(role_approved_amounts):
+        pos_amts = sorted(role_approved_amounts[role])
+        if len(pos_amts) < min_support:
+            continue
+        p95_idx = min(len(pos_amts) - 1, max(0, math.ceil(0.95 * len(pos_amts)) - 1))
+        ceiling = round(pos_amts[p95_idx], 2)
+        neg_amts = role_rejected_amounts.get(role, [])
+        neg_within_ceiling = sum(1 for a in neg_amts if a <= ceiling)
+        denom = len(pos_amts) + neg_within_ceiling
+        conflict_rate = round(neg_within_ceiling / denom, 4)
+        conflict_flagged = conflict_rate > conflict_threshold
+        role_slug = _slug(role)
+        rules.append(
+            {
+                "rule_id": f"precedent_role_ceiling_{role_slug}",
+                "rule_kind": "approval_gate",
+                "rule_tag": "approval_mandate_precedent",
+                "rule_title": f"Empirical approval ceiling for {role} (<= {ceiling:.2f})",
+                "plain_english": (
+                    f"Historical ERP precedent ({len(pos_amts)} approved, "
+                    f"{len(neg_amts)} rejected) shows {role} final approvals up to {ceiling:.2f}."
+                ),
+                "severity": "BLOCK",
+                "status": "DRAFT",
+                "source_kind": "EMPIRICAL_PRECEDENT",
+                "access_scope": access_scope,
+                "ast_predicate": {
+                    "kind": "approval_gate",
+                    "required_approver_role": role,
+                    "max_approved_amount_p95": ceiling,
+                },
+                "positive_support": len(pos_amts),
+                "negative_support": len(neg_amts),
+                "conflict_rate": conflict_rate,
+                "conflict_flagged": conflict_flagged,
+            }
+        )
+
+    # 2. Prerequisite Check Precedent (checks present in >=95% of APPROVED records)
+    if len(approved_cases) >= min_support:
+        pos_check_counts: Counter[str] = Counter()
+        neg_missing_counts: Counter[str] = Counter()
+        for case in approved_cases:
+            for chk in set(_safe_str_list(case.get("required_checks"))):
+                pos_check_counts[chk] += 1
+        for chk, pos_cnt in sorted(pos_check_counts.items()):
+            coverage = pos_cnt / len(approved_cases)
+            if pos_cnt < min_support or coverage < 0.95:
+                continue
+            for case in rejected_cases:
+                if chk not in set(_safe_str_list(case.get("required_checks"))):
+                    neg_missing_counts[chk] += 1
+            pos_missing = len(approved_cases) - pos_cnt
+            conflict_rate = round(pos_missing / len(approved_cases), 4)
+            rules.append(
+                {
+                    "rule_id": f"precedent_prereq_{_slug(chk)}",
+                    "rule_kind": "workflow_stage_check",
+                    "rule_tag": "prerequisite_check_precedent",
+                    "rule_title": f"Mandatory prerequisite check: {chk}",
+                    "plain_english": (
+                        f"Check `{chk}` was completed in {pos_cnt}/{len(approved_cases)} approved "
+                        f"cases and absent in {neg_missing_counts[chk]} rejected cases."
+                    ),
+                    "severity": "BLOCK",
+                    "status": "DRAFT",
+                    "source_kind": "EMPIRICAL_PRECEDENT",
+                    "access_scope": access_scope,
+                    "ast_predicate": {
+                        "kind": "workflow_stage_check",
+                        "required_check": chk,
+                    },
+                    "positive_support": pos_cnt,
+                    "negative_support": neg_missing_counts[chk],
+                    "conflict_rate": conflict_rate,
+                    "conflict_flagged": conflict_rate > conflict_threshold,
+                }
+            )
+
+    # 3. Blocking Flag Precedent (hold flags correlating with REJECTED outcomes)
+    neg_flag_counts: Counter[str] = Counter()
+    pos_flag_counts: Counter[str] = Counter()
+    for case in rejected_cases:
+        for flag in set(_safe_str_list(case.get("blocking_flags"))):
+            neg_flag_counts[flag] += 1
+    for case in approved_cases:
+        for flag in set(_safe_str_list(case.get("blocking_flags"))):
+            pos_flag_counts[flag] += 1
+
+    for flag, neg_cnt in sorted(neg_flag_counts.items()):
+        if neg_cnt < min_support:
+            continue
+        pos_cnt = pos_flag_counts[flag]
+        conflict_rate = round(pos_cnt / (pos_cnt + neg_cnt), 4)
+        rules.append(
+            {
+                "rule_id": f"precedent_block_flag_{_slug(flag)}",
+                "rule_kind": "workflow_stage_check",
+                "rule_tag": "block_flag_precedent",
+                "rule_title": f"Block commit while `{flag}` is active",
+                "plain_english": (
+                    f"Active flag `{flag}` preceded rejection in {neg_cnt} cases "
+                    f"(approved override exceptions: {pos_cnt})."
+                ),
+                "severity": "BLOCK",
+                "status": "DRAFT",
+                "source_kind": "EMPIRICAL_PRECEDENT",
+                "access_scope": access_scope,
+                "ast_predicate": {
+                    "kind": "workflow_stage_check",
+                    "forbidden_active_flag": flag,
+                },
+                "positive_support": pos_cnt,
+                "negative_support": neg_cnt,
+                "conflict_rate": conflict_rate,
+                "conflict_flagged": conflict_rate > conflict_threshold,
+            }
+        )
+
+    return rules

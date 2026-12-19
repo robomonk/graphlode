@@ -1060,3 +1060,110 @@ def test_hypothesis_closed_ast_invariants_split_line_and_list_price(
     finally:
         pool.close()
         _deprovision(db_endpoints.control_dsn, tid)
+
+
+def test_mine_precedent_approval_rules_positive_negative_and_conflicts() -> None:
+    """Verify vertical-agnostic ERP precedent mining requires both positive & negative evidence."""
+    from graphlode.brain.miner import mine_precedent_approval_rules
+
+    with pytest.raises(ValueError, match="min_support"):
+        mine_precedent_approval_rules([], min_support=0)
+    with pytest.raises(ValueError, match="conflict_threshold"):
+        mine_precedent_approval_rules([], conflict_threshold=1.5)
+
+    cases: list[dict[str, object]] = [
+        # 6 clean Manager approvals up to 2500 with BUDGET_CHECK
+        *[
+            {
+                "case_id": f"ok_mgr_{i}",
+                "outcome": "APPROVED",
+                "amount": 500.0 * (i + 1),
+                "approver_roles": ["Employee", "Manager"],
+                "required_checks": ["BUDGET_CHECK", "OPTIONAL_NOTE"] if i < 2 else ["BUDGET_CHECK"],
+                "blocking_flags": [],
+            }
+            for i in range(6)
+        ],
+        # 5 Director approvals up to 12000 (1 carrying PAYMENT_HOLD override -> conflict)
+        *[
+            {
+                "case_id": f"ok_dir_{i}",
+                "outcome": "APPROVED",
+                "amount": 6000.0 + 1500.0 * i,
+                "approver_roles": ["Employee", "Manager", "Director"],
+                "required_checks": ["BUDGET_CHECK"],
+                "blocking_flags": ["PAYMENT_HOLD"] if i == 0 else [],
+            }
+            for i in range(5)
+        ],
+        # 1 below-min-support role + 1 ignored pending outcome + 1 empty-roles approved case
+        {
+            "case_id": "ok_vp_1",
+            "outcome": "APPROVED",
+            "amount": 50000.0,
+            "approver_roles": ["VP"],
+            "required_checks": ["BUDGET_CHECK"],
+            "blocking_flags": [],
+        },
+        {
+            "case_id": "ok_norole",
+            "outcome": "APPROVED",
+            "amount": 100.0,
+            "approver_roles": [],
+            "required_checks": ["BUDGET_CHECK"],
+            "blocking_flags": [],
+        },
+        {
+            "case_id": "pending_1",
+            "outcome": "PENDING",
+            "amount": 900.0,
+            "approver_roles": ["Manager"],
+            "required_checks": [],
+            "blocking_flags": [],
+        },
+        # 5 rejected cases: missing BUDGET_CHECK, PAYMENT_HOLD, and 2 Manager rejections in band
+        *[
+            {
+                "case_id": f"rej_{i}",
+                "outcome": "REJECTED",
+                "amount": 1000.0 if i < 2 else 8000.0,
+                "approver_roles": ["Manager"] if i < 2 else [],
+                "required_checks": [] if i < 4 else ["BUDGET_CHECK"],
+                "blocking_flags": ["PAYMENT_HOLD"] + (["RARE_FLAG"] if i == 0 else []),
+            }
+            for i in range(5)
+        ],
+    ]
+
+    rules = mine_precedent_approval_rules(cases, min_support=5, conflict_threshold=0.05)
+    by_id = {str(r["rule_id"]): r for r in rules}
+    assert all(r["status"] == "DRAFT" and r["source_kind"] == "EMPIRICAL_PRECEDENT" for r in rules)
+
+    # Manager role ceiling mined & flagged for conflict (2/8 = 0.25 > 0.05)
+    mgr = by_id["precedent_role_ceiling_manager"]
+    assert mgr["ast_predicate"]["required_approver_role"] == "Manager"
+    assert mgr["positive_support"] == 6
+    assert mgr["negative_support"] == 2
+    assert mgr["conflict_flagged"] is True
+
+    # Director role ceiling mined cleanly (0 rejected -> conflict_flagged False)
+    director = by_id["precedent_role_ceiling_director"]
+    assert director["conflict_flagged"] is False
+    assert "precedent_role_ceiling_vp" not in by_id
+
+    # Prerequisite BUDGET_CHECK mined (100% approved coverage, absent in 4 rejected)
+    prereq = by_id["precedent_prereq_budget_check"]
+    assert prereq["positive_support"] == 13
+    assert prereq["negative_support"] == 4
+    assert prereq["conflict_flagged"] is False
+    assert "precedent_prereq_optional_note" not in by_id
+
+    # Blocking flag PAYMENT_HOLD mined & flagged because 1 approved case overrode it (1/6 > 0.05)
+    hold = by_id["precedent_block_flag_payment_hold"]
+    assert hold["negative_support"] == 5
+    assert hold["positive_support"] == 1
+    assert hold["conflict_flagged"] is True
+    assert "precedent_block_flag_rare_flag" not in by_id
+
+    # Empty historical list produces zero rules safely
+    assert mine_precedent_approval_rules([], min_support=5) == []

@@ -6,7 +6,11 @@ from graphlode.brain.connectors.odoo_projector import (
     project_canonical_bundle_to_brain,
     project_odoo_bundle_to_brain,
 )
-from graphlode.brain.miner import detect_field_contradictions, mine_and_backtest_company_brain
+from graphlode.brain.miner import (
+    detect_field_contradictions,
+    mine_and_backtest_company_brain,
+    mine_precedent_approval_rules,
+)
 from graphlode.brain.models import (
     CANONICAL_LINE_ITEM_EDGES,
     CANONICAL_PARENT_LINK_EDGES,
@@ -150,6 +154,7 @@ __all__ = [
     "list_mined_rules",
     "list_process_maps",
     "mine_and_backtest_company_brain",
+    "mine_precedent_approval_rules",
     "project_brain_skill_md",
     "project_canonical_bundle_to_brain",
     "project_odoo_bundle_to_brain",
