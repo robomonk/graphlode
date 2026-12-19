@@ -1,7 +1,7 @@
 # Graphlode Elephant Scope & YAGNI Fence (v5.0 — Sovereign Company Brain `v2.1`)
 *Target Milestone: Pre-YC Spring 2027 Sovereign Company Brain Platform (`v2.1.0` Core + Runtime Routing/Recommend + Multi-Level SOP Trace Tags + Offline Slow-Loop Training/Certification + External `CRMArena-Pro` CI Benchmark)*
 *Legal Entity: Huginn Pty Ltd (Australia) trading as Graphlode*
-*Validated Commercial & Empirical Baseline: `founder/CONTEXT.md` (v5.0), `founder/roadmap.md` (v5.0), `founder/offer.md`, `founder/pricing.md`, `founder/cfo.md`, `docs/designs/11_v2_0_company_brain_platform.md`*
+*Validated Commercial & Empirical Baseline: `founder/CONTEXT.md` (v5.0), `founder/roadmap.md` (v5.0), `founder/offer.md`, `founder/pricing.md`, `founder/cfo.md`, `docs/designs/11_v2_0_company_brain_platform.md`, `docs/designs/12_v2_1_company_brain_runtime_and_trace_pipeline.md`, `docs/EXPERIMENTS_AND_MODEL_BAKEOFF_LEDGER.md`*
 
 ## 1. `v2.0.0` Core Platform Mission (Sovereign Diagnostic + Pre-Flight Policy Firewall)
 Graduate Graphlode from the frozen `v0.2.1` MSP/External-Odoo billing engine (`tag: v0.2.1`) into the generalized **Sovereign Executable Company Brain Platform** inside `/home/ubuntu/graphlode`, reusing `v0.2.1`'s verified security, RBAC, DB-backed revocation, `FORCE RLS`, `SAVEPOINT`, `TrajectorySink`, and stdlib PII scrubber primitives while shipping:

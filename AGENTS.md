@@ -1,12 +1,13 @@
-# Graphlode Engineering Laws (v5.0 — Ratified `v2.0` Sovereign Company Brain Architecture)
+# Graphlode Engineering Laws (v5.0 — Ratified `v2.1` Sovereign Company Brain Architecture)
 
 These repository invariants apply unconditionally across all design specifications, Elephant planning sessions, stateless Goldfish reviews, and implementation commits.
 
 ## 0. Canonical Source-of-Truth Hierarchy (Preventing v4.0 / v4.2 Drift)
-1. **`AGENTS.md`** (this file) & **`docs/PRODUCT_INVARIANTS.md`** — Active `v5.0` engineering & scope laws (ratifying `ESC-01`–`ESC-07` from `v0.2.1` plus `ESC-08`–`ESC-11` for `v2.0` Sovereign Company Brain).
-2. **`docs/designs/*.md`** — Approved EGM module specifications (`01`–`11`), with **`11_v2_0_company_brain_platform.md`** governing the generalized Two-Tier Hybrid Graph, Customer Validation Workbench (`Screen D`), and offline Quarterly Model Certification Harness.
-3. **`founder/`** (`founder/CONTEXT.md`, `founder/idea.md`, `founder/board.md`, `founder/offer.md`, `founder/pricing.md`, `founder/cfo.md`, `founder/roadmap.md`, `founder/business-plan.md`) — Canonical `v5.0` Sovereign Company Brain strategy, Two-Loop commercial model, and empirical validation truth (`tau-bench` + `CRMArena-Pro`).
-4. **Ignore `docs/archive/v4_0/` and `docs/archive/v4_2_founder/`:** Historical snapshots ONLY; MUST NOT be used for architectural, scope, or pricing decisions.
+1. **`AGENTS.md`** (this file) & **`docs/PRODUCT_INVARIANTS.md`** — Active `v5.0` engineering & scope laws (ratifying `ESC-01`–`ESC-07` from `v0.2.1` plus `ESC-08`–`ESC-11` for `v2.0`/`v2.1` Sovereign Company Brain).
+2. **`docs/designs/*.md`** — Approved EGM module specifications (`01`–`12`), with **`11_v2_0_company_brain_platform.md`** governing the generalized Two-Tier Hybrid Graph, Customer Validation Workbench (`Screen D`), and offline Quarterly Model Certification Harness, and **`12_v2_1_company_brain_runtime_and_trace_pipeline.md`** governing `/route`, `/recommend`, Multi-Level SOP Trace Tags, and offline Slow-Loop training/ablation runners.
+3. **`docs/EXPERIMENTS_AND_MODEL_BAKEOFF_LEDGER.md`** — Live empirical experiment & model bake-off ledger tracking the 2025–2026 Open-Weight Teacher/Student Model Survey, Boutique Track A/B (`CRMArena-Pro` + `BPI 2019/2020` SAP P2P) H100 scorecards (Arms 1–5 complete), and staged Arm 6 `Harness²` context evolution (`/home/ubuntu/graphlode-boutique-exp` & `lode-gpu-h100`).
+4. **`founder/`** (`founder/CONTEXT.md`, `founder/idea.md`, `founder/board.md`, `founder/offer.md`, `founder/pricing.md`, `founder/cfo.md`, `founder/roadmap.md`, `founder/business-plan.md`) — Canonical `v5.0` Sovereign Company Brain strategy, Two-Loop commercial model, and empirical validation truth (`tau-bench` + `CRMArena-Pro` + `BPI 2019/2020`).
+5. **Ignore `docs/archive/v4_0/` and `docs/archive/v4_2_founder/`:** Historical snapshots ONLY; MUST NOT be used for architectural, scope, or pricing decisions.
 
 ## 1. Shipped Container SBOM & License Ceiling (<25 Pinned Permissive Packages)
 - Customer-deployed Core containers MUST contain strictly `<25` (`<=24`) top-level `==`-pinned runtime packages in `pyproject.toml` (`7 / 24` in `v0.2.1` and `v2.0`, installed from hash-pinned `requirements.lock` with `--require-hashes --no-deps`), verified via `syft` and `trivy` in CI with zero compiler/linker/VCS toolchains left in the final runtime stage.
@@ -35,7 +36,7 @@ These repository invariants apply unconditionally across all design specificatio
 - **External-Odoo & External-System Non-Leakage:** Zero custom `ir.ui.view` XML modules inside customer External-Odoo instances and zero technician browser extensions. All outbound External-Odoo `mail.message` writes MUST hardcode `subtype_xmlid='mail.mt_note'` with zero portal/public recipients (`PublicChatterLeakError`, `GL009`).
 
 ## 4. Two-Speed Learning & Zero Unverified Model Promotion (`ESC-10`)
-- **Fast Loop (Day-1 Core Platform — Zero GPU Training):** Runs off-the-shelf sovereign open-weight reasoning models (`Qwen3-8B` / `Qwen3-32B`, `thinking=ON`) paired with the compiled Two-Tier Hybrid Graph, executable `.md` playbooks, and `<5 ms` PostgreSQL `SAVEPOINT` Business Compiler while logging verified traces via `TrajectorySink`.
+- **Fast Loop (Day-1 Core Platform — Zero GPU Training):** Runs off-the-shelf sovereign open-weight reasoning models (`Qwen3-8B` / `Qwen3-32B` / surveyed 2026 students such as `Qwen3.5-27B`, `Qwen3.5-35B-A3B`, `GLM-4.7-Flash`, `Gemma 4 31B`, `thinking=ON`) paired with the compiled Two-Tier Hybrid Graph, executable `.md` playbooks, and `<5 ms` PostgreSQL `SAVEPOINT` Business Compiler while logging verified traces via `TrajectorySink`.
 - **Slow Loop (Quarterly Model Evolution & Certified Upgrade — Offline Managed Service):** Weight-level fine-tuning and open-weight base-model upgrades (`Qwen3 -> Qwen4`, etc.) execute strictly offline via `scripts/evals/certify.py` (outside the shipped Core container) against a frozen DB snapshot and MUST pass the strict zero-regression certification gate (`escaped_illegal_writes == 0`, `think_leaks == 0`, non-inferiority on `pass^1`/`pass^2` + per-category slices, latency/token ceilings, SHA-256 scorecard manifest) before promotion.
 
 ## 5. Network Profile Separation & Security Boundaries (`ESC-05`, `ESC-06`)
