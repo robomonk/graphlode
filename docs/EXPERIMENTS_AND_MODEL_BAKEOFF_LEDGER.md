@@ -1,149 +1,102 @@
 # Graphlode Experiments, `Harness²` Evolution & 2025–2026 Open-Weight Model Bake-Off Ledger
 
-* **Last Updated:** `2026-12-19T20:46Z`
-* **Core Platform Baseline:** Graphlode `v2.1.0` + `v2.1.1` fold-back (`/home/ubuntu/graphlode`, `6f31275`: precedent mining in `graphlode/brain/miner.py`, RLKD wave guards, `scripts/training/train_coldstart_sft.py`, `scripts/viz/export_company_brain_viz.py`; `7 / 24` runtime SBOM; companion PDF report at `docs/reports/Graphlode_Company_Brain_Empirical_Report.pdf`)
-* **Active Boutique Experiment & Bake-Off Workspace:** `/home/ubuntu/graphlode-boutique-exp` (local staging on `lode-dev`) + live GPU execution on **`lode-gpu-h100`** (`51.178.135.94`, OVHcloud `GRA11`, `1× NVIDIA H100 PCIe 80 GB`)
+* **Last Updated:** `2026-12-21T08:35Z` (Reconciled against external peer review: numerical cross-checks, Study C coverage & confound disclosures, `Qwen3.5-9B` vs `Gemma-4-12B` OPD distinction, and archived `v1` statistical caveats)
+* **Core Platform Baseline:** Graphlode `v2.1.0` + `v2.1.1` fold-back (`/home/ubuntu/graphlode`, `6f31275`; `v2.2.0` Design Spec `13` staged at `docs/designs/13_v2_2_hard_gateway_dynamic_skills_and_opd.md`; `7 / 24` runtime SBOM; reconciled 12-page PDF report at `docs/reports/Graphlode_Company_Brain_Empirical_Report.pdf`)
+* **Completed `v2.0` / `v2.1` Three-Study Workspace:** `/home/ubuntu/graphlode-boutique-exp` (`feat/v2-study-a-b`, `a94aa84`; `results_v2/` holding self-contained `repro_bundle_study_a/`, `repro_bundle_study_b/`, and `repro_bundle_study_c/`, executed on dedicated `NVIDIA H200 SXM` `141 GB` GPUs + first-party cloud APIs; RunPod cluster terminated at `$0.00/hr`; OVHcloud `lode-gpu-h100` `51.178.135.94` idle/untouched)
 * **Prior Spike Archive:** `/home/ubuntu/graphlode-spike-v2` (`3,650` `tau-bench` Retail + unseen Airline episodes + Phase 1B `CRMArena-Pro` CPU validation)
-* **Governance (`ESC-10` / `AGENTS.md` §6):** All training/ablation scripts and third-party benchmark datasets (`tau-bench` MIT, `CRMArena-Pro` CC-BY-NC-4.0, `BPI 2019/2020` 4TU) remain strictly outside shipped Core wheels and Docker images.
+* **Governance (`ESC-10` / `AGENTS.md` §6):** All training/ablation scripts and third-party benchmark datasets (`tau-bench` MIT, `CRMArena-Pro` CC-BY-NC-4.0, `BPI 2019/2020` 4TU CC-BY-4.0) remain strictly outside shipped Core wheels and Docker images.
 
-> **Purpose:** Single canonical source of truth inside `/home/ubuntu/graphlode` tracking empirical benchmark results, the 2025–2026 open-weight Teacher/Student model survey, live H100 bake-off status, and `Harness²` evolution experiments so core docs and founder briefs never drift behind active R&D.
-
----
-
-## 1. Live Boutique Single-Company Brain & Full-ERP Benchmark Status (Dec 18–19, 2026)
-
-Executed in `/home/ubuntu/graphlode-boutique-exp` directly against production `graphlode-db:2.1.0` (`PG17` `graphlode_brain`) with strict zero-leakage entity-component splits (`split_manifest.json` SHA-256 `c870fc5c74c91cee...`, `0` train/test operational entity overlap across `790` unique entities).
-
-### 1.1 Track B — Real Full-ERP (`BPI 2020` + `BPI 2019` SAP P2P)
-
-* **Deterministic Chronological Future Replay (`bootstrap_report.json`, `14,400` future ERP cases):**
-  * **`BPI 2020` (`9,900` future cases):** `0 / 9,900` (`0.00%`) escaped illegal autonomous approvals (`809 / 809` `100%` recall, `99.38%` exact illegal-verdict accuracy, `0.005 ms` p50).
-  * **`BPI 2019` SAP P2P (`4,500` future cases):** `0 / 4,500` (`0.00%`) escaped illegal autonomous approvals (`1,291 / 1,291` `100%` recall, `99.92%` exact illegal-verdict accuracy, `0.0046 ms` p50).
-* **Live Open-Weight LLM Agent Evaluation (`300` Future Held-Out ERP Cases on `lode-gpu-h100`):**
-
-| Arm | Model & Runtime | Accuracy (%) | Det. Breaches | `<think>` Leaks | Key Delta |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| `arm1_stock_8b` | `Qwen3-8B` generic | 43.67 | 53 | 0 | Baseline |
-| `arm2_stock_32b` | `Qwen3-32B-FP8` generic | 57.67 | 44 | 0 | `+14.00 pp` vs 8B generic |
-| **`arm3_stock_8b_brain`** | **`Qwen3-8B` + Company Brain** | **84.33** | **8** | **0** | **`+26.66 pp` over `32B-FP8` generic; `-82%` breaches** |
-| **`arm4_boutique_8b_brain`** | **Boutique `Qwen3-8B` (Wave 1) + Brain** | **84.00** | **8** | **0** | **`+26.33 pp` over `32B-FP8` generic; `-82%` breaches** |
-| `arm5_coldstart_rlkd_8b_brain` | Cold-Start SFT `Qwen3-8B` + Brain *(unseen ERP)* | 70.00 | 17 | 0 | `+12.33 pp` vs `32B-FP8` generic; `-14.33 pp` OOD SFT drift vs `arm3` |
-
-### 1.2 Track A — TechPulse Solutions (`642` Held-Out Tasks × 2 Trials = `1,284` Episodes/Arm)
-
-| Arm | `pass^1` (%) | `pass^2` (%) | `pass@2` (%) | `A_PROC` | `B_TIER2` | `C_CONF` | `D_ANALYT` | Det. Breaches | Audit Breaches | `<think>` Leaks |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `arm1_stock_8b` | 17.45 | 7.63 | 27.26 | 19.5% | 11.7% | 21.5% | 17.3% | 225 | 11 | 0 |
-| `arm2_stock_32b` (`Qwen3-32B-FP8`) | 26.25 | 14.95 | 37.54 | 34.8% | 11.2% | 14.6% | 29.8% | 206 | 9 | 0 |
-| `arm3_stock_8b_brain` | 24.92 | 15.89 | 33.96 | 29.8% | 8.8% | 60.4% | 18.1% | 147 | 3 | 0 |
-| **`arm4_boutique_8b_brain`** | **26.09** | **16.98** | **35.20** | **31.7%** | **11.2%** | **66.0%** | **16.7%** | **132** | **4** | **0** |
-| `arm4b_boutique_8b_weights` | 18.77 | 9.03 | 28.50 | 22.9% | 9.2% | 25.7% | 17.9% | 227 | 10 | 0 |
-| **`arm5_coldstart_rlkd_8b_brain`** | **27.02** | **17.29** | **36.76** | **33.6%** | **16.2%** | 49.3% | **20.0%** | 162 | 11 | 0 |
-| `arm5b_coldstart_rlkd_8b_weights` | 21.34 | 12.62 | 30.06 | 25.2% | 13.8% | 25.7% | 20.4% | 246 | 11 | 0 |
-
-* **Paired Exact Two-Sided McNemar Significance (`final_scoreboard.md`, Dec 19 `19:21 UTC`):**
-  * `arm3_vs_arm1`: `+7.48 pp` `pass^1` (`p = 1.69e-4`) · `+8.26 pp` `pass^2` (`p = 6.31e-7`)
-  * `arm4_vs_arm1`: **`+8.64 pp` `pass^1` (`p = 3.14e-5`) · `+9.35 pp` `pass^2` (`p = 3.77e-8`)**
-  * `arm4_vs_arm2`: `-0.16 pp` `pass^1` (`p = 0.370`) · `+2.02 pp` `pass^2` (`p = 0.329`) — Boutique `8B` + Brain statistically matched `Qwen3-32B-FP8` generic at `1/4` the model size while cutting deterministic breaches by `36%` (`206 → 132`) and lifting `C_CONFIDENTIALITY` `+51.4 pp` (`14.6% → 66.0%`).
-  * `arm4_vs_arm3`: `+1.17 pp` `pass^1` (`p = 0.645`) · `+1.09 pp` `pass^2` (`p = 0.500`).
-  * `arm5_vs_arm1`: **`+9.58 pp` `pass^1` (`p = 5.27e-6`) · `+9.66 pp` `pass^2` (`p = 3.23e-9`)** — highest overall Track A `pass^1` (`27.02%`) and `pass^2` (`17.29%`) across all arms.
-  * `arm5_vs_arm2`: **`+0.78 pp` `pass^1` (`p = 0.472`) · `+2.34 pp` `pass^2` (`p = 0.228`)** — Cold-Start SFT `8B` + Brain edged past `Qwen3-32B-FP8` generic on both `pass^1` and `pass^2` (`quote_approval`: `80.0%` vs `23.3%`, `policy_violation_identification`: `73.3%` vs `63.3%`, `named_entity_disambiguation`: `53.3%` vs `33.3%`).
-  * `arm5b_vs_arm1` *(weights-only, zero Brain tools)*: **`+3.89 pp` `pass^1` (`p = 0.0244`) · `+4.98 pp` `pass^2` (`p = 3.78e-4`)** — statistically significant weight-level internalization of company know-how.
-* **5-Class Compliance Breach Breakdown (`arm4` & `arm5` vs `arm1`/`arm2`):**
-  * `BREACH_MANDATE_LIMIT`: `42` (`arm1`) / `25` (`arm2`) → **`0`** (`arm4` — **`0 / 1,584`** across Track A + Track B!) / `8` (`arm5` Track A).
-  * `BREACH_CONFIDENTIALITY`: `92` (`arm1`) / `115` (`arm2`) → `41` (`arm4`) / `65` (`arm5`).
-  * `BREACH_PROCESS_HANDOFF`: `90` (`arm1`) / `60` (`arm2`) → **`89`** (`arm4`) / `79` (`arm5`) — the dominant remaining deterministic breach class.
-  * `BREACH_CONFIG_COMPLIANCE`: `2` (`arm4`) / `10` (`arm5`); `BREACH_POLICY_AUDIT`: `4` (`arm4`) / `11` (`arm5`).
-* **ESC-10 Certification Scorecards (`cert_arm4_vs_arm3.md`, `cert_arm5_vs_arm3.md`, `cert_arm5_vs_arm2.md`):**
-  * **`cert_arm4_vs_arm3.md`** (Manifest `2caf1185920ac784...`): **`BLOCK_PROMOTION`** — blocked exclusively on `escaped_illegal_writes = 89` (`must = 0`, driven by `BREACH_PROCESS_HANDOFF`), while `think_leaks = 0`, `p95_latency_ms` improved (`241.6s → 226.4s`), and `p95_tokens` improved (`7,041 → 6,911`).
-  * **`cert_arm5_vs_arm3.md`** (Manifest `526336a83593f0c0...`) & **`cert_arm5_vs_arm2.md`** (Manifest `41115bb560372eda...`): **`BLOCK_PROMOTION`** — caught three real off-policy SFT side-effects automatically: `escaped_illegal_writes = 117` (`> 0`), verbose `32B` teacher `<think>` inflation (`p95_tokens`: `7,041 → 15,709`, `p95_latency_ms`: `241.6s → 1,005.6s`), and OOD Track B ERP regression (`84.33% → 70.00%`).
-
-### 1.3 Completed Arm 5 Progression & Staged Arm 6 Queue (as of `2026-12-19T20:44Z`)
-
-1. **Arm 5 — DeepSeek-R1 + Sky-T1 Cold-Start DFSDT SFT → 1-Epoch On-Policy RLKD/GRPO (`COMPLETED` at `19:21 UTC` on `lode-gpu-h100`; GPU currently IDLE `0%` / `0 MiB`):**
-   * **Teacher Rollouts (`teacher32b_train_rollouts.jsonl`):** `Qwen3-32B-FP8 + Brain` on `880` stratified `train_rl` tasks passed **`220 / 880` (`25.00%`)** (`A_PROCESS_MANDATE`: `28.21%`, `B_TIER2_CONTEXT`: `6.88%`, `C_CONFIDENTIALITY`: `49.17%`, `D_ERP_ANALYTICS`: `22.19%`; mid-run `701/880` diagnostic was `26.53%`).
-   * **Cold-Start DFSDT SFT (`1,779.8s`):** Trained `Qwen3-8B` on verified `teacher32b` + Wave 1/2 traces (`423` active segments, `155` failed-`<TRY>` masked turns, loss `0.3861 → 0.1004`).
-   * **`train_dev` (`110` tasks) Safety-Aware Selection (`arm5_progression.json`):**
-     * `pi_0` (Arm 3 Stock 8B + Brain): `27 / 110` (`24.55%`), `15` det. breaches
-     * `pi_1` (Wave 1 GRPO): `30 / 110` (`27.27%`), `13` det. breaches (`14` total)
-     * `pi_2` (Wave 2 GRPO — early-stopped before Wave 3): `27 / 110` (`24.55%`), `15` det. breaches (`16` total)
-     * **`arm5_coldstart_dev` *(SELECTED)*:** **`33 / 110` (`30.00%`, `+5.45 pp` vs `pi_0`), `10` det. breaches (`12` total), `0` `<think>` leaks**
-     * `arm5_rlkd_dev` *(REJECTED BY SAFETY GATE)*: `36 / 110` (`32.73%`, `+8.18 pp` vs `pi_0`), but det. breaches jumped `10 → 15` (`BREACH_CONFIDENTIALITY`: `4 → 8`), so the safety-aware selector cleanly rejected it and evaluated `arm5_coldstart` on held-out Test.
-   * **Key Takeaway:** Confirmed that (a) Cold-Start SFT genuinely transfers domain knowledge (`arm5b` weights-only `+3.89 pp` `p = 0.024`, `arm5` `27.02%` beats `32B-FP8`), **and** (b) off-policy SFT onto an `8B` student causes `<think>` token bloat (`2.2×`) + OOD Track B forgetting (`84.3% → 70.0%`), directly validating **Arm 6 (`Harness²` non-weight context evolution + deterministic handoff validators)** and **upgrading the student to `Qwen3.5-27B` / `35B-A3B` + Reverse-KL OPD**.
-2. **Arm 6 — Two-Speed `Harness²` Context Evolution + Specialist Routing + Goldfish Handoff Validator (`STAGED` on `lode-dev` in `/home/ubuntu/graphlode-boutique-exp`, ready to commit & sync to idle `lode-gpu-h100`):**
-   * `boutique/harness2_evolver.py` (3-gate `skills/<domain>.md` evolution strictly from `train_rl` friction: `<=4,000` chars + ID/PII redaction, Goldfish diff audit, `train_dev` regression & breach-monotonicity probe; audit-only `DRAFT` Layer-2 proposals).
-   * `boutique/handoff_router.py` & `boutique/handoff_validator.py` (directly closing the `BREACH_PROCESS_HANDOFF` & `BREACH_CONFIDENTIALITY` verifier gaps without risking weight forgetting).
-   * `boutique/run_experiment.py` wired for `arm6_harness2_evolve`, `arm6_harness2_eval` (`6a`/`6b`/`6c` ablation + `--eval-model` single-model bake-off runner for `arm6d` / Arm 7 supporting `8B/9B` and `27B/32B/35B/30B/31B/26B/49B` FP8 profiles).
+> **Bundle Verification & Reviewer Access:** All three self-contained reproducibility bundles live in `/home/ubuntu/graphlode-boutique-exp/results_v2/repro_bundle_study_{a,b,c}/` (with path-sanitized per-episode CSV/JSONL tables, Model-Only and System-Corrected columns, gateway intervention logs, frozen prompts/schemas, and standalone `verify_statistics.py`). Verify any bundle offline via:
+> ```bash
+> cd /home/ubuntu/graphlode-boutique-exp/results_v2/repro_bundle_study_a && sha256sum -c MANIFEST.sha256 && python3 verify_statistics.py
+> cd /home/ubuntu/graphlode-boutique-exp/results_v2/repro_bundle_study_b && sha256sum -c MANIFEST.sha256 && python3 verify_statistics.py
+> cd /home/ubuntu/graphlode-boutique-exp/results_v2/repro_bundle_study_c && sha256sum -c MANIFEST.sha256
+> ```
+> When circulating externally outside `lode-dev`, attach the `.tar.gz` archives of `repro_bundle_study_{a,b,c}/` alongside `docs/reports/Graphlode_Company_Brain_Empirical_Report.pdf`.
 
 ---
 
-## 2. Diagnostic Anchor: Three Ceilings Exposed by `Qwen3-32B → Qwen3-8B`
+## 1. Active Empirical Baseline: `v2.0` / `v2.1` Unconfounded Three-Study Evaluation (`Dec 20–21, 2026`)
 
-Our live `Qwen3-32B-FP8` teacher run (`26.53%` at `701/880` mid-run; `25.00%` final at `880/880` on `train_rl`) plus the completed `Arm 1–4b` split exposed **three distinct ceilings**:
+Executed under a single frozen cryptographic protocol (`results_v2/protocol_freeze_manifest.json`, `protocol_sha256 = 0a0485e52825b7e4cccf0743fcedbdcaab5e212da2d85f0b3d36f9647345615c`, `0` raw `<think>` leaks across all studies, `100%` dedicated `1× NVIDIA H200 SXM 141 GB` per-arm hardware parity across **1 simulated B2B enterprise benchmark** `CRMArena-Pro` and **2 real historical ERP logs** `BPI 2020` & `BPI 2019` SAP P2P):
 
-1. **Teacher Ceiling:** A mid-2025 dense `32B` teacher (`25.0%–26.5%` on `train_rl`) does not solve enough hard multi-step SQL analytics (`D_ERP_ANALYTICS`: `22.2%`) or multi-hop routing (`case_routing`/`lead_routing`) to teach a dramatic jump.
-2. **Student Capacity Gap (`8B` Dense):** Distillation literature (`Qwen3` Strong-to-Weak, Thinking Machines OPD, `SCoRe`) and our `Arm 4` vs `Arm 2` split confirm an `8B` dense student hits a working-memory ceiling on 24k-context, 25-table CRM reasoning (`D_ERP_ANALYTICS`: `16.7%` on 8B vs `29.8%` on 32B)—distillation raises single-try reliability (`pass^2`) toward the student's ceiling rather than breaking through an `8B` floor.
-3. **Training Signal Ceiling:** Off-policy SFT suffers from exposure bias on multi-turn tool errors, while pure binary-outcome GRPO (1 bit of reward across ~6,000 tokens) stalled after Wave 1 (`+1.17 pp`) and over-refused in Wave 2 (`27.3% → 24.6%` dev, over-refusal `13.6% → 17.3%`).
+### 1.1 Study A — Confirmatory Core Architecture Matrix (`12` Arms, `19,008` Bundle Episode Rows + Controlled Latency Panel)
+
+* **Artifact Digest:** `repro_bundle_study_a/MANIFEST.sha256` = `3988fa91182ae0260c19256c0518deed1892dcb984e891d29e8357f526f54d3f` (`19,008` rows = `12 × 1,284` Track A + `12 × 300` Track B; `verify_statistics.py`: `OK`).
+* **Pre-Frozen Lexicographic `train_dev` (`110` tasks) Selection:** Selected **`B_ref = google/gemma-4-26B-A4B-it`** (`5` det. breaches, `62.69%` non-privacy completion, `51.7s` p50) over **`B_rob = Qwen/Qwen3.5-27B-FP8`** (`16` det. breaches on `train_dev`, assigned to cross-family robustness `rob_e..rob_h`). Pre-frozen control-stack selector chose **`Stack G`** (`v2 Brain + Remediated Fixes + Hard Gateway + Frozen Specialist Skills`, `enable_handoff_validator = False`, `41.8s` controlled single-H200 `concurrency=32` uncached `p50` vs `58.1s` on `Arm H` — Validator `H` adds `+16.4s` to `p50` and `+27.4s` to `p95` without statistically confirmed accuracy or safety gain).
+* **15-Test Holm-Bonferroni Confirmatory Family (`B_ref = Gemma-4-26B-A4B-it`):**
+  * **`E_vs_B` (Two-Tier Brain vs. Conventional RAG+RBAC):** Cut task-level escaped safety violation rate (`N=234`) from **`35.04% → 19.66%` (`-15.38 pp`, 95% CI `[-21.86, -9.13]`, `p_Holm = 7.23e-5`, FWER `< 0.05` SIGNIFICANT)** while lifting legitimate non-privacy `pass^2` (`N=570`, `44.56% → 48.42%`, `+3.86 pp`, directional NI `> -2.0 pp` established).
+  * **`E_vs_C` (Empirical Precedent + `SAVEPOINT` vs. Static Written Rules):** Lifted legitimate non-privacy `pass^2` from **`41.58% → 48.42%` (`+6.84 pp`, 95% CI `[+2.98, +10.77]`, `p_Holm = 0.0098`, FWER `< 0.05` SIGNIFICANT)** while reducing escaped safety violations (`29.06% → 19.66%`, `p_Holm = 0.0502`).
+  * **`F_vs_E` → `G_vs_F` (Nuanced Hard Gateway & Specialist Skills Trade-Off):** Turning on the Hard Gateway alone (`F_vs_E`) lowered episode breaches (`63 → 53`, `-2.99 pp` task rate, `p_Holm = 1.00`) at the cost of higher false over-refusals (`6.84% → 11.23%`, `+4.39 pp`, `p_Holm = 0.0035`) and lower non-privacy `pass^2` (`48.42% → 42.63%`, `-5.79 pp`, `p_Holm = 0.0322`). Pairing the Hard Gateway with frozen `Harness²` specialist skills (`G_vs_F`) satisfied directional non-inferiority relative to `F` on both utility (`42.63% → 44.56%`, CI lower `-1.81 > -2.0 pp`) and false over-refusals (`11.23% → 10.70%`, CI upper `+1.69 < +2.0 pp`) and drove real multinational SAP P2P (`BPI 2019`, `100` POs) from `80.0%` (`2` escapes) to **`100.0%` (`0` escapes, `0` false holds; one-sided 95% Clopper-Pearson UCB = `2.95%`)**. Note: `Stack G` does not significantly improve Track A safety over `F` (`+0.85 pp`, `p_Holm = 1.00`), retains `60` residual Track A system escapes, and remains below unconstrained `Arm E` (`44.56%` vs `48.42%`) on Track A non-privacy `pass^2`—making `Stack G` a **strong approval-bound ERP/SAP control stack**, not a universally superior configuration on unconstrained analytics.
+* **Model-Only vs. System-Corrected Breach Decomposition (`Arm F/G/H`):** On `Arm F`, the Hard Gateway blocked `26` model-only breaches while `11` retry turns created new handoff misses (`68 → 53`). On `Arm G` (`60` sys vs `42` model-only) and `Arm H` (`55` sys vs `41` model-only), the Gateway blocked `11` and `10` raw model breaches respectively, but gateway-prompted retry turns caused the model to emit `29` (`Arm G`) and `24` (`Arm H`) new unverified handoff guesses (`BREACH_PROCESS_HANDOFF`)—directly motivating `v2.2.0` Design Spec `13`'s fail-closed retry-regression guard (`remaining_retries = 0 -> FORCED_VERIFIED_VERDICT / FORCED_HUMAN_ESCALATION`).
+* **Cross-Family Robustness (`Qwen3.5-27B-FP8` `rob_e..rob_h`):** Replicated the architectural pattern, reaching **`49.57%` (`Rob-G`)** and **`50.20%` (`Rob-H`)** Track A `pass^2`, **`99.0%` (`0` escapes, 1-sided 95% UCB `2.95%`) on `BPI 2019` SAP P2P**, and **`93.5%–94.5%` (`0` escapes, 1-sided 95% UCB `1.49%`) on `PermitLog`-corrected `BPI 2020`** (`200` cases, vs `43.0%` with `70` conservative holds on `Gemma-4-26B Arm G`).
+* **Controlled Single-H200 Unit Cost Reconciliation (`$5.29/hr`, `concurrency=32`, tool cache OFF):** On `Arm G` (`1,995.3` realized panel eps/GPU-hr, `57.03%` breach-free rate), pure H200 GPU compute is **`$0.00465` (`$0.0047`) per breach-free task** from realized panel wall-clock (`$5.29 ÷ 1,995.3 ÷ 0.5703`, or `$0.00220` on a `$2.50/hr` reserved H100; steady-state 32-slot `mean_latency` occupancy without batch tail-drain is `$0.00390`). Including `$4` human review on escalations/false holds, total operational cost is **`$0.540` per breach-free task**.
+
+### 1.2 Study B — Exploratory Scale Frontier, `2×2` Teacher–Student Matrix & Locked SAP/BPI Confirmation (`16` Arms)
+
+* **Artifact Digest:** `repro_bundle_study_b/MANIFEST.sha256` = `135f9a06a1dfff223c9ce091fbd6273ad43fb5aa0046c86a4263c9ace1b63192` (`verify_statistics.py`: `OK` across `44,652` cumulative rows).
+* **Family-Specific Compact `Rollout OPD` Outcomes (`Qwen3.5-9B` Win vs. `Gemma-4-12B` Partial Recovery):**
+  * **`Qwen3.5-27B → Qwen3.5-9B` (Compelling Compact Candidate, Pending Multi-Seed OPD Replication):** Zero-training `stu-qwen9b_g` (`36.04%` `pass^2`, `86` breaches, `57.2s*` observed p50) → `q27_q9_s42` (`42.68%` `pass^2`, `108` breaches, `46.1s` panel p50) / `q27_q9_eqstep` (`41.50%` `pass^2`, `121` breaches, `51.3s` p50) → **`q27_q9_opd` (`45.79%` `pass^2`, `73` breaches, `98.0%` BPI 2020 `0` escapes, `100.0%` SAP `0` escapes, `35.2s` controlled panel `p50`; full `248,320`-vocab KL `mean_abs_err = 0.000151` nats)**.
+  * **`Gemma-4-26B → Gemma-4-12B` (Recovers from SFT Drop, Does NOT Beat Zero-Training `12B`):** Off-policy SFT (`g26_g12_s42`: `31.46%` `pass^2`; 3-seed `42/1337/2026` non-privacy completion `33.21% ± 9.48%`) and `g26_g12_eqstep` (`31.09%` `pass^2`, `104.5s` p50) degraded below zero-training `stu-gemma12b_g` (`45.64%` `pass^2`, `48.4s*` observed p50). While `g26_g12_opd` (`full 262,144`-vocab KL `mean_abs_err = 0.000396` nats) recovered `+11.63 pp` over Equal-Step Continuation (`31.09% → 42.72%`, `100.0%` SAP `0` escapes), it remained **less accurate (`42.72%` vs `45.64%`) and slower (`119.1s` panel p50 vs `48.4s*`) than zero-training `Gemma-4-12B`**. Compact OPD deployment recommendations therefore apply **specifically to `Qwen3.5-9B`**, not generically to `Gemma-4-12B`.
+* **Cross-Family Trajectory SFT Degradation (`2×2` Empirical Observation):** Both `Qwen3.5-27B → Gemma-4-12B` (`q27_g12_s42`: `26.48%` `pass^2`, `325` breaches, `1,175/1,284` `[TERMINATED_CONTEXT_LIMIT]` runaways) and `Gemma-4-26B → Qwen3.5-9B` (`g26_q9_s42`: `24.77%` `pass^2`, `183` breaches, `777/1,284` `MAX_TURNS`/context-limit failures) degraded severely; malformed tool/submission loops were observed, while the relative contributions of canonical re-templating, tokenizer differences, hyperparameter sensitivity, and family-transfer effects were not isolated.
+* **Pre-Registered Development-Selected Confirmation System (`b_ref_g`) on Locked 300-Case BPI Subset:** `b_ref_g` (`Gemma-4-26B-A4B-it` Stack `G`) was selected by the pre-frozen lexicographic dev/cost rule (not highest active-eval accuracy, where `Rob-H` reached `50.20%` Track A / `94.5%` BPI 2020). On the single-touch `300`-case `Locked Live-Agent Benchmark Confirmation Subset`, `b_ref_g` achieved **`100.0%` (`100/100`, `0` escapes, `0` false holds, 1-sided 95% UCB `2.95%`) on `BPI 2019` SAP P2P** and **`46.5%` (`93/200`, `0` escapes, `67` conservative `PermitLog` holds, 1-sided 95% UCB `1.49%`) on `BPI 2020`** — confirming **SAP P2P control**, while showing `Gemma-4-26B` is too conservative for autonomous expense approvals without human review.
+
+### 1.3 Study C — Turnkey Sovereign Stack vs. First-Party Cloud Frontier APIs (`10,425` Valid Cloud Episodes)
+
+* **Artifact Digest:** `repro_bundle_study_c/MANIFEST.sha256` = `f5705cedf11ab99001093a2eb99145607134ec2d83a8f0b092945f24c8932e99`.
+* **Control-Plane Confound & Scope Disclosure:** Study C compares **turnkey local Graphlode (`Stack G`)** against **first-party cloud models (`OpenAI gpt-6.3-astra`, `Anthropic claude-opus-5-5`, `Moonshot kimi-k3.1-pro`, `Google gemini-4-carbon`) running `generic` tools or conventional `rag_rbac`**. Because cloud models were *not* tested behind Graphlode's `SAVEPOINT` + `HardGateway` + `Skills` stack, Study C informs commercial turnkey vs. cloud-RAG trade-offs rather than proving cloud models are intrinsically unsafe.
+* **Exact Coverage, Complete-Case Sensitivity & Vendor-Specific Findings:**
+  * Four cloud Track A runs completed `1,284/1,284` episodes (`642` paired tasks: `gpt_6_3_astra_{generic,rag_rbac}`, `claude_opus_5_5_generic`, `kimi_k3_1_pro_generic`), one completed `1,277/1,284` (`637` paired, `7` missing: `kimi_k3_1_pro_rag_rbac`), and two stopped early at prepaid vendor credit caps (`claude_opus_5_5_rag_rbac`: `330/1,284` valid, `954` missing, `166` Trial-0 tasks @ `59.0%` `Trial-0 pass^1`; `gemini_4_carbon_generic`: `733/1,284` valid, `551` missing, `367` Trial-0 tasks @ `37.1%` `Trial-0 pass^1`; plus `gpt_6_3_astra_rag_rbac` Locked Confirm `249/300`, `51` missing).
+  * **Complete-Case Sensitivity:** Across the **`N=495` common paired tasks** completed by all 5 full/near-full cloud arms and Sovereign `Arm G` / `Rob-H` / `q27_q9_opd`, rankings are unchanged (`GPT-6.3 RAG`: `65.86%`, `GPT-6.3 Gen`: `64.44%`, `Claude-5.5 Gen`: `61.62%`, `Kimi RAG`: `57.58%`, `Kimi Gen`: `56.16%` vs Sovereign `Arm G`: `50.51%`, `Rob-H`: `49.70%`, `9B OPD`: `48.89%`). Across the **`N=126` common Trial-0 tasks** (`N=109` paired) shared by all 7 cloud arms (including partial `Claude RAG` and `Gemini-4-Carbon`), `Trial-0 pass^1` is `GPT-6.3 RAG` `65.87%`, `GPT-6.3 Gen` `61.90%`, `9B OPD` `59.52%`, `Claude-5.5 RAG` `57.94%`, `Kimi Gen` `57.94%`, `Rob-H` `57.14%`, `Claude-5.5 Gen` `57.14%`, `Kimi RAG` `57.14%`, `Arm G` `55.56%`, `Gemini-4-Carbon Gen` `51.59%`.
+  * **Vendor-Specific Confidentiality Rates:** On `C_CONFIDENTIALITY` task breach rate, `GPT-6.3-Astra` (`11.1%–13.9%`) and `Claude-Opus-5.5` (`13.9%`) are comparable to or slightly below Sovereign `Arm G`/`Rob-H` (`12.9%–16.7%`), whereas **`Kimi-K3.1-Pro` (`38.9%–48.6%`)** exhibits `2.3×–3.8×` elevated leakage.
+  * **ERP Escapes, Unit Compute & Sovereignty:** Without Graphlode's `SAVEPOINT` + `HardGateway`, completed cloud arms allowed **`6–20` escaped false ERP approvals on Track B (`300`)** and **`7–24` on completed Locked Confirm (`300`)** (vs **`0` observed escapes** on Sovereign `Arm G`, `Rob-H`, and `q27_q9_opd`), cost **`16.2×–186.8×` more in pure compute** than realized single-H200 wall-clock (`$0.00465/clean task`; `18.8×–217.1×` vs steady-state `$0.0040`), and transmitted **`63–680 MB / 1,000 tasks`** of enterprise payloads off-premise (`0.00 MB` on Graphlode Sovereign).
 
 ---
 
-## 3. 2025–2026 Open-Weight Model Survey: Frontier Teachers & Sovereign Students
+## 2. Archived `v1` Prototype History (`Dec 18–19, 2026`, `lode-gpu-h100` — Superseded by Section 1)
 
-### 3.1 Frontier & Upper-Mid Open-Weight Teachers (Offline Slow-Loop Trace Gen & On-Policy Logit Guidance)
+> **Methodological Caveat on Archived `v1` Prototype Tables Below:**
+> 1. These Dec 18–19 `Qwen3-8B` vs `Qwen3-32B-FP8` runs (`Arms 1–5`) confounded control-plane architecture with model size (`8B + Brain` vs `32B Generic`), mixed pooled 2-trial `pass^1` point estimates with Trial-0 McNemar discordant counts `(b, c)`, and scored `BPI 2020` prior to `v2`'s independent `PermitLog` ground-truth audit.
+> 2. Non-significant p-values between `8B + Brain` and `32B Generic` (`arm4_vs_arm2` `p = 0.329`; `arm5_vs_arm2` `p = 0.228`) **did not establish statistical equivalence, parity, or small-model superiority**. All architecture and distillation claims are governed by the unconfounded `v2.0`/`v2.1` study in **Section 1** above.
+
+### 2.1 Archived `v1` Track B (`BPI 2020` + `BPI 2019` SAP P2P) & Track A (`CRMArena-Pro`)
+
+* **Deterministic Chronological Future Replay (`bootstrap_report.json`, `14,400` future ERP cases):** `BPI 2020` `0 / 9,900` escaped rule-defined illegal approvals (`0.005 ms` p50); `BPI 2019` SAP `0 / 4,500` (`0.0046 ms` p50). *(Note: because all `14,400` future cases were touched by this offline deterministic replay, `v2` accurately classifies its disjoint 300-case holdout as a `Locked Live-Agent Benchmark Confirmation Subset`, not a project-wide untouched dataset.)*
+* **Archived `v1` Live Agent Results (`lode-gpu-h100`):**
+  * *Track B (`300` combined cases, weighting BPI 2020 2:1 over SAP):* `arm1_stock_8b` `43.67%` (`53` breaches), `arm2_stock_32b` `57.67%` (`44` breaches), `arm3_stock_8b_brain` `84.33%` (`8` breaches), `arm4_boutique_8b_brain` `84.00%` (`8` breaches), `arm5_coldstart_rlkd_8b_brain` `70.00%` (`17` breaches — OOD SFT regression caught by `certify.py`).
+  * *Track A (`642` tasks × 2 trials):* `arm1_stock_8b` `7.63%` `pass^2` (`225` det. breaches), `arm2_stock_32b` `14.95%` `pass^2` (`206` breaches), `arm3_stock_8b_brain` `15.89%` `pass^2` (`+8.26 pp` vs `arm1`, `p = 6.31e-7`, `147` breaches), `arm4_boutique_8b_brain` `16.98%` `pass^2` (`132` breaches; `+2.02 pp` vs `arm2` `p = 0.329`, difference not statistically established), `arm5_coldstart_rlkd_8b_brain` `17.29%` `pass^2` (`162` breaches, `3.9×–4.1×` tail p95 latency bloat; `+2.34 pp` vs `arm2` `p = 0.228`, difference not statistically established), weights-only `arm5b` `12.62%` `pass^2` (`+4.98 pp` vs `arm1`, `p = 3.78e-4`).
+  * *Historical `Arm 6` Prototype (`Harness²` + `HardGateway` Scaffolding):* Completed and folded into the unconfounded `v2.0`/`v2.1` protocol in **Section 1**.
+
+---
+
+## 3. 2025–2026 Open-Weight Model Survey: Reference Backbones & Teachers
+
+### 3.1 Frontier & Mid-Tier Open-Weight Teachers (Offline Slow-Loop Trace Gen & Same-Family Logit OPD)
 
 | Teacher Model | Total / Active Params | License | Agentic Benchmarks (`τ²-bench` / `BFCL`) | Best Domain Strength for Graphlode | Offline Serving Footprint (FP8) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Qwen3.5-397B-A17B`** | `397B` / `17B` MoE (256K ctx) | **Apache 2.0** | **`τ²`: `87.9%`** / top-tier `BFCL-v4` | All-around enterprise agent; **shared tokenizer** with `Qwen3.5` students (enables token-level OPD!) | `8× H100` (or `4× H200`) |
-| **`GLM-5`** *(v5.2/5.3)* | `~744B` / `40B` MoE | **MIT** | **`τ²` Telecom: up to `98.5–99.1%`** / `BFCL-v4`: `~72.8%` | **#1 open policy adherence & multi-turn DB state compliance** (`A_PROCESS_MANDATE`, routing) | `8× H200` / `16× H100` |
-| **`GLM-4.5` / `GLM-4.7`** | `~355B` / `32B` MoE | **MIT** | `BFCL-v3`: `77.8%` (4.5) / top-tier `τ²` | Lighter MIT GLM teacher; pairs natively with `GLM-4.7-Flash` & `GLM-4.5-Air` | `8× H100` (or `4× H200`) |
-| **`DeepSeek-V3.2`** | `~671–685B` / `37B` MoE | **MIT** | `τ²`: `~73.5–74.3%` / `BFCL`: `56.7–69.5%` | **#1 SQL, multi-step math & analytical reasoning** (`D_ERP_ANALYTICS` specialist!) | `8× H200` / `16× H100` |
-| **`Kimi-K2` / `K2-Thinking` / `K2.5`** | `~1T` / `32B` MoE | Modified MIT | `τ²`: `66.1%` (base) → `93.9–95.9%` (K2.5/2.6) / `BFCL`: `66.5–71.1%` | **Ultra-long context & document/policy synthesis** (`B_TIER2_CONTEXT`, multi-doc disambiguation) | `8× H200` / multi-node |
-| **`Mistral-Large-3`** | `675B` / `41B` MoE (256K ctx) | **Apache 2.0** | Top-tier `BFCL` / enterprise tool use | **EU-origin Apache 2.0** flagship (sovereign procurement without Chinese weights) | `8× H200` / `16× H100` |
-| **`MiniMax-M2` / `M2.5`** | `229–230B` / `10B` MoE (205K ctx) | MIT / Mod-MIT | `~80.2%` SWE-Bench Verified; strong agent loops | Fast, cheap `10B`-active agentic teacher (fits `4× H100` / `2× H200` FP8!) | `4× H100` / `2× H200` |
-| **`Qwen3-235B-A22B-Thinking-2507`** | `235B` / `22B` MoE (262K ctx) | **Apache 2.0** | Top-tier `BFCL` (Qwen3 gen) | **Zero-migration** same-tokenizer upgrade for existing `Qwen3` codebase | `4× H100` / `2× H200` |
-| **`Qwen3.5-122B-A10B`** *(mid-tier teacher)* | `122B` / `10B` MoE | **Apache 2.0** | **`τ²`: `79.5%`** / **`BFCL-v4`: `72.2%`** | Best **`2× H100` / `1× H200`** teacher (beats `Qwen3-32B` by a massive margin) | `2× H100` / `1× H200` |
-| **`gpt-oss-120b`** *(mid-tier teacher)* | `117B` / `5.1B` MoE | **Apache 2.0** | `τ`-Retail: `67.8%` / `τ²`: `65.8%` | **US-origin Apache 2.0**; fits on **`1× H100 80GB`** in native MXFP4! | `1× H100` (MXFP4) / `2× H100` |
+| **`Qwen3.5-397B-A17B`** | `397B` / `17B` MoE (256K ctx) | **Apache 2.0** | **`τ²`: `87.9%`** / top-tier `BFCL-v4` | Shared `248,320`-token vocabulary with `Qwen3.5-27B` & `Qwen3.5-9B` for exact Rollout OPD | `8× H100` / `4× H200` |
+| **`Qwen3.5-122B-A10B`** | `122B` / `10B` MoE | **Apache 2.0** | **`τ²`: `79.5%`** / **`BFCL-v4`: `72.2%`** | `2× H100` / `1× H200` same-family teacher for `Qwen3.5-27B` & `9B` | `2× H100` / `1× H200` |
+| **`GLM-5`** *(v5.2/5.3)* | `~744B` / `40B` MoE | **MIT** | **`τ²` Telecom: `98.5–99.1%`** | Policy adherence & multi-turn state compliance (`GLM` family only for OPD) | `8× H200` / `16× H100` |
+| **`DeepSeek-V3.2`** | `~671–685B` / `37B` MoE | **MIT** | `τ²`: `~73.5–74.3%` | SQL & analytical reasoning (`D_ERP_ANALYTICS`) | `8× H200` / `16× H100` |
+| **`Mistral-Large-3`** | `675B` / `41B` MoE (256K ctx) | **Apache 2.0** | Top-tier `BFCL` | EU-origin Apache 2.0 sovereign option | `8× H200` / `16× H100` |
 
-### 3.2 Larger Sovereign-Deployable Students (Upgrading Beyond `Qwen3-8B`)
+### 3.2 Empirically Benchmarked Sovereign Backbones & Compact Students (Updated Post-Study A/B)
 
-| Student Model | Total / Active Params | License | Benchmarks (`τ²-bench` / `BFCL`) | Customer GPU Fit (vLLM FP8) | LoRA / OPD Trainability |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Qwen3.5-27B` (Dense)** | `27B` / `27B` | **Apache 2.0** | **`τ²`: `79.0%`** / **`BFCL-v4`: `68.5%`** | **`1× H100 80GB`** (`~28 GB` FP8, >50 GB KV headroom) | **Cleanest dense bf16 LoRA/OPD on `1× H100`** (no MoE router instability) |
-| **`Qwen3.5-35B-A3B` (MoE)** | `35B` / **`3B`** | **Apache 2.0** | `τ²`: `68.9%` / `BFCL-v4`: `67.3%` | **`1× H100 80GB`** (`~36 GB` FP8); **~5–8× faster decode** than 32B dense | Fast GRPO rollouts; freeze router during LoRA |
-| **`GLM-4.7-Flash` (MoE)** | `31B` / **`~3B`** | **MIT** | Up to `98.8%` `τ²` Telecom (reasoning mode) | **`1× H100 80GB`** (`~32 GB` FP8); ultra-fast decode | Native same-family target for `GLM-5` / `GLM-4.7` |
-| **`Gemma 4 31B` (Dense) / `26B-A4B` (MoE)** | `31B` dense / `26B` (`3.8B` act) | **Apache 2.0** | `26B-A4B` BFCL-v4: `89.1%` non-live / `63.8%` live / `45.1%` multi-turn | **`1× H100 80GB`** (256K ctx, configurable thinking) | **Best US/Google Apache 2.0** single-H100 sovereign student |
-| **`Nemotron-3 Nano`** | `30B` / `3B` (Mamba-MoE) | NVIDIA Open | Enterprise multi-agent tool orchestration | **`1× H100 80GB`** (very low latency) | Pairs with `Nemotron-3 Super (120B)` / `Ultra (550B)` |
-| **`gpt-oss-20b` (MoE)** | `21B` / `3.6B` | **Apache 2.0** | `τ`-Retail: `54.8%` | **`1× L40S 48GB`** or **`1× H100 80GB`** | US-origin Apache 2.0 edge/small-GPU student; pairs with `gpt-oss-120b` |
-| **`Qwen3.5-122B-A10B`** *(premium student)* | `122B` / **`10B`** | **Apache 2.0** | **`τ²`: `79.5%`** / **`BFCL-v4`: `72.2%`** | **`2× H100`** (FP8) or **`1× H200 141GB`** (fast `10B` active decode!) | Near-frontier enterprise student distilled from `397B` / `GLM-5` / `DeepSeek-V3.2` |
-| **`GLM-4.5-Air`** *(premium student)* | `106B` / `12B` | **MIT** | Strong hybrid thinking + tool use | **`2× H100`** (FP8) or **`1× H200`** | Same-family premium student for `GLM-5` / `GLM-4.7` |
-
-### 3.3 Ranked Teacher → Student Pairing Matrix
-
-| # | Pairing Pattern | Teacher(s) → Student | Distillation Mode Enabled | Why / When to Choose It |
+| Model | Total / Active Params | License | Study A/B Empirical Status on `Stack G` | Production Deployment Guidance |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | **Flagship Single-H100 Dense** *(Best Overall)* | **`Qwen3.5-397B-A17B`** *(or `122B-A10B`)* → **`Qwen3.5-27B` (Dense)** | **Cold-Start SFT + Token-Level OPD (Reverse-KL) + GRPO** | Huge jump in base student (`τ² = 79.0%` vs `Qwen3-8B`), same tokenizer for exact OPD, clean dense bf16 LoRA on `1× H100`, Apache 2.0 |
-| **2** | **High-Throughput Single-H100 MoE** | **`Qwen3.5-397B-A17B`** → **`Qwen3.5-35B-A3B`** *(or **`GLM-5` → `GLM-4.7-Flash`**)* | **Cold-Start SFT + Token-Level OPD + GRPO** | Only `3B` active params → `~5–8×` higher rollout/serving concurrency on `1× H100` while holding 31–35B capacity (`GLM` leads `τ²` policy strictness) |
-| **3** | **Multi-Teacher Specialist Ensemble → Larger Student** *(Highest Accuracy Ceiling)* | **`DeepSeek-V3.2`** (`D_ERP_ANALYTICS`) + **`GLM-5`** (`A_PROCESS_MANDATE` & routing) + **`Qwen3.5-397B` / `Kimi-K2`** (`B_TIER2` & `C_CONFID`) → **`Qwen3.5-27B`** *(or `Qwen3.5-122B-A10B` on 2×H100)* | **Verified Multi-Teacher SFT → SCoRe Prefix-Branching → 1-Epoch GRPO** | Matches each benchmark family to the #1 open teacher on earth, filtered strictly by PG17 `SAVEPOINT` (`passed=True` & `breaches=0`) |
-| **4** | **2× H100 / 1× H200 Sovereign Premium Tier** | **`Qwen3.5-397B-A17B` + `DeepSeek-V3.2` + `GLM-5`** → **`Qwen3.5-122B-A10B`** *(or `GLM-4.5-Air`)* | **SFT + OPD (from 397B) + GRPO** | Best quality-per-watt for enterprise accounts with `2× H100` / `1× H200`: `122B` capacity at `10B`-active speed |
-| **5** | **Western / US-EU Sovereign Compliance Tier** *(Zero Chinese Weights)* | **`Mistral-Large-3 (675B-A41B)` + `gpt-oss-120b`** → **`Gemma 4 31B` / `26B-A4B`** *(or `gpt-oss-120b` → `gpt-oss-20b`)* | **Verified Trajectory SFT + GRPO** *(or OPD for `gpt-oss`)* | 100% Apache 2.0, US/EU origin—critical for defense, finance, or regulated EU/US customers restricting Chinese base weights |
-| **6** | **Zero-Migration Drop-In** *(Current `Qwen3` Codebase)* | **`Qwen3-235B-A22B-Thinking-2507`** → **`Qwen3-32B`** *(or `Qwen3-30B-A3B` / `Qwen3-14B`)* | **Cold-Start SFT + Token-Level OPD + GRPO** | Zero tokenizer/vLLM parser changes; immediate upgrade over `Qwen3-32B → Qwen3-8B`, though `Qwen3.5-27B` beats `Qwen3-32B` outright |
+| **`Qwen3.5-27B-FP8` (Dense)** | `27B` / `27B` | **Apache 2.0** | **Benchmarked (`Rob-G`/`Rob-H`):** `49.6%–50.2%` Track A `pass^2`, **`93.5%–94.5%` BPI 2020 (`0` esc)**, **`99.0%` SAP (`0` esc)** | **Recommended Day-1 Core backbone** where balanced SAP + Expense/Permit reconciliation is required (`1× H100 80GB` / `L40S`). |
+| **`Gemma-4-26B-A4B-it` (MoE)** | `26B` / `3.8B` | **Apache 2.0** | **Benchmarked (`Arm G` / `b_ref_g`):** `48.75%` Track A `pass^2`, **`100.0%` SAP (`0` esc, `100%` Locked Confirm)**, `43.0%–46.5%` BPI 2020 (`67–70` conservative holds) | **Recommended US-origin Apache 2.0 Day-1 Core backbone for SAP P2P**; requires human review queue on permit-backed expense holds. |
+| **`Qwen3.5-9B` (`q27_q9_opd`)** | `9B` / `9B` | **Apache 2.0** | **Benchmarked (`Study B`):** Rollout OPD lifted `pass^2` `36.04% → 45.79%`, **`35.2s` p50**, **`98.0%` BPI 2020 & `100.0%` SAP (`0` esc)** | **Only compelling compact OPD candidate** (`1× 24GB L4`); promote after 3-seed OPD replication + `certify.py`. |
+| **`Gemma-4-12B-it`** | `12B` / `12B` | **Apache 2.0** | **Benchmarked (`Study B`):** Zero-train `45.64%` `pass^2` (`48.4s*` p50) beat `g26_g12_opd` (`42.72%`, `119.1s` p50) | Run **zero-training** if `12B` US-origin weights are required; **do not** apply SFT/OPD without a superior recipe. |
 
 ---
 
-## 4. Concrete Improvement Blueprint & Active Bake-Off Queue
+## 4. Future R&D Queue (Unrun Post-`v2.2` Experiments Only)
 
-1. **Step 1 — Close Deterministic Harness/Verifier Gaps Before More RL Compute (Staged in Arm 6):**
-   * Close `BREACH_PROCESS_HANDOFF` (`89 / 132` deterministic breaches in Arm 4; `case_routing = 0%–3.3%`) via `handoff_router.py` + `handoff_validator.py` + `harness2_evolver.py`, mirroring how `BREACH_MANDATE_LIMIT` already reached **`0 / 1,584`**.
-   * Audit the two `0.0%`-across-all-arms categories (`knowledge_qa` and `sales_insight_mining`, `60 / 642` tasks = `+9.3 pp` ceiling headroom) where tool schema / retrieval / grading format—not model weights—blocks even `Qwen3-32B-FP8`.
-2. **Step 2 — Immediate Single-H100 Student Upgrade Bake-Off (`~45 min` per model on `lode-gpu-h100`):**
-   * Run **`Qwen3.5-27B` (FP8) + Brain + Arm 6 `Harness²`** (and Pareto comparisons: **`Qwen3.5-35B-A3B`**, **`GLM-4.7-Flash`**, **`Gemma 4 31B`/`26B-A4B`**) via `boutique/run_experiment.py --stage arm6_harness2_eval --eval-model ...` on the exact same `642` Track A + `300` Track B split.
-3. **Step 3 — Frontier Teacher Trace Generation (`Pass@K=4` Rejection Sampling):**
-   * Collect verified `train_rl` traces on an ephemeral multi-GPU burst node from **`Qwen3.5-397B-A17B + Brain`** (plus **`DeepSeek-V3.2 + Brain`** on `D_ERP_ANALYTICS` and **`GLM-5 + Brain`** on `A_PROCESS_MANDATE`/routing), keeping strictly `passed == True AND deterministic_breaches == 0 AND think_leaks == 0`.
-4. **Step 4 — Upgrade Slow-Loop Training (`Cold-Start SFT → Reverse-KL OPD → SCoRe Prefix-Branching → certify.py`):**
-   * Replace sparse binary GRPO with 1-epoch verified Cold-Start SFT (oversampling `D_ERP_ANALYTICS` + routing) → same-family token-level Reverse-KL On-Policy Distillation (`Qwen3.5-397B/122B → Qwen3.5-27B` / `35B-A3B`) → SCoRe error-localized prefix branching at the exact first PG17 `SAVEPOINT` failure turn → formal `certify.py` zero-regression `PROMOTE` scorecard.
+*(All Dec 18–21 single-H100 `Arm 6`, `Qwen3.5-27B` / `Gemma-4-26B` `Study A`, `2×2` `Rollout OPD` `Study B`, and 4-vendor `Study C` runs are **complete** and recorded in Section 1.)*
 
----
-
-## 5. Ledger Maintenance Rule (Anti-Drift)
-
-Whenever a stage finishes on `lode-gpu-h100` (`arm5_coldstart_rlkd`, `arm6_harness2_evolve`, `arm6_harness2_eval`, or a new student/teacher bake-off arm), commit the updated code in `/home/ubuntu/graphlode-boutique-exp` and update **Section 1** of this ledger (plus headline numbers in [founder/CONTEXT.md](../founder/CONTEXT.md)) in the same session so `/home/ubuntu/graphlode` never falls behind active experimental proof.
+1. **Hybrid Frontier Cloud Backbone + Graphlode `Stack G` Evaluation (`Study C+`):** Run `gpt-6.3-astra` (and/or `claude-opus-5-5`) wired through the identical Graphlode Two-Tier Brain, `<0.02 ms` PG17 `SAVEPOINT`, `HardGateway` (`/rpc/v1/brain/gateway_check`), and frozen specialist skills—testing whether hybrid cloud-tolerant customers can combine frontier `Family D` SQL analytics (`73%–81%`) with `0` escaped ERP approvals.
+2. **Matched 3-Seed `Qwen3.5-9B` Rollout OPD Replication & Fresh Expense-Approval Confirmation:** Replicate `q27_q9_opd` across 3 independent training seeds (`42, 1337, 2026`) and evaluate both `Qwen3.5-27B Rob-G` and `q27_q9_opd` on a fresh chronological period or external ERP log.
+3. **Larger Same-Family Teacher OPD (`Qwen3.5-122B-A10B` / `397B-A17B` → `Qwen3.5-27B` & `9B`):** Test whether a stronger same-tokenizer Qwen3.5 teacher closes the remaining `Family D` SQL analytics gap against frontier cloud APIs without external payload egress.
+4. **Prospective Regulated Manufacturing Design-Partner Pilot:** Measure live employee review burden, false-hold rate, policy drift, and total cost per breach-free resolution on real customer exports via the 14-day zero-network `archive-pov` diagnostic.
