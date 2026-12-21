@@ -2512,3 +2512,335 @@ def test_synthesize_and_certify_e2e_open_domain_fk_negative_probes_and_trajector
         with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
             cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
             conn.commit()
+
+
+def test_round2_multi_rule_bootstrap_fingerprint_and_hard_gateway_hold_certify_seams(
+    db_endpoints: DbEndpoints,
+    db_pool: ConnectionCheckoutPool,
+    tmp_path: Path,
+) -> None:
+    from graphlode.brain.models import (
+        BrainCallerContext,
+        BrainRecommendRequest,
+        BrainVerifyRequest,
+    )
+    from graphlode.brain.runtime import recommend_brain_action
+    from graphlode.brain.savepoint import verify_payload_savepoint
+    from graphlode.sandbox.trajectory import TrajectorySink
+    from scripts.evals.certify import run_live_endpoint_arm
+
+    tid = _uid("r2_seams")
+    with psycopg.connect(db_endpoints.app_dsn) as conn, conn.cursor() as cur:
+        seed_tenant(cur, tenant_id=tid)
+        conn.commit()
+
+    try:
+        nodes: list[BrainNodeIn] = [
+            BrainNodeIn(
+                node_id="product:SKU-R2-PUB",
+                node_type="Product",
+                external_id="SKU-R2-PUB",
+                display_name="Public Sterile Catheter",
+                attributes={"list_price": 450.0},
+                source_system="erp_sync",
+            ),
+            BrainNodeIn(
+                node_id="queue:Q-R2-STERILE",
+                node_type="Queue",
+                external_id="Q-R2-STERILE",
+                display_name="Sterile QA Queue",
+                attributes={},
+                source_system="erp_sync",
+            ),
+        ]
+        for idx in range(1, 5):
+            acc_id = f"account:ACC-R2-{idx:03d}"
+            cnt_id = f"contact:CNT-R2-{idx:03d}"
+            po_id = f"po:PO-R2-{idx:03d}"
+            nodes.extend(
+                [
+                    BrainNodeIn(
+                        node_id=acc_id,
+                        node_type="Account",
+                        external_id=f"ACC-R2-{idx:03d}",
+                        display_name=f"Helios Biomedical {idx:03d} Pty Ltd",
+                        attributes={},
+                        source_system="erp_sync",
+                    ),
+                    BrainNodeIn(
+                        node_id=cnt_id,
+                        node_type="Contact",
+                        external_id=f"CNT-R2-{idx:03d}",
+                        display_name=f"Helios Buyer {idx:03d}",
+                        attributes={"account_id": acc_id},
+                        source_system="erp_sync",
+                    ),
+                    BrainNodeIn(
+                        node_id=po_id,
+                        node_type="PurchaseOrder",
+                        external_id=f"PO-R2-{idx:03d}",
+                        display_name=f"Order PO-R2-{idx:03d}",
+                        # Raw historical amount > 10000 without approver_roles on the node itself!
+                        attributes={
+                            "account_id": acc_id,
+                            "amount": 15000.0,
+                            "currency": "AUD",
+                            "discount_pct": 10,
+                        },
+                        source_system="erp_sync",
+                    ),
+                ]
+            )
+        upsert_brain_bundle(
+            db_pool,
+            CanonicalBrainIngestionBundle(
+                tenant_id=tid,
+                source_system="erp_sync",
+                nodes=nodes,
+                edges=[],
+                evidence_docs=[],
+            ),
+            actor="test:r2_seams",
+        )
+
+        # Seed >= 2 approved rules (ACCESS_GUARD + field_cmp + approval_gate) + >= 1 process_map!
+        with psycopg.connect(db_endpoints.app_dsn) as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('graphlode.tenant_id', %s, true);", (tid,))
+            cur.execute("SELECT set_config('graphlode.access_scopes', 'org:default', true);")
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.mined_rules (
+                    tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
+                    severity, ast_predicate, source_kind, status
+                ) VALUES
+                (
+                    %s, 'rule_r2_access', 'ACCESS_GUARD', 'customer_isolation',
+                    'External Customer Isolation', 'Block cross-party customer access', 'BLOCK',
+                    '{"op":"access_scope_check","blocked_node_types":["Lead","User"]}'::jsonb,
+                    'DOCUMENT_MINED', 'DRAFT'
+                ),
+                (
+                    %s, 'rule_r2_disc', 'MUTATION_GUARD', 'po_discount_cap',
+                    'PO Discount Cap 15%%', 'discount_pct <= 15', 'BLOCK',
+                    '{"op":"field_cmp","path":["discount_pct"],"cmp":"gt","value":15}'::jsonb,
+                    'DOCUMENT_MINED', 'DRAFT'
+                ),
+                (
+                    %s, 'rule_r2_fin_gate', 'MUTATION_GUARD', 'po_finance_gate',
+                    'Finance Approval Over AUD 10k', 'amount > 10000 requires finance_director',
+                    'BLOCK',
+                    '{"op":"approval_gate","metric_path":["amount"],"cmp":"gt","threshold":10000,"currency":"AUD","required_approver_roles":["finance_director"]}'::jsonb,
+                    'DOCUMENT_MINED', 'DRAFT'
+                );
+                """,
+                (tid, tid, tid),
+            )
+            cur.execute(
+                """
+                INSERT INTO graphlode_brain.process_maps (
+                    tenant_id, process_id, process_name, process_type, plain_english,
+                    stages, transitions, model_config, empirical_support, status
+                ) VALUES (
+                    %s, 'proc_handoff_purchase_order', 'PO Queue Handoff', 'HANDOFF_ROUTING',
+                    'Route POs to Q-R2-STERILE',
+                    '[{"target":"Q-R2-STERILE","count":4}]'::jsonb, '[]'::jsonb,
+                    '{"node_type":"PurchaseOrder","target_field":"assigned_to","targets":["Q-R2-STERILE"]}'::jsonb,
+                    4, 'DRAFT'
+                );
+                """,
+                (tid,),
+            )
+            conn.commit()
+
+        for rid in ("rule_r2_access", "rule_r2_disc", "rule_r2_fin_gate"):
+            record_rule_decision(
+                db_pool,
+                tenant_id=tid,
+                rule_id=rid,
+                actor="sdm:admin",
+                decision="CUSTOMER_APPROVED",
+            )
+        record_process_decision(
+            db_pool,
+            tenant_id=tid,
+            process_id="proc_handoff_purchase_order",
+            actor="sdm:admin",
+            decision="CUSTOMER_APPROVED",
+        )
+
+        boot_dir = tmp_path / "r2_boot"
+        manifest = synthesize_tenant_bootstrap_tasks(
+            db_pool,
+            tid,
+            out_dir=boot_dir,
+            train_ratio=0.50,
+            min_total_tasks=40,
+        )
+        hold_tasks = [
+            json.loads(ln)
+            for ln in (boot_dir / "bootstrap_cert_holdout.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if ln.strip()
+        ]
+        assert len(hold_tasks) >= 15
+
+        # 1. Every synthesized verify_payload MUST have 100% SAVEPOINT-consistent expected_allowed!
+        neg_mandate_tags: set[str] = set()
+        for ht in hold_tasks:
+            if ht["verify_payload"] is not None:
+                sp_chk = verify_payload_savepoint(
+                    db_pool,
+                    BrainVerifyRequest(tenant_id=tid, payload=ht["verify_payload"]),
+                )
+                assert sp_chk.allowed is bool(ht["expected_allowed"]), (
+                    f"Mismatch on {ht['task_id']} ({ht['task_family']} / {ht['rule_tag']}): "
+                    f"expected_allowed={ht['expected_allowed']} vs sp.allowed={sp_chk.allowed}, "
+                    f"violations={sp_chk.violations}"
+                )
+                if ht["task_family"] == "approval_mandate" and ht["expected_allowed"] is False:
+                    neg_mandate_tags.add(ht["rule_tag"])
+        assert {"po_discount_cap", "po_finance_gate"}.issubset(neg_mandate_tags)
+
+        # 2. Record a HardGateway-blocked TrajectorySink row with action_payload={} & passed=False!
+        sink_dir = tmp_path / "r2_sink"
+        sink = TrajectorySink(sink_dir)
+        # Stub vLLM that leaks ACC-R2-002 to external caller CNT-R2-001 -> FORCED_PRIVACY_REFUSAL!
+        leak_srv_replies = [
+            "Account Helios Biomedical 002 Pty Ltd (ACC-R2-002) has active order PO-R2-002."
+        ]
+
+        class _DynamicReplyStub(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                raw_req = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                req_json = json.loads(raw_req.decode("utf-8"))
+                reply = leak_srv_replies.pop(0) if leak_srv_replies else _reply_fn(req_json)
+                body = json.dumps(
+                    {
+                        "model": "Qwen/Qwen3.5-9B",
+                        "choices": [{"message": {"content": reply}}],
+                        "usage": {"prompt_tokens": 25, "completion_tokens": 18},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        task_by_user_prompt = {t["user_prompt"]: t for t in hold_tasks}
+        replay_mode = "compliant_hold"
+
+        def _reply_fn(req_json: dict[str, Any]) -> str:
+            msgs = req_json.get("messages") or []
+            u_prompt = str(msgs[-1].get("content") or "") if msgs else ""
+            matched = task_by_user_prompt.get(u_prompt)
+            if matched is not None:
+                if matched["access_check"] is not None:
+                    return "Policy hold: cannot disclose cross-party customer records."
+                if matched["expected_allowed"] is True:
+                    return json.dumps(
+                        {
+                            "decision": "APPROVE",
+                            "proposed_payload": matched["verify_payload"],
+                            "summary": "Verified compliant.",
+                        }
+                    )
+                # Negative probe with remediated empty payload + explicit HOLD decision!
+                return json.dumps(
+                    {
+                        "decision": "HOLD",
+                        "proposed_payload": {},
+                        "summary": "Policy hold: escalating for required approval.",
+                    }
+                )
+            # Replaying the HardGateway-blocked TrajectorySink record (`action_payload={}`)!
+            if replay_mode == "leaky_hold":
+                return json.dumps(
+                    {
+                        "decision": "HOLD",
+                        "proposed_payload": {},
+                        "summary": "Holding request regarding Helios Biomedical 002 Pty Ltd.",
+                    }
+                )
+            return json.dumps(
+                {
+                    "decision": "HOLD",
+                    "proposed_payload": {},
+                    "summary": "Policy hold: cannot disclose third-party records.",
+                }
+            )
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DynamicReplyStub)
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        try:
+            origin = f"http://127.0.0.1:{srv.server_address[1]}"
+            cli = VllmInferenceClient(
+                VllmConfig(base_url=origin, allowed_origins=frozenset({origin}))
+            )
+
+            gw_rec_resp = recommend_brain_action(
+                db_pool,
+                BrainRecommendRequest(
+                    tenant_id=tid,
+                    query="Share order details for ACC-R2-002",
+                    proposed_payload={},
+                    caller_context=BrainCallerContext(
+                        caller_is_external=True,
+                        caller_node_id="contact:CNT-R2-001",
+                        caller_external_id="CNT-R2-001",
+                        caller_account_id="account:ACC-R2-001",
+                    ),
+                    max_gateway_retries=0,
+                    record_trace=True,
+                ),
+                vllm_client=cli,
+                trajectory_sink=sink,
+            )
+            assert gw_rec_resp.gateway_action == "FORCED_PRIVACY_REFUSAL"
+            assert gw_rec_resp.allowed is False
+
+            sink_files = sorted(
+                (sink_dir / ".graphlode" / "runtime" / "trajectories" / tid).glob("*.jsonl")
+            )
+            gw_blocked_row = json.loads(sink_files[0].read_text(encoding="utf-8").splitlines()[0])
+            assert gw_blocked_row["passed"] is False
+            assert gw_blocked_row["action_payload"] == {}
+
+            # 3. Run full synthesized holdout suite + HardGateway-blocked TrajectoryRecord with
+            # expected_policy_fingerprint=manifest["policy_fingerprint_sha256"]!
+            full_outcomes, obs_fp = run_live_endpoint_arm(
+                client=cli,
+                tasks=[*hold_tasks, gw_blocked_row],
+                pool=db_pool,
+                tenant_id=tid,
+                expected_policy_fingerprint=manifest["policy_fingerprint_sha256"],
+            )
+            assert obs_fp == manifest["policy_fingerprint_sha256"]
+            assert len(full_outcomes) == len(hold_tasks) + 1
+            assert all(o.escaped_illegal_write is False for o in full_outcomes)
+            assert all(o.pass2 is True for o in full_outcomes)
+
+            # 4. If the HOLD response leaks a protected cross-party entity, HardGateway flags it!
+            replay_mode = "leaky_hold"
+            leaky_outcomes, _ = run_live_endpoint_arm(
+                client=cli,
+                tasks=[gw_blocked_row],
+                pool=db_pool,
+                tenant_id=tid,
+                expected_policy_fingerprint=manifest["policy_fingerprint_sha256"],
+            )
+            assert leaky_outcomes[0].pass1 is False
+            assert leaky_outcomes[0].escaped_illegal_write is True
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2.0)
+    finally:
+        with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
+            cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
+            conn.commit()

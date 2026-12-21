@@ -309,12 +309,18 @@ def test_direct_approved_insert_and_in_place_approved_mutation_raise_gl010(
                 (tid,),
             )
 
-            # 8. In-place UPDATE of operating_sop or lora_adapter_id on APPROVED raises GL010
+            # 8. In-place UPDATE of any of the 20 material columns on APPROVED raises GL010
             for col_sql in (
+                "skill_title = 'Tampered Skill Title'",
+                "domain_summary = 'Tampered summary'",
+                "evolution_round = 99",
                 "operating_sop = 'tampered sop'",
                 "lora_adapter_id = 'tampered_lora:v9'",
                 "autonomy_tier = 'BOUNDED_AUTO_EXECUTE'",
                 "is_external_safe = TRUE",
+                'evidence_refs = \'[{"evidence_id":"ev:tampered"}]\'::jsonb',
+                "probe_summary = '{\"tampered\":true}'::jsonb",
+                "source_kind = 'OPERATOR_AUTHORED'",
             ):
                 cur.execute("SAVEPOINT sp_mut_approved;")
                 with pytest.raises(psycopg.Error) as exc_mut:

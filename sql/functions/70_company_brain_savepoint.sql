@@ -710,6 +710,9 @@ BEGIN
            AND (
                NEW.skill_id IS DISTINCT FROM OLD.skill_id
                OR NEW.version IS DISTINCT FROM OLD.version
+               OR NEW.skill_title IS DISTINCT FROM OLD.skill_title
+               OR NEW.domain_summary IS DISTINCT FROM OLD.domain_summary
+               OR NEW.evolution_round IS DISTINCT FROM OLD.evolution_round
                OR NEW.parent_sha256 IS DISTINCT FROM OLD.parent_sha256
                OR NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256
                OR NEW.policy_fingerprint_sha256 IS DISTINCT FROM OLD.policy_fingerprint_sha256
@@ -721,6 +724,9 @@ BEGIN
                OR NEW.common_pitfalls IS DISTINCT FROM OLD.common_pitfalls
                OR NEW.validator_checklist IS DISTINCT FROM OLD.validator_checklist
                OR NEW.trigger_config IS DISTINCT FROM OLD.trigger_config
+               OR NEW.evidence_refs IS DISTINCT FROM OLD.evidence_refs
+               OR NEW.probe_summary IS DISTINCT FROM OLD.probe_summary
+               OR NEW.source_kind IS DISTINCT FROM OLD.source_kind
                OR NEW.access_scope IS DISTINCT FROM OLD.access_scope
            )
         THEN

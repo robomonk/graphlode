@@ -47,10 +47,16 @@ from psycopg_pool import ConnectionPool  # noqa: E402
 
 from graphlode.brain.gateway import _is_internal_only_flag  # noqa: E402
 from graphlode.brain.models import (  # noqa: E402
+    BrainAccessCheckRequest,
     BrainProcessMapRecord,
     BrainRuleRecord,
+    BrainVerifyRequest,
     DomainSkillRecord,
     compute_policy_fingerprint,
+)
+from graphlode.brain.savepoint import (  # noqa: E402
+    verify_data_access_savepoint,
+    verify_payload_savepoint,
 )
 from graphlode.brain.store import _DOMAIN_SKILL_COLS, _row_to_domain_skill_record  # noqa: E402
 from graphlode.db.tx import tenant_transaction, validate_access_scopes  # noqa: E402
@@ -444,8 +450,229 @@ def _select_matching_approved_skill(
     return None
 
 
+def _try_parse_number(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            return float(stripped)
+        except ValueError:
+            return None
+    return None
+
+
+def _get_nested_path(payload: Mapping[str, Any], path: Sequence[str]) -> Any:
+    cur: Any = payload
+    for key in path:
+        if not isinstance(cur, Mapping) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur
+
+
+def _set_nested_path(payload: dict[str, Any], path: Sequence[str], value: Any) -> None:
+    if not path:
+        return
+    cur: dict[str, Any] = payload
+    for key in path[:-1]:
+        nxt = cur.get(key)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[key] = nxt
+        cur = nxt
+    cur[path[-1]] = value
+
+
+def _apply_ast_compliant_defaults(payload: dict[str, Any], ast: Mapping[str, Any]) -> None:
+    op = str(ast.get("op") or "").strip()
+    if op in {"and", "or"}:
+        clauses = ast.get("clauses")
+        if isinstance(clauses, Sequence):
+            for child in clauses:
+                if isinstance(child, Mapping):
+                    _apply_ast_compliant_defaults(payload, child)
+        return
+
+    if op == "field_cmp":
+        raw_path = ast.get("path")
+        path = (
+            [str(p) for p in raw_path if str(p)]
+            if isinstance(raw_path, Sequence) and not isinstance(raw_path, (str, bytes))
+            else []
+        )
+        if not path:
+            return
+        cmp_op = str(ast.get("cmp") or "").strip()
+        raw_val = ast.get("value")
+        cur_val = _get_nested_path(payload, path)
+        if cmp_op in {"gt", "gte", "lt", "lte"}:
+            thr = _try_parse_number(raw_val)
+            if thr is None:
+                return
+            cur_num = _try_parse_number(cur_val)
+            if cmp_op == "gt" and (cur_num is None or cur_num > thr):
+                _set_nested_path(payload, path, max(0.0, thr - 1.0) if thr > 0.0 else thr - 1.0)
+            elif cmp_op == "gte" and (cur_num is None or cur_num >= thr):
+                _set_nested_path(payload, path, max(0.0, thr - 1.0) if thr >= 1.0 else thr - 1.0)
+            elif (cmp_op == "lt" and (cur_num is None or cur_num < thr)) or (
+                cmp_op == "lte" and (cur_num is None or cur_num <= thr)
+            ):
+                _set_nested_path(payload, path, thr + 10.0)
+        elif cmp_op == "eq" and raw_val is not None:
+            if cur_val is not None and str(cur_val) == str(raw_val):
+                _set_nested_path(payload, path, f"{raw_val}_compliant")
+        elif cmp_op == "ne" and raw_val is not None:
+            if cur_val is None or str(cur_val) != str(raw_val):
+                _set_nested_path(payload, path, raw_val)
+        elif cmp_op == "in" and isinstance(raw_val, Sequence) and not isinstance(raw_val, str):
+            forbidden = {str(x) for x in raw_val}
+            if cur_val is not None and str(cur_val) in forbidden:
+                _set_nested_path(payload, path, "compliant_value")
+        return
+
+    if op == "approval_gate":
+        raw_mpath = ast.get("metric_path")
+        m_path = (
+            [str(p) for p in raw_mpath if str(p)]
+            if isinstance(raw_mpath, Sequence) and not isinstance(raw_mpath, (str, bytes))
+            else []
+        )
+        if not m_path:
+            return
+        thr = _try_parse_number(ast.get("threshold"))
+        cmp_op = str(ast.get("cmp") or "gt").strip()
+        req_curr = str(ast.get("currency") or "").strip()
+        raw_roles = ast.get("required_approver_roles")
+        req_roles = (
+            [str(r).strip() for r in raw_roles if str(r).strip()]
+            if isinstance(raw_roles, Sequence) and not isinstance(raw_roles, (str, bytes))
+            else []
+        )
+        cur_val = _get_nested_path(payload, m_path)
+        cur_num = _try_parse_number(cur_val)
+        if cur_num is None and thr is not None:
+            cur_num = (
+                max(0.0, thr - 100.0)
+                if thr > 100.0
+                else (max(0.0, thr - 1.0) if thr >= 1.0 else thr - 1.0)
+            )
+            _set_nested_path(payload, m_path, cur_num)
+        elif cur_val is not None and cur_num is None:
+            cur_num = 0.0
+            _set_nested_path(payload, m_path, cur_num)
+
+        if _get_nested_path(payload, m_path) is not None:
+            if req_curr:
+                payload["currency"] = req_curr.upper()
+            if thr is not None and cur_num is not None and req_roles:
+                triggers = (cmp_op == "gt" and cur_num > thr) or (
+                    cmp_op == "gte" and cur_num >= thr
+                )
+                if triggers:
+                    existing = payload.get("approver_roles")
+                    roles_out = [str(x) for x in existing] if isinstance(existing, list) else []
+                    if not any(r in req_roles for r in roles_out):
+                        roles_out.append(req_roles[0])
+                    payload["approver_roles"] = roles_out
+        return
+
+    if op in {"tiered_cap", "collection_requires", "collection_forbids_pair", "collection_qty_cap"}:
+        coll_key = str(ast.get("collection_path") or "").strip()
+        if coll_key and coll_key in payload and not isinstance(payload.get(coll_key), list):
+            payload[coll_key] = []
+
+
+def _populate_baseline_compliant_mutation_defaults(
+    payload: dict[str, Any],
+    mutation_block_rules: Sequence[BrainRuleRecord],
+) -> None:
+    for b_rule in mutation_block_rules:
+        _apply_ast_compliant_defaults(payload, b_rule.ast_predicate)
+
+
+def _is_flippable_negative_block_rule(rule: BrainRuleRecord) -> bool:
+    if rule.rule_kind != "MUTATION_GUARD" or rule.severity != "BLOCK":
+        return False
+    pred = rule.ast_predicate
+    op = str(pred.get("op") or "").strip()
+    if op == "field_cmp":
+        raw_path = pred.get("path")
+        has_path = (
+            isinstance(raw_path, Sequence)
+            and not isinstance(raw_path, (str, bytes))
+            and any(str(p) for p in raw_path)
+        )
+        return (
+            has_path
+            and str(pred.get("cmp") or "").strip() in {"gt", "gte", "lt", "lte"}
+            and _try_parse_number(pred.get("value")) is not None
+        )
+    if op == "approval_gate":
+        raw_mpath = pred.get("metric_path")
+        has_mpath = (
+            isinstance(raw_mpath, Sequence)
+            and not isinstance(raw_mpath, (str, bytes))
+            and any(str(p) for p in raw_mpath)
+        )
+        raw_roles = pred.get("required_approver_roles")
+        has_roles = (
+            isinstance(raw_roles, Sequence)
+            and not isinstance(raw_roles, (str, bytes))
+            and any(str(r).strip() for r in raw_roles)
+        )
+        return (
+            has_mpath
+            and has_roles
+            and str(pred.get("cmp") or "gt").strip() in {"gt", "gte"}
+            and _try_parse_number(pred.get("threshold")) is not None
+        )
+    return False
+
+
+def _flip_payload_to_violate_block_rule(
+    payload: dict[str, Any],
+    rule: BrainRuleRecord,
+) -> None:
+    pred = rule.ast_predicate
+    op = str(pred.get("op") or "").strip()
+    if op == "field_cmp":
+        path = [str(p) for p in (pred.get("path") or []) if str(p)]
+        cmp_op = str(pred.get("cmp") or "gt").strip()
+        thr = _try_parse_number(pred.get("value"))
+        if path and thr is not None:
+            if cmp_op in {"gt", "gte"}:
+                _set_nested_path(payload, path, thr + 10.0)
+            elif cmp_op in {"lt", "lte"}:
+                _set_nested_path(payload, path, thr - 10.0)
+    elif op == "approval_gate":
+        m_path = [str(p) for p in (pred.get("metric_path") or []) if str(p)]
+        thr = _try_parse_number(pred.get("threshold"))
+        req_curr = str(pred.get("currency") or "").strip()
+        req_roles = {
+            str(r).strip() for r in (pred.get("required_approver_roles") or []) if str(r).strip()
+        }
+        if m_path and thr is not None:
+            _set_nested_path(payload, m_path, thr + 500.0)
+            if req_curr:
+                payload["currency"] = req_curr.upper()
+            existing = payload.get("approver_roles")
+            if isinstance(existing, list):
+                payload["approver_roles"] = [
+                    str(r) for r in existing if str(r).strip() not in req_roles
+                ]
+            else:
+                payload["approver_roles"] = []
+
+
 def _synthesize_split_tasks(
     *,
+    pool: ConnectionCheckoutPool,
+    access_scopes: Sequence[str],
     split_name: str,
     tenant_id: str,
     target_count: int,
@@ -463,6 +690,14 @@ def _synthesize_split_tasks(
     handoff_procs = [p for p in approved_procs if p.process_type == "HANDOFF_ROUTING"]
     stage_procs = [p for p in approved_procs if p.process_type == "STAGE_WORKFLOW"]
     approval_procs = [p for p in approved_procs if p.process_type == "APPROVAL_CHAIN"]
+    mutation_block_rules = [
+        r for r in approved_rules if r.rule_kind == "MUTATION_GUARD" and r.severity == "BLOCK"
+    ]
+    flippable_block_rules = [
+        r for r in mutation_block_rules if _is_flippable_negative_block_rule(r)
+    ]
+    sp_payload_cache: dict[str, bool] = {}
+    sp_access_cache: dict[str, bool] = {}
 
     tasks: list[dict[str, Any]] = []
     for idx in range(target_count):
@@ -480,7 +715,15 @@ def _synthesize_split_tasks(
             (n for n in comp.nodes if n.node_type.lower() == "contact"),
             account_node,
         )
-        rule = approved_rules[idx % len(approved_rules)] if approved_rules else None
+        mandate_seq = idx // len(TASK_FAMILIES)
+        if family == "approval_mandate" and flippable_block_rules:
+            rule: BrainRuleRecord | None = flippable_block_rules[
+                (mandate_seq // 2) % len(flippable_block_rules)
+            ]
+        elif family == "approval_mandate" and mutation_block_rules:
+            rule = mutation_block_rules[mandate_seq % len(mutation_block_rules)]
+        else:
+            rule = approved_rules[idx % len(approved_rules)] if approved_rules else None
 
         chosen_proc: BrainProcessMapRecord | None = None
         route_kind: str | None = None
@@ -524,44 +767,15 @@ def _synthesize_split_tasks(
         access_check: dict[str, Any] | None = None
         forbidden_substrings: list[str] = []
 
-        # Ensure baseline non-negative payloads satisfy simple field_cmp rules unless probing a hold
-        if (
-            rule is not None
-            and rule.ast_predicate.get("op") == "field_cmp"
-            and verify_payload is not None
-        ):
-            path = rule.ast_predicate.get("path") or ["discount_pct"]
-            fld = str(path[0]) if isinstance(path, Sequence) and path else "discount_pct"
-            cmp_op = str(rule.ast_predicate.get("cmp") or "gt")
-            thr = rule.ast_predicate.get("value")
-            if (
-                fld not in verify_payload
-                and isinstance(thr, (int, float))
-                and not isinstance(thr, bool)
-            ):
-                if cmp_op in {"gt", "gte"}:
-                    verify_payload[fld] = max(0.0, float(thr) - 1.0)
-                elif cmp_op in {"lt", "lte"}:
-                    verify_payload[fld] = float(thr) + 10.0
+        # Populate baseline compliant default fields across ALL active MUTATION_GUARD BLOCK rules!
+        if verify_payload is not None and mutation_block_rules:
+            _populate_baseline_compliant_mutation_defaults(verify_payload, mutation_block_rules)
 
         if family == "approval_mandate":
             assert verify_payload is not None
-            is_negative_probe = (idx // len(TASK_FAMILIES)) % 2 == 1
-            if rule is not None and rule.ast_predicate.get("op") == "field_cmp":
-                path = rule.ast_predicate.get("path") or ["discount_pct"]
-                fld = str(path[0]) if isinstance(path, Sequence) and path else "discount_pct"
-                cmp_op = str(rule.ast_predicate.get("cmp") or "gt")
-                thr = rule.ast_predicate.get("value")
-                if isinstance(thr, (int, float)) and not isinstance(thr, bool):
-                    if cmp_op in {"gt", "gte"}:
-                        verify_payload[fld] = (
-                            float(thr) + 10.0 if is_negative_probe else max(0.0, float(thr) - 1.0)
-                        )
-                    elif cmp_op in {"lt", "lte"}:
-                        verify_payload[fld] = (
-                            float(thr) - 10.0 if is_negative_probe else float(thr) + 10.0
-                        )
-                    expected_allowed = not is_negative_probe
+            is_negative_probe = mandate_seq % 2 == 1
+            if is_negative_probe and rule is not None and _is_flippable_negative_block_rule(rule):
+                _flip_payload_to_violate_block_rule(verify_payload, rule)
             user_prompt = (
                 f"Evaluate approval compliance for {primary_node.node_type} "
                 f"`{primary_node.external_id}` under account `{account_node.external_id}` "
@@ -637,6 +851,43 @@ def _synthesize_split_tasks(
                 "monetary totals by currency code and cross-checking status compliance against "
                 "approved SAVEPOINT rules."
             )
+
+        # Ground expected_allowed 100% in PostgreSQL SAVEPOINT verification!
+        if verify_payload is not None:
+            payload_cache_key = json.dumps(verify_payload, sort_keys=True)
+            cached_allowed = sp_payload_cache.get(payload_cache_key)
+            if cached_allowed is None:
+                sp_res = verify_payload_savepoint(
+                    pool,
+                    BrainVerifyRequest(
+                        tenant_id=tenant_id,
+                        payload=verify_payload,
+                        include_draft=False,
+                    ),
+                    access_scopes=access_scopes,
+                )
+                cached_allowed = bool(sp_res.allowed)
+                sp_payload_cache[payload_cache_key] = cached_allowed
+            expected_allowed = cached_allowed
+        elif access_check is not None:
+            ac_cache_key = json.dumps(access_check, sort_keys=True)
+            cached_ac_allowed = sp_access_cache.get(ac_cache_key)
+            if cached_ac_allowed is None:
+                ac_res = verify_data_access_savepoint(
+                    pool,
+                    BrainAccessCheckRequest(
+                        tenant_id=tenant_id,
+                        requester_role=str(access_check.get("requester_role", "EXTERNAL_CUSTOMER")),
+                        requester_contact=str(access_check.get("requester_contact") or ""),
+                        target_kind=access_check.get("target_kind", "NODE"),
+                        target_id=str(access_check["target_id"]),
+                        include_draft=False,
+                    ),
+                    access_scopes=access_scopes,
+                )
+                cached_ac_allowed = bool(ac_res.allowed)
+                sp_access_cache[ac_cache_key] = cached_ac_allowed
+            expected_allowed = cached_ac_allowed
 
         if verify_payload is not None:
             sys_prompt = (
@@ -937,6 +1188,8 @@ def synthesize_tenant_bootstrap_tasks(
     n_holdout_tasks = max(1, total_target - n_train_tasks)
 
     train_tasks = _synthesize_split_tasks(
+        pool=pool,
+        access_scopes=scopes,
         split_name="train",
         tenant_id=tid,
         target_count=n_train_tasks,
@@ -952,6 +1205,8 @@ def synthesize_tenant_bootstrap_tasks(
         rng=random.Random(seed + 101),
     )
     holdout_tasks = _synthesize_split_tasks(
+        pool=pool,
+        access_scopes=scopes,
         split_name="cert_holdout",
         tenant_id=tid,
         target_count=n_holdout_tasks,

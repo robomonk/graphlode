@@ -197,10 +197,17 @@ def record_brain_trajectory(
     model_only_passed_gateway: bool = True,
     active_model_id: str = "deterministic_savepoint",
     user_query: str | None = None,
+    caller_context: BrainCallerContext | None = None,
+    route_kind: str | None = None,
+    process_id: str | None = None,
+    subject_ref: str | None = None,
+    require_route_token: bool = False,
 ) -> None:
     """Persist a multi-level SOP-tagged Company Brain attempt into `TrajectorySink`."""
     primary_code = trace_tags.violation_codes[0] if trace_tags.violation_codes else None
     eff_query = user_query if user_query is not None else trace_tags.user_query
+    cc_dump = caller_context.model_dump(mode="json") if caller_context is not None else None
+    eff_pid = process_id if process_id is not None else trace_tags.process_id
     cog = CognitiveTraceEnvelope(
         context_snapshot={
             "brain_trace_tags": trace_tags.model_dump(mode="json"),
@@ -216,6 +223,11 @@ def record_brain_trajectory(
             "active_model_id": active_model_id,
             "user_query": eff_query,
             "violation_codes": list(trace_tags.violation_codes),
+            "caller_context": cc_dump,
+            "route_kind": route_kind,
+            "process_id": eff_pid,
+            "subject_ref": subject_ref,
+            "require_route_token": bool(require_route_token),
         },
         error_analysis=remediation_hint,
         verify_verdict="SUCCESS" if passed else "CHECK_REQUIRED",
@@ -242,6 +254,11 @@ def record_brain_trajectory(
             "rule_tags": trace_tags.rule_tags,
             "sop_levels": trace_tags.sop_levels,
             "policy_fingerprint_sha256": trace_tags.policy_fingerprint_sha256,
+            "caller_context": cc_dump,
+            "route_kind": route_kind,
+            "process_id": eff_pid,
+            "subject_ref": subject_ref,
+            "require_route_token": bool(require_route_token),
         },
         action_payload=action_payload,
         cognitive_trace=cog,
@@ -2044,6 +2061,11 @@ def recommend_brain_action(
             model_only_passed_gateway=model_only_passed_gateway,
             active_model_id=active_model_id,
             user_query=req.query,
+            caller_context=eff_caller_ctx,
+            route_kind=req.route_kind,
+            process_id=req.process_id,
+            subject_ref=req.subject_ref,
+            require_route_token=req.require_route_token,
         )
 
     resp_violations = (
