@@ -171,6 +171,52 @@ def test_gemma4_asymmetric_and_orphan_thought_delimiters_fail_closed() -> None:
         assert has_thinking_leak(clean_sample) is False, f"False leak on {clean_sample!r}"
 
 
+def test_malformed_angle_crossing_and_punctuation_truncated_delimiters_fail_closed() -> None:
+    # 1. Malformed/truncated closing tags missing '>' before a subsequent '<' opener
+    c1_out, c1_trace = split_thinking_and_output("prefix </think foo <think>SECRET_PLAN_LEAKED")
+    assert c1_out == ""
+    assert "prefix" in c1_trace
+    assert "SECRET_PLAN_LEAKED" in c1_trace
+    assert not has_thinking_leak(c1_out)
+
+    c2_out, c2_trace = split_thinking_and_output(
+        "<think>secret 1</think foo <think>SECRET_2_LEAKED"
+    )
+    assert c2_out == ""
+    assert "secret 1" in c2_trace
+    assert "SECRET_2_LEAKED" in c2_trace
+    assert not has_thinking_leak(c2_out)
+
+    c3_out, c3_trace = split_thinking_and_output("<|/thought foo <|thought|>SECRET_3_LEAKED")
+    assert c3_out == ""
+    assert "SECRET_3_LEAKED" in c3_trace
+    assert not has_thinking_leak(c3_out)
+
+    # 2. Mid-string asymmetric '<thought|' missing closing '>'
+    c4_out, c4_trace = split_thinking_and_output("leaked_secret <thought| Final answer")
+    assert c4_out == "Final answer"
+    assert c4_trace == "leaked_secret"
+    assert not has_thinking_leak(c4_out)
+
+    c5_out, c5_trace = split_thinking_and_output("leaked_secret <thought|<|thought|>more_secret")
+    assert c5_out == ""
+    assert "leaked_secret" in c5_trace
+    assert "more_secret" in c5_trace
+    assert not has_thinking_leak(c5_out)
+
+    # 3. Punctuation-truncated openers lacking '>'
+    for raw_input, secret_token in (
+        ("Safe prefix <think: secret", "secret"),
+        ("Safe prefix <|thought/secret", "secret"),
+        ('Safe prefix <thought"attr secret', "secret"),
+    ):
+        assert has_thinking_leak(raw_input) is True, f"Expected leak detection on {raw_input!r}"
+        p_out, p_trace = split_thinking_and_output(raw_input)
+        assert p_out == "Safe prefix"
+        assert secret_token in p_trace
+        assert not has_thinking_leak(p_out)
+
+
 @settings(max_examples=120)
 @given(
     fragments=st.lists(
@@ -194,6 +240,11 @@ def test_gemma4_asymmetric_and_orphan_thought_delimiters_fail_closed() -> None:
                     "<thought ",
                     "<|thought",
                     "<thought|",
+                    "</think foo ",
+                    "<|/thought foo ",
+                    "<think:",
+                    "<|thought/",
+                    '<thought"attr',
                 ]
             ),
         ),

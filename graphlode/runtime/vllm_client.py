@@ -33,17 +33,17 @@ from graphlode.db.tx import read_env_or_file
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", flags=re.DOTALL | re.IGNORECASE)
 _EXPLICIT_PIPE_CLOSER_RE = re.compile(
     r"<\s*(?:"
-    r"(?:\|\s*/|/\s*\|)\s*thought\b[^>]*(?:>|$)"
-    r"|thought\s*\|\s*(?:>|$)"
+    r"(?:\|\s*/|/\s*\|)\s*thought\b[^<>]*>?"
+    r"|thought\s*\|\s*>?"
     r")",
     flags=re.IGNORECASE,
 )
 _REASONING_TAG_RE = re.compile(
-    r"(?P<pipe_close><\s*(?:\|\s*/|/\s*\|)\s*thought\b[^>]*(?:>|$))"
-    r"|(?P<asym_close><\s*thought\s*\|\s*(?:>|$))"
-    r"|(?P<slash_close><\s*/\s*(?P<slash_name>thought|think)\b[^>]*(?:>|$))"
-    r"|(?P<pipe_open><\s*\|\s*thought\b(?:\s*\|\s*>|[^>]*>|(?=\s|\||$)))"
-    r"|(?P<tag_open><\s*(?P<open_name>thought|think)\b(?:[^>]*>|(?=\s|\||$)))",
+    r"(?P<pipe_close><\s*(?:\|\s*/|/\s*\|)\s*thought\b[^<>]*>?)"
+    r"|(?P<asym_close><\s*thought\s*\|\s*>?)"
+    r"|(?P<slash_close><\s*/\s*(?P<slash_name>thought|think)\b[^<>]*>?)"
+    r"|(?P<pipe_open><\s*\|\s*thought\b(?:\s*\|\s*>|[^<>]*>|))"
+    r"|(?P<tag_open><\s*(?P<open_name>thought|think)\b(?:[^<>]*>|))",
     flags=re.IGNORECASE,
 )
 _MODEL_OVERRIDE_RE = re.compile(r"^[a-zA-Z0-9_./:-]{1,128}\Z")
