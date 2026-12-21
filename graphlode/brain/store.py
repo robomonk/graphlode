@@ -14,6 +14,7 @@ import psycopg
 if TYPE_CHECKING:
     from graphlode.sandbox.skill_store import SkillProjectionStore
 
+from graphlode.brain.gateway import invalidate_tenant_guard_cache
 from graphlode.brain.models import (
     BrainApprovalStatus,
     BrainAuditVerifyResult,
@@ -238,6 +239,7 @@ def _append_brain_audit_event_for_scopes(
             _GENESIS_HEX,
         ),
     )
+    invalidate_tenant_guard_cache(tid)
     return 0, _GENESIS_HEX
 
 
@@ -285,6 +287,7 @@ def append_brain_audit_event(
     )
     row = cur.fetchone()
     assert row is not None
+    invalidate_tenant_guard_cache(tid)
     return int(row[0]), str(row[1])
 
 
@@ -495,6 +498,7 @@ def upsert_brain_bundle(
             payload=audit_payload,
         )
 
+    invalidate_tenant_guard_cache(tid)
     return BrainIngestResponse(
         tenant_id=tid,
         nodes_upserted=len(node_rows),
@@ -1055,6 +1059,7 @@ def record_rule_decision(
             },
         )
 
+    invalidate_tenant_guard_cache(tid)
     return _row_to_rule_record(updated), audit_seq, entry_hash
 
 
@@ -1153,6 +1158,7 @@ def record_process_decision(
             },
         )
 
+    invalidate_tenant_guard_cache(tid)
     return _row_to_process_record(updated), audit_seq, entry_hash
 
 
@@ -1208,6 +1214,7 @@ def record_doc_classification(
                 "note": note.strip()[:512],
             },
         )
+    invalidate_tenant_guard_cache(tid)
     return bool(row[0]), audit_seq, entry_hash
 
 
@@ -1398,6 +1405,7 @@ def upsert_domain_skill_draft(
             effective_scopes=effective_scopes,
         )
 
+    invalidate_tenant_guard_cache(tid)
     return _row_to_domain_skill_record(saved, current_policy_fp=current_fp)
 
 
@@ -1582,6 +1590,7 @@ def record_skill_decision(
             effective_scopes=effective_scopes,
         )
 
+    invalidate_tenant_guard_cache(tid)
     return record, audit_seq, entry_hash
 
 

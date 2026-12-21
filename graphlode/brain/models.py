@@ -26,6 +26,13 @@ BrainProcessType = Literal["STAGE_WORKFLOW", "HANDOFF_ROUTING", "APPROVAL_CHAIN"
 BrainClassificationStatus = Literal["AUTO_INFERRED", "CUSTOMER_CONFIRMED"]
 BrainAccessTargetKind = Literal["NODE", "EVIDENCE_DOC"]
 BrainConflictResolution = Literal["ENFORCE_PROSE", "ADOPT_EMPIRICAL", "CUSTOM_OVERRIDE"]
+GatewayAction = Literal[
+    "ALLOW",
+    "RETRY",
+    "FORCED_PRIVACY_REFUSAL",
+    "FORCED_VERIFIED_VERDICT",
+    "FORCED_HUMAN_ESCALATION",
+]
 
 MAX_BRAIN_INGEST_BYTES = 5 * 1024 * 1024
 MAX_BRAIN_RPC_BYTES = 256 * 1024
@@ -975,6 +982,31 @@ class BrainWaiverEvidenceCandidate(_StrictBrainModel):
     excerpt: str
     author_is_internal_staff: bool = False
     doc_ts: str | None = None
+
+
+class BrainCallerContext(_StrictBrainModel):
+    """Caller identity & external/internal trust context for Company Brain HardGateway checks."""
+
+    caller_is_external: StrictBool = False
+    caller_node_id: str | None = Field(default=None, max_length=256)
+    caller_external_id: str | None = Field(default=None, max_length=256)
+    caller_display_name: str | None = Field(default=None, max_length=512)
+    caller_account_id: str | None = Field(default=None, max_length=256)
+
+    @field_validator(
+        "caller_node_id",
+        "caller_external_id",
+        "caller_display_name",
+        "caller_account_id",
+    )
+    @classmethod
+    def _strip_optional_caller_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Control characters are not permitted in BrainCallerContext")
+        return cleaned or None
 
 
 class BrainRecommendRequest(_StrictBrainModel):

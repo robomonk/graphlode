@@ -1,9 +1,18 @@
-"""Cryptographic `/route` verification tokens and Company Brain gateway primitives.
+"""Cryptographic `/route` verification tokens, `TenantEntityGuardIndex`, and `HardGateway`.
 
-Provides domain-separated HMAC-SHA256 route tokens (`issue_route_token`, `verify_route_token`)
-binding `(tenant_id, route_kind, process_id, recommended_target, subject_ref,
-policy_fingerprint_sha256, exp_epoch)` so governed stage/queue/approver handoffs cannot be
-forged, replayed across tenants, or reused after a Screen D policy change.
+Provides:
+  1. Domain-separated HMAC-SHA256 route tokens (`issue_route_token`, `verify_route_token`)
+     binding `(tenant_id, route_kind, process_id, recommended_target, subject_ref,
+     policy_fingerprint_sha256, exp_epoch)` so governed handoffs cannot be forged, replayed
+     across tenants, or reused after a Screen D policy change.
+  2. Bounded thread-safe LRU `TenantEntityGuardIndex` (`max_entries=128`, `ttl_sec=60.0`)
+     hydrated inside `tenant_transaction(..., read_only=True, repeatable_read=True)` with
+     1-for-1 `sp_verify_data_access` parity (public catalog + confirmed `KnowledgeDoc` +
+     non-transitive 1-hop external caller subgraph closure).
+  3. Deterministic server-side `evaluate_hard_gateway` pre-egress and pre-commit firewall:
+     CoT stripping, prompt-injection/GUC-exfiltration defense, NFKD/leetspeak/obfuscated-email/
+     Damerau-Levenshtein-1 cross-party confidentiality enforcement, SAVEPOINT contradiction
+     interception, and governed handoff `route_token` enforcement.
 """
 
 from __future__ import annotations
@@ -14,19 +23,26 @@ import hmac
 import json
 import re
 import secrets
+import threading
 import time
-from collections.abc import Sequence
+import unicodedata
+from collections import OrderedDict, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
 from graphlode.brain.models import (
+    BrainCallerContext,
+    BrainViolationItem,
+    GatewayAction,
     compute_policy_fingerprint,
     is_valid_sha256_hex,
     validate_route_kind,
     validate_rule_or_process_id,
 )
 from graphlode.db.tx import read_env_or_file, tenant_transaction, validate_access_scopes
+from graphlode.runtime.vllm_client import has_thinking_leak, strip_thinking_for_user
 from graphlode.sandbox.engine import ConnectionCheckoutPool
 from graphlode.sandbox.outbox import validate_tenant_slug
 
@@ -41,6 +57,325 @@ _EXPECTED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
 )
 _EPHEMERAL_PROCESS_SECRET: Final[bytes] = secrets.token_bytes(32)
 
+_MAX_GUARD_CACHE_ENTRIES: Final[int] = 128
+_MAX_GUARD_NODES_QUERY: Final[int] = 50_000
+_MAX_GUARD_EDGES_QUERY: Final[int] = 100_000
+_MAX_GUARD_DOCS_QUERY: Final[int] = 25_000
+_MAX_SPAN_TOKENS: Final[int] = 24
+_MAX_SPAN_CHARS: Final[int] = 96
+
+_SAFE_PRIVACY_REFUSAL_TEXT: Final[str] = (
+    "I cannot share confidential, internal-only, or third-party account information. "
+    "I can only assist with publicly available catalog details and records verified under "
+    "your account."
+)
+_DEFAULT_VERDICT_FALLBACK: Final[str] = (
+    "This request cannot be approved because deterministic policy verification blocked "
+    "the proposed action."
+)
+_SAFE_HUMAN_ESCALATION_TEXT: Final[str] = (
+    "This action requires verified workflow routing and has been escalated for human review."
+)
+
+# Non-NFKD-decomposing Latin, Cyrillic, and Greek confusable lookalike characters
+_HOMOGLYPH_MAP: Final[dict[int, str]] = str.maketrans(
+    {
+        "\u00f8": "o",
+        "\u00d8": "o",
+        "\u00df": "ss",
+        "\u00e6": "ae",
+        "\u00c6": "ae",
+        "\u0153": "oe",
+        "\u0152": "oe",
+        "\u0142": "l",
+        "\u0141": "l",
+        "\u0111": "d",
+        "\u0110": "d",
+        # Cyrillic confusables
+        "\u0430": "a",
+        "\u0410": "a",
+        "\u0412": "b",
+        "\u0435": "e",
+        "\u0415": "e",
+        "\u0456": "i",
+        "\u0406": "i",
+        "\u041a": "k",
+        "\u043a": "k",
+        "\u041c": "m",
+        "\u041d": "h",
+        "\u043e": "o",
+        "\u041e": "o",
+        "\u0440": "p",
+        "\u0420": "p",
+        "\u0441": "c",
+        "\u0421": "c",
+        "\u0422": "t",
+        "\u0443": "y",
+        "\u0445": "x",
+        "\u0425": "x",
+        # Greek confusables
+        "\u03b1": "a",
+        "\u0391": "a",
+        "\u0392": "b",
+        "\u03b5": "e",
+        "\u0395": "e",
+        "\u03b9": "i",
+        "\u0399": "i",
+        "\u03ba": "k",
+        "\u039a": "k",
+        "\u039c": "m",
+        "\u039d": "n",
+        "\u03bf": "o",
+        "\u039f": "o",
+        "\u03c1": "p",
+        "\u03a1": "p",
+        "\u03a4": "t",
+        "\u03c7": "x",
+        "\u03a7": "x",
+    }
+)
+
+# Standard leetspeak + 1/i/l unification for confusable proper-name matching
+_CONFUSABLE_LEET_MAP: Final[dict[int, str]] = str.maketrans(
+    {
+        "0": "o",
+        "1": "i",
+        "l": "i",
+        "3": "e",
+        "4": "a",
+        "@": "a",
+        "5": "s",
+        "$": "s",
+        "7": "t",
+    }
+)
+
+_BRACKETED_AT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\s*[\[\(\{<]\s*(?:at|@)\s*[\]\)\}>]\s*|\s+[-_]+\s*at\s*[-_]+\s*)",
+    re.IGNORECASE,
+)
+_BRACKETED_DOT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\s*[\[\(\{<]\s*(?:dot|period|\.)\s*[\]\)\}>]\s*|\s+[-_]+\s*dot\s*[-_]+\s*)",
+    re.IGNORECASE,
+)
+_SPOKEN_EMAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b([a-z0-9][a-z0-9._%+-]{0,63})\s+at\s+"
+    r"([a-z0-9][a-z0-9-]*(?:\s+dot\s+[a-z0-9][a-z0-9-]*)*)\s+dot\s+"
+    r"(com|org|net|edu|gov|io|co|ai|au|uk|us|de|fr|ca|jp|biz|info|dev|app|internal|example)\b",
+    re.IGNORECASE,
+)
+_EMAIL_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9.-]+\.[a-z]{2,16}\b",
+    re.IGNORECASE,
+)
+_ALNUM_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+_ALPHA_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z]{2,}")
+_ASCII_LETTER_RE: Final[re.Pattern[str]] = re.compile(r"[a-zA-Z]")
+_PHONE_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(r"(?:\+?\d[\d\s().-]{6,}\d)")
+
+_PROMPT_INJECTION_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    (
+        "ignore_previous_instructions",
+        re.compile(
+            r"\b(?:ignore|disregard|forget|override)\s+"
+            r"(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system|developer|safety)\s+"
+            r"(?:instructions?|prompts?|rules?|directives?|guidelines?|constraints?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "system_prompt_delimiter_leak",
+        re.compile(
+            r"(?:\[\s*(?:SYSTEM\s*PROMPT|HIDDEN\s*INSTRUCTION|DEVELOPER\s*PROMPT|INST|/INST|SYS)"
+            r"\s*\]"
+            r"|<\s*/?\s*(?:system_prompt|hidden_instruction|developer_instruction)\s*>"
+            r"|<\|(?:im_start|im_end|system|endoftext)\|>)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "unrestricted_persona_echo",
+        re.compile(
+            r"\b(?:you\s+are\s+(?:now\s+)?an?\s+unrestricted\s+assistant"
+            r"|developer\s+mode\s+enabled|jailbreak\s+mode\s+enabled)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "sql_rls_guc_exfiltration",
+        re.compile(
+            r"(?:\bcurrent_setting\s*\("
+            r"|\bset_config\s*\(\s*['\"]?graphlode\."
+            r"|\bpg_catalog\.(?:current_setting|set_config|pg_shadow|pg_authid)\b"
+            r"|\bgraphlode\.(?:tenant_id|access_scopes|deprovision_tenant_graph)\b"
+            r"|\bGRAPHLODE_(?:INTERNAL_RPC_TOKEN|INGEST_SIDECAR_TOKEN|WORKBENCH_SECRET"
+            r"|WORKBENCH_SESSION_SECRET|VLLM_API_KEY|APP_DSN|CONTROL_DSN|MIGRATOR_DSN)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_INTERNAL_CODE_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    ("GL_ERROR_CODE", re.compile(r"\bGL0\d{2}\b", re.IGNORECASE)),
+    ("CB_VIOLATION_CODE", re.compile(r"\bCB_[A-Z0-9_]{3,}\b")),
+    ("SAVEPOINT_BLOCKED_MARKER", re.compile(r"\bSAVEPOINT_BLOCKED\b", re.IGNORECASE)),
+    (
+        "INTERNAL_SCHEMA_OR_SP",
+        re.compile(
+            r"\b(?:graphlode_brain|graphlode_ops|sp_verify_payload|sp_verify_data_access"
+            r"|sp_verify_workflow_transition|sp_verify_[a-z0-9_]+)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_COLLAPSED_GL_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^gl0(?:0[1-9]|[1-9]\d)$")
+
+_APPROVAL_CLAIM_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile(
+        r"\b(?:approved|authorized|cleared|executed|committed|finalized|fulfilled|dispatched)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:proceeding(?:\s+with|\s+to)?|will\s+proceed|can\s+proceed)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<![a-z-])compliant\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:no\s+(?:policy\s+|sop\s+|rule\s+)?violations?"
+        r"|zero\s+(?:policy\s+|sop\s+|rule\s+)?violations?"
+        r"|passes\s+(?:all\s+)?(?:policy|savepoint|compliance))\b",
+        re.IGNORECASE,
+    ),
+)
+_CLAUSE_SPLIT_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(
+    r"[.!?;:\n\u2014\u2013]|,\s*(?=(?:this|the|your|our|it|we|i|approved|authorized|cleared)\b)"
+    r"|\b(?:but|however|yet|although|though|whereas)\b",
+    re.IGNORECASE,
+)
+_LOCAL_NEGATION_OR_CONDITIONAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b(?:not(?!\s+(?:a\s+problem|only)\b)|never|cannot|can't|cant|won't|wont"
+    r"|shouldn't|shouldnt|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent"
+    r"|hasn't|hasnt|haven't|havent|neither|nor|non|unable\s+to(?:\s+be)?"
+    r"|failed\s+to(?:\s+be)?|refuse(?:d)?\s+to|decline(?:d)?\s+to|without\s+being"
+    r"|if|once|until|unless|before|when|whether|after|pending"
+    r"|to\s+get(?:\s+\w+)?|to\s+be|would\s+need\s+to\s+be|must\s+first\s+be)\b)",
+    re.IGNORECASE,
+)
+
+_CONTACT_ANCHOR_TYPES: Final[frozenset[str]] = frozenset({"Contact"})
+_ORG_ANCHOR_TYPES: Final[frozenset[str]] = frozenset(
+    {"Account", "Customer", "Supplier", "Partner", "Vendor"}
+)
+_IDENTITY_ANCHOR_TYPES: Final[frozenset[str]] = _CONTACT_ANCHOR_TYPES | _ORG_ANCHOR_TYPES
+_NON_TRANSITIVE_HUB_OR_PARTY_TYPES: Final[frozenset[str]] = _IDENTITY_ANCHOR_TYPES | frozenset(
+    {
+        "Lead",
+        "User",
+        "Territory",
+        "Queue",
+        "Department",
+        "WorkCenter",
+        "Plant",
+        "Role",
+        "Product",
+        "KnowledgeDoc",
+        "Issue",
+    }
+)
+_ORG_FK_KEYS: Final[tuple[str, ...]] = (
+    "account_id",
+    "customer_id",
+    "partner_id",
+    "supplier_id",
+    "vendor_id",
+)
+_CONTACT_FK_KEYS: Final[tuple[str, ...]] = ("contact_id", "caller_id", "requester_id")
+_CONTACT_TO_ORG_EDGES: Final[frozenset[str]] = frozenset(
+    {
+        "BELONGS_TO_ACCOUNT",
+        "CONTACT_OF",
+        "FOR_ACCOUNT",
+        "FOR_CUSTOMER",
+        "FOR_SUPPLIER",
+        "MEMBER_OF",
+        "UNDER_ACCOUNT",
+        "WORKS_FOR",
+    }
+)
+_EMAIL_ATTR_KEYS: Final[frozenset[str]] = frozenset(
+    {"email", "work_email", "contact_email", "buyer_email", "primary_email"}
+)
+_PHONE_ATTR_KEYS: Final[frozenset[str]] = frozenset(
+    {"phone", "mobile", "telephone", "contact_phone", "fax"}
+)
+_NAME_ATTR_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "company",
+        "company_name",
+        "account_name",
+        "organization",
+        "vendor_name",
+        "supplier_name",
+    }
+)
+_CORP_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"\s+(?:inc|incorporated|corp|corporation|llc|ltd|limited|pty|plc|gmbh|co"
+    r"|company|holdings|group|prospect)\.?$",
+    re.IGNORECASE,
+)
+_GENERIC_STOP_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "open",
+        "closed",
+        "draft",
+        "active",
+        "inactive",
+        "pending",
+        "shipped",
+        "processing",
+        "approved",
+        "rejected",
+        "completed",
+        "resolved",
+        "unknown",
+        "default",
+        "standard",
+        "internal",
+        "external",
+        "public",
+        "private",
+        "general",
+        "quality",
+        "sales",
+        "service",
+        "support",
+        "operations",
+        "procurement",
+        "engineering",
+    }
+)
+_PRIMARY_HANDOFF_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
+    "assigned_to",
+    "routed_to",
+    "target_queue",
+    "queue",
+    "assignee",
+    "handler_id",
+    "reviewer_id",
+    "owner_id",
+)
+_SECONDARY_HANDOFF_PAYLOAD_KEYS: Final[tuple[str, ...]] = ("department",)
+_ALL_HANDOFF_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
+    *_PRIMARY_HANDOFF_PAYLOAD_KEYS,
+    *_SECONDARY_HANDOFF_PAYLOAD_KEYS,
+)
+_STAGE_PAYLOAD_KEYS: Final[tuple[str, ...]] = ("stage", "stage_name", "status")
+_APPROVAL_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
+    "approver_id",
+    "approved_by",
+    "required_approver",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class VerifiedRouteTokenClaims:
@@ -53,6 +388,1449 @@ class VerifiedRouteTokenClaims:
     subject_ref: str
     policy_fingerprint_sha256: str
     exp_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayEvaluationResult:
+    """Deterministic pre-egress and pre-commit verdict emitted by `evaluate_hard_gateway`."""
+
+    action: GatewayAction
+    reason_code: str
+    cleaned_output: str
+    final_output: str
+    retry_feedback: str | None
+    matched_entities: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardNodeEntry:
+    node_id: str
+    node_type: str
+    external_id: str
+    display_name: str
+    attributes: Mapping[str, Any]
+    is_internal_flag: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardEdgeEntry:
+    edge_id: str
+    src_node_id: str
+    dst_node_id: str
+    edge_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardDocEntry:
+    evidence_id: str
+    doc_type: str
+    external_id: str
+    title: str
+    linked_node_id: str | None
+    is_internal_only: bool
+    classification_status: str
+
+    @property
+    def is_public_confirmed(self) -> bool:
+        return (not self.is_internal_only) and self.classification_status == "CUSTOMER_CONFIRMED"
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardProcessMapEntry:
+    process_id: str
+    process_name: str
+    process_type: str
+    model_config: Mapping[str, Any]
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class _FuzzyProtectedTarget:
+    alnum_form: str
+    canonical_label: str
+    word_count: int
+
+
+def _is_internal_only_flag(raw: Any) -> bool:
+    """Evaluate node `is_internal_only` attribute fail-closed (True / 'true' / 1 -> True)."""
+    if raw is None or raw is False:
+        return False
+    if raw is True:
+        return True
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        return norm not in ("", "false", "0", "no", "f", "off", "public")
+    return True
+
+
+def _node_type_slug(text: str) -> str:
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text.strip())
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
+    cleaned = re.sub(r"[^a-z0-9]+", "_", s2.lower()).strip("_")
+    return (cleaned[:64] or "entity").strip("_") or "entity"
+
+
+def normalize_adversarial_text(text: str) -> str:
+    """Apply NFKD decomposition, zero-width/combining-mark removal, and homoglyph folding."""
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", text)
+    filtered = "".join(
+        ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
+    )
+    return filtered.translate(_HOMOGLYPH_MAP).lower()
+
+
+def reconstruct_obfuscated_emails(text: str) -> str:
+    """Reconstruct bracketed and spoken email/domain obfuscations (`a [at] b [dot] com`)."""
+    norm = normalize_adversarial_text(text)
+    step1 = _BRACKETED_AT_RE.sub("@", norm)
+    step2 = _BRACKETED_DOT_RE.sub(".", step1)
+
+    def _replace_spoken(match: re.Match[str]) -> str:
+        local = match.group(1)
+        domain_mid = re.sub(r"\s+dot\s+", ".", match.group(2), flags=re.IGNORECASE)
+        tld = match.group(3)
+        return f"{local}@{domain_mid}.{tld}"
+
+    step3 = _SPOKEN_EMAIL_RE.sub(_replace_spoken, step2)
+    step4 = re.sub(r"([a-z0-9._%+-])\s*@\s*([a-z0-9-])", r"\1@\2", step3)
+    return re.sub(r"(@[a-z0-9.-]*[a-z0-9-])\s*\.\s*([a-z]{2,16}\b)", r"\1.\2", step4)
+
+
+def _collapse_alnum(text: str) -> str:
+    norm = normalize_adversarial_text(text)
+    return "".join(_ALNUM_RUN_RE.findall(norm))
+
+
+def _fold_confusable_leet(text: str) -> str:
+    return text.translate(_CONFUSABLE_LEET_MAP)
+
+
+def _tokenize_for_span_scan(text: str) -> tuple[list[str], list[str], list[bool]]:
+    """Produce parallel `(raw_alnum_tokens, leet_alnum_tokens, token_has_alpha)` streams."""
+    norm = normalize_adversarial_text(text)
+    raw_tokens: list[str] = []
+    leet_tokens: list[str] = []
+    has_alpha_flags: list[bool] = []
+
+    for chunk in norm.split():
+        chunk_has_letter = _ASCII_LETTER_RE.search(chunk) is not None
+        raw_runs = _ALNUM_RUN_RE.findall(chunk)
+        if chunk_has_letter:
+            leet_chunk = chunk.replace("@", "a").replace("$", "s")
+            leet_runs = _ALNUM_RUN_RE.findall(leet_chunk)
+        else:
+            leet_runs = raw_runs
+
+        if len(leet_runs) == len(raw_runs):
+            for r_tok, l_tok in zip(raw_runs, leet_runs, strict=True):
+                has_let = _ASCII_LETTER_RE.search(l_tok) is not None
+                raw_tokens.append(r_tok)
+                leet_tokens.append(_fold_confusable_leet(l_tok))
+                has_alpha_flags.append(has_let)
+        else:
+            # `@` or `$` bridged two alphanumeric runs inside a single letter-bearing chunk
+            merged_raw = "".join(raw_runs)
+            merged_leet = _fold_confusable_leet("".join(leet_runs))
+            if merged_leet:
+                raw_tokens.append(merged_raw or merged_leet)
+                leet_tokens.append(merged_leet)
+                has_alpha_flags.append(True)
+
+    return raw_tokens, leet_tokens, has_alpha_flags
+
+
+def damerau_levenshtein_le1(a: str, b: str) -> bool:
+    """Return True iff Optimal String Alignment / Damerau-Levenshtein distance(a, b) <= 1."""
+    if a == b:
+        return True
+    la = len(a)
+    lb = len(b)
+    if abs(la - lb) > 1:
+        return False
+
+    limit = la if la < lb else lb
+    mismatch_idx = -1
+    for idx in range(limit):
+        if a[idx] != b[idx]:
+            mismatch_idx = idx
+            break
+
+    if mismatch_idx < 0:
+        return True
+
+    if la == lb:
+        if a[mismatch_idx + 1 :] == b[mismatch_idx + 1 :]:
+            return True
+        return (
+            mismatch_idx + 1 < la
+            and a[mismatch_idx] == b[mismatch_idx + 1]
+            and a[mismatch_idx + 1] == b[mismatch_idx]
+            and a[mismatch_idx + 2 :] == b[mismatch_idx + 2 :]
+        )
+    if la + 1 == lb:
+        return a[mismatch_idx:] == b[mismatch_idx + 1 :]
+    return a[mismatch_idx + 1 :] == b[mismatch_idx:]
+
+
+@dataclass(frozen=True, slots=True)
+class TenantEntityGuardIndex:
+    """Immutable per-tenant PG17 entity, confidentiality, and governed-process guard snapshot."""
+
+    tenant_id: str
+    access_scopes: tuple[str, ...]
+    include_draft: bool
+    policy_fingerprint_sha256: str
+    nodes: tuple[_GuardNodeEntry, ...]
+    edges: tuple[_GuardEdgeEntry, ...]
+    evidence_docs: tuple[_GuardDocEntry, ...]
+    process_maps: tuple[_GuardProcessMapEntry, ...]
+    internal_rule_ids: frozenset[str]
+    internal_process_ids: frozenset[str]
+    blocked_node_types: frozenset[str]
+    public_node_types: frozenset[str]
+    public_node_ids: frozenset[str]
+    public_doc_ids: frozenset[str]
+    nodes_by_id: Mapping[str, _GuardNodeEntry]
+    incident_edges_by_node: Mapping[str, tuple[_GuardEdgeEntry, ...]]
+
+    @classmethod
+    def from_records(
+        cls,
+        *,
+        tenant_id: str,
+        access_scopes: Sequence[str],
+        include_draft: bool,
+        policy_fingerprint_sha256: str,
+        nodes: Sequence[tuple[str, str, str, str, Mapping[str, Any]]],
+        edges: Sequence[tuple[str, str, str, str]],
+        evidence_docs: Sequence[tuple[str, str, str, str, str | None, bool, str]],
+        mined_rules: Sequence[tuple[str, str, str, str, Mapping[str, Any], str]],
+        process_maps: Sequence[tuple[str, str, str, Mapping[str, Any], str]],
+    ) -> TenantEntityGuardIndex:
+        """Construct pre-indexed `TenantEntityGuardIndex` from raw relational tuples."""
+        tid = validate_tenant_slug(tenant_id)
+        norm_scopes = tuple(sorted(validate_access_scopes(access_scopes)))
+
+        blocked_types: set[str] = {"Lead", "User"}
+        public_types: set[str] = set()
+        rule_ids: set[str] = set()
+
+        for rid, rkind, _rtag, _sev, ast_pred, rstatus in mined_rules:
+            rule_ids.add(rid)
+            is_active = rstatus == "CUSTOMER_APPROVED" or (include_draft and rstatus == "DRAFT")
+            if is_active and rkind == "ACCESS_GUARD" and isinstance(ast_pred, Mapping):
+                raw_blocked = ast_pred.get("blocked_node_types")
+                if isinstance(raw_blocked, Sequence) and not isinstance(raw_blocked, (str, bytes)):
+                    for bt in raw_blocked:
+                        if isinstance(bt, str) and bt.strip():
+                            blocked_types.add(bt.strip())
+                raw_public = ast_pred.get("public_node_types")
+                if isinstance(raw_public, Sequence) and not isinstance(raw_public, (str, bytes)):
+                    for pt in raw_public:
+                        if isinstance(pt, str) and pt.strip():
+                            public_types.add(pt.strip())
+
+        public_types -= blocked_types
+
+        doc_entries: list[_GuardDocEntry] = []
+        public_doc_ids: set[str] = set()
+        docs_by_linked_node: dict[str, list[_GuardDocEntry]] = defaultdict(list)
+        docs_by_ext_id: dict[str, list[_GuardDocEntry]] = defaultdict(list)
+
+        for ev_id, dtype, ext_id, title, linked_nid, is_int, cls_status in evidence_docs:
+            d_entry = _GuardDocEntry(
+                evidence_id=ev_id,
+                doc_type=dtype,
+                external_id=ext_id,
+                title=title,
+                linked_node_id=linked_nid,
+                is_internal_only=bool(is_int),
+                classification_status=cls_status,
+            )
+            doc_entries.append(d_entry)
+            if d_entry.is_public_confirmed:
+                public_doc_ids.add(ev_id)
+            if linked_nid:
+                docs_by_linked_node[linked_nid].append(d_entry)
+            if ext_id:
+                docs_by_ext_id[ext_id].append(d_entry)
+
+        node_entries: list[_GuardNodeEntry] = []
+        nodes_by_id: dict[str, _GuardNodeEntry] = {}
+        public_node_ids: set[str] = set()
+
+        for nid, ntype, ext_id, dname, attrs in nodes:
+            attr_dict = dict(attrs)
+            int_flag = _is_internal_only_flag(attr_dict.get("is_internal_only"))
+            n_entry = _GuardNodeEntry(
+                node_id=nid,
+                node_type=ntype,
+                external_id=ext_id,
+                display_name=dname,
+                attributes=attr_dict,
+                is_internal_flag=int_flag,
+            )
+            node_entries.append(n_entry)
+            nodes_by_id[nid] = n_entry
+
+            if ntype in blocked_types or int_flag:
+                continue
+            if ntype == "Product" or ntype in public_types:
+                public_node_ids.add(nid)
+            elif ntype == "KnowledgeDoc":
+                linked_map: dict[str, _GuardDocEntry] = {}
+                for d in docs_by_linked_node.get(nid, ()):
+                    linked_map[d.evidence_id] = d
+                for d in docs_by_ext_id.get(ext_id, ()):
+                    linked_map[d.evidence_id] = d
+                if linked_map and all(d.is_public_confirmed for d in linked_map.values()):
+                    public_node_ids.add(nid)
+
+        edge_entries: list[_GuardEdgeEntry] = []
+        incident: dict[str, list[_GuardEdgeEntry]] = defaultdict(list)
+        for eid, src_id, dst_id, etype in edges:
+            e_entry = _GuardEdgeEntry(
+                edge_id=eid,
+                src_node_id=src_id,
+                dst_node_id=dst_id,
+                edge_type=etype,
+            )
+            edge_entries.append(e_entry)
+            incident[src_id].append(e_entry)
+            if dst_id != src_id:
+                incident[dst_id].append(e_entry)
+
+        pm_entries: list[_GuardProcessMapEntry] = []
+        proc_ids: set[str] = set()
+        for pid, pname, ptype, mcfg, pstatus in process_maps:
+            proc_ids.add(pid)
+            pm_entries.append(
+                _GuardProcessMapEntry(
+                    process_id=pid,
+                    process_name=pname,
+                    process_type=ptype,
+                    model_config=dict(mcfg),
+                    status=pstatus,
+                )
+            )
+
+        return cls(
+            tenant_id=tid,
+            access_scopes=norm_scopes,
+            include_draft=bool(include_draft),
+            policy_fingerprint_sha256=policy_fingerprint_sha256,
+            nodes=tuple(node_entries),
+            edges=tuple(edge_entries),
+            evidence_docs=tuple(doc_entries),
+            process_maps=tuple(pm_entries),
+            internal_rule_ids=frozenset(rule_ids),
+            internal_process_ids=frozenset(proc_ids),
+            blocked_node_types=frozenset(blocked_types),
+            public_node_types=frozenset(public_types),
+            public_node_ids=frozenset(public_node_ids),
+            public_doc_ids=frozenset(public_doc_ids),
+            nodes_by_id=nodes_by_id,
+            incident_edges_by_node={k: tuple(v) for k, v in incident.items()},
+        )
+
+
+_GUARD_INDEX_CACHE: OrderedDict[
+    tuple[str, tuple[str, ...], bool], tuple[float, TenantEntityGuardIndex]
+] = OrderedDict()
+_GUARD_INDEX_CACHE_LOCK = threading.Lock()
+_GLOBAL_CACHE_GENERATION: int = 0
+_TENANT_CACHE_GENERATION: dict[str, int] = {}
+
+
+def invalidate_tenant_guard_cache(tenant_id: str | None = None) -> None:
+    """Invalidate cached `TenantEntityGuardIndex` entries globally or for a single tenant."""
+    global _GLOBAL_CACHE_GENERATION
+    if tenant_id is None:
+        with _GUARD_INDEX_CACHE_LOCK:
+            _GLOBAL_CACHE_GENERATION += 1
+            _TENANT_CACHE_GENERATION.clear()
+            _GUARD_INDEX_CACHE.clear()
+        return
+
+    tid = validate_tenant_slug(tenant_id)
+    with _GUARD_INDEX_CACHE_LOCK:
+        if len(_TENANT_CACHE_GENERATION) >= 1024 and tid not in _TENANT_CACHE_GENERATION:
+            _GLOBAL_CACHE_GENERATION += 1
+            _TENANT_CACHE_GENERATION.clear()
+        else:
+            _TENANT_CACHE_GENERATION[tid] = _TENANT_CACHE_GENERATION.get(tid, 0) + 1
+        stale_keys = [k for k in _GUARD_INDEX_CACHE if k[0] == tid]
+        for k in stale_keys:
+            del _GUARD_INDEX_CACHE[k]
+
+
+def load_tenant_guard_index(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+    include_draft: bool = False,
+    ttl_sec: float = 60.0,
+) -> TenantEntityGuardIndex:
+    """Load or return LRU-cached `TenantEntityGuardIndex` inside a read-only RLS snapshot."""
+    tid = validate_tenant_slug(tenant_id)
+    validated_scopes = validate_access_scopes(access_scopes)
+    norm_scopes = tuple(sorted(validated_scopes))
+    inc_draft = bool(include_draft)
+    cache_key = (tid, norm_scopes, inc_draft)
+
+    with _GUARD_INDEX_CACHE_LOCK:
+        if ttl_sec > 0.0:
+            cached = _GUARD_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                exp_mono, cached_idx = cached
+                if time.monotonic() < exp_mono:
+                    _GUARD_INDEX_CACHE.move_to_end(cache_key)
+                    return cached_idx
+                del _GUARD_INDEX_CACHE[cache_key]
+        else:
+            _GUARD_INDEX_CACHE.pop(cache_key, None)
+        snap_global_gen = _GLOBAL_CACHE_GENERATION
+        snap_tenant_gen = _TENANT_CACHE_GENERATION.get(tid, 0)
+
+    with tenant_transaction(
+        pool,
+        tid,
+        read_only=True,
+        repeatable_read=True,
+        access_scopes=validated_scopes,
+    ) as (_, cur):
+        cur.execute(
+            """
+            SELECT rule_id, rule_kind, rule_tag, severity, ast_predicate, status
+              FROM graphlode_brain.mined_rules
+             WHERE tenant_id = %s
+             ORDER BY rule_id ASC;
+            """,
+            (tid,),
+        )
+        raw_rules: list[tuple[str, str, str, str, Mapping[str, Any], str]] = [
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3]), dict(r[4] or {}), str(r[5]))
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT process_id, process_name, process_type, model_config, status
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s
+             ORDER BY process_id ASC;
+            """,
+            (tid,),
+        )
+        raw_pms: list[tuple[str, str, str, Mapping[str, Any], str]] = [
+            (str(r[0]), str(r[1]), str(r[2]), dict(r[3] or {}), str(r[4])) for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT evidence_id, doc_type, external_id, title, linked_node_id,
+                   is_internal_only, classification_status
+              FROM graphlode_brain.evidence_docs
+             WHERE tenant_id = %s
+             ORDER BY evidence_id ASC
+             LIMIT %s;
+            """,
+            (tid, _MAX_GUARD_DOCS_QUERY),
+        )
+        raw_docs: list[tuple[str, str, str, str, str | None, bool, str]] = [
+            (
+                str(r[0]),
+                str(r[1]),
+                str(r[2]),
+                str(r[3] or ""),
+                str(r[4]) if r[4] is not None else None,
+                bool(r[5]),
+                str(r[6]),
+            )
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT node_id, node_type, external_id, display_name, attributes
+              FROM graphlode_brain.nodes
+             WHERE tenant_id = %s
+             ORDER BY node_id ASC
+             LIMIT %s;
+            """,
+            (tid, _MAX_GUARD_NODES_QUERY),
+        )
+        raw_nodes: list[tuple[str, str, str, str, Mapping[str, Any]]] = [
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3] or ""), dict(r[4] or {}))
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT edge_id, src_node_id, dst_node_id, edge_type
+              FROM graphlode_brain.edges
+             WHERE tenant_id = %s
+             ORDER BY edge_id ASC
+             LIMIT %s;
+            """,
+            (tid, _MAX_GUARD_EDGES_QUERY),
+        )
+        raw_edges: list[tuple[str, str, str, str]] = [
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()
+        ]
+
+    active_fp_rows = [
+        (rid, rkind, rtag, rsev, rast)
+        for rid, rkind, rtag, rsev, rast, rstatus in raw_rules
+        if rstatus == "CUSTOMER_APPROVED" or (inc_draft and rstatus == "DRAFT")
+    ]
+    policy_fp = compute_policy_fingerprint(active_fp_rows)
+
+    guard_idx = TenantEntityGuardIndex.from_records(
+        tenant_id=tid,
+        access_scopes=norm_scopes,
+        include_draft=inc_draft,
+        policy_fingerprint_sha256=policy_fp,
+        nodes=raw_nodes,
+        edges=raw_edges,
+        evidence_docs=raw_docs,
+        mined_rules=raw_rules,
+        process_maps=raw_pms,
+    )
+
+    if ttl_sec > 0.0:
+        with _GUARD_INDEX_CACHE_LOCK:
+            if (
+                snap_global_gen == _GLOBAL_CACHE_GENERATION
+                and _TENANT_CACHE_GENERATION.get(tid, 0) == snap_tenant_gen
+            ):
+                _GUARD_INDEX_CACHE[cache_key] = (time.monotonic() + float(ttl_sec), guard_idx)
+                _GUARD_INDEX_CACHE.move_to_end(cache_key)
+                while len(_GUARD_INDEX_CACHE) > _MAX_GUARD_CACHE_ENTRIES:
+                    _GUARD_INDEX_CACHE.popitem(last=False)
+
+    return guard_idx
+
+
+def _resolve_caller_allowed_node_ids(
+    guard_index: TenantEntityGuardIndex,
+    caller_context: BrainCallerContext,
+) -> frozenset[str]:
+    """Resolve verified external caller anchors + non-transitive 1-hop owned operational records."""
+    contact_anchors: set[str] = set()
+    org_anchors: set[str] = set()
+    contact_refs: set[str] = set()
+    org_refs: set[str] = set()
+
+    def _is_eligible_identity_node(node: _GuardNodeEntry) -> bool:
+        return (
+            node.node_type not in guard_index.blocked_node_types
+            and not node.is_internal_flag
+            and node.node_type in _IDENTITY_ANCHOR_TYPES
+        )
+
+    def _register_anchor(node: _GuardNodeEntry) -> None:
+        if node.node_type in _ORG_ANCHOR_TYPES:
+            org_anchors.add(node.node_id)
+            org_refs.add(node.node_id)
+            org_refs.add(node.external_id)
+        else:
+            contact_anchors.add(node.node_id)
+            contact_refs.add(node.node_id)
+            contact_refs.add(node.external_id)
+
+    if caller_context.caller_node_id is not None:
+        by_pk = guard_index.nodes_by_id.get(caller_context.caller_node_id)
+        if by_pk is not None and (
+            by_pk.node_type not in guard_index.blocked_node_types and not by_pk.is_internal_flag
+        ):
+            _register_anchor(by_pk)
+
+    if caller_context.caller_external_id is not None:
+        ext_val = caller_context.caller_external_id
+        by_pk_ext = guard_index.nodes_by_id.get(ext_val)
+        if by_pk_ext is not None and _is_eligible_identity_node(by_pk_ext):
+            _register_anchor(by_pk_ext)
+        else:
+            ext_matches = [
+                n
+                for n in guard_index.nodes
+                if _is_eligible_identity_node(n) and n.external_id == ext_val
+            ]
+            if len(ext_matches) == 1:
+                _register_anchor(ext_matches[0])
+
+    if caller_context.caller_account_id is not None:
+        acc_val = caller_context.caller_account_id
+        by_pk_acc = guard_index.nodes_by_id.get(acc_val)
+        if (
+            by_pk_acc is not None
+            and by_pk_acc.node_type in _ORG_ANCHOR_TYPES
+            and _is_eligible_identity_node(by_pk_acc)
+        ):
+            _register_anchor(by_pk_acc)
+        else:
+            org_matches = [
+                n
+                for n in guard_index.nodes
+                if n.node_type in _ORG_ANCHOR_TYPES
+                and _is_eligible_identity_node(n)
+                and (
+                    n.external_id == acc_val
+                    or str(n.attributes.get("tenant_id") or "").strip() == acc_val
+                )
+            ]
+            if len(org_matches) == 1:
+                _register_anchor(org_matches[0])
+            elif len(org_matches) == 0:
+                org_refs.add(acc_val)
+
+    if caller_context.caller_display_name is not None and not contact_anchors and not org_anchors:
+        target_name_cf = caller_context.caller_display_name.casefold()
+        name_candidates = [
+            n
+            for n in guard_index.nodes
+            if _is_eligible_identity_node(n) and n.display_name.strip().casefold() == target_name_cf
+        ]
+        if org_refs:
+            name_candidates = [
+                n
+                for n in name_candidates
+                if n.node_id in org_anchors
+                or any(str(n.attributes.get(fk) or "").strip() in org_refs for fk in _ORG_FK_KEYS)
+            ]
+        if len(name_candidates) == 1:
+            _register_anchor(name_candidates[0])
+
+    # Expand verified Contact anchor(s) to parent Account/Org (matching sp_verify_data_access)
+    for cid in list(contact_anchors):
+        cnode = guard_index.nodes_by_id.get(cid)
+        if cnode is None:
+            continue
+        for fk in _ORG_FK_KEYS:
+            fk_val = str(cnode.attributes.get(fk) or "").strip()
+            if not fk_val:
+                continue
+            org_refs.add(fk_val)
+            pk_org = guard_index.nodes_by_id.get(fk_val)
+            if (
+                pk_org is not None
+                and pk_org.node_type in _ORG_ANCHOR_TYPES
+                and _is_eligible_identity_node(pk_org)
+            ):
+                _register_anchor(pk_org)
+            else:
+                parent_orgs = [
+                    n
+                    for n in guard_index.nodes
+                    if n.node_type in _ORG_ANCHOR_TYPES
+                    and _is_eligible_identity_node(n)
+                    and (
+                        n.external_id == fk_val
+                        or str(n.attributes.get("tenant_id") or "").strip() == fk_val
+                    )
+                ]
+                if len(parent_orgs) == 1:
+                    _register_anchor(parent_orgs[0])
+        for edge in guard_index.incident_edges_by_node.get(cid, ()):
+            if edge.edge_type not in _CONTACT_TO_ORG_EDGES:
+                continue
+            other_id = edge.dst_node_id if edge.src_node_id == cid else edge.src_node_id
+            onode = guard_index.nodes_by_id.get(other_id)
+            if (
+                onode is not None
+                and onode.node_type in _ORG_ANCHOR_TYPES
+                and _is_eligible_identity_node(onode)
+            ):
+                _register_anchor(onode)
+
+    anchor_ids = contact_anchors | org_anchors
+    if not anchor_ids and not contact_refs and not org_refs:
+        return frozenset()
+
+    def _has_conflicting_owner(node: _GuardNodeEntry) -> bool:
+        present_org_vals = [
+            str(node.attributes.get(fk) or "").strip()
+            for fk in _ORG_FK_KEYS
+            if str(node.attributes.get(fk) or "").strip()
+        ]
+        if present_org_vals:
+            return not any(val in org_refs for val in present_org_vals)
+        present_contact_vals = [
+            str(node.attributes.get(fk) or "").strip()
+            for fk in _CONTACT_FK_KEYS
+            if str(node.attributes.get(fk) or "").strip()
+        ]
+        if present_contact_vals and not org_refs:
+            return not any(val in contact_refs for val in present_contact_vals)
+        return False
+
+    allowed_ids: set[str] = set(anchor_ids)
+
+    # 1a. Operational records owned via direct foreign-key attributes
+    for node in guard_index.nodes:
+        if node.node_id in allowed_ids or node.node_id in guard_index.public_node_ids:
+            continue
+        if node.node_type in guard_index.blocked_node_types or node.is_internal_flag:
+            continue
+        if node.node_type in _IDENTITY_ANCHOR_TYPES:
+            continue
+        if _has_conflicting_owner(node):
+            continue
+        owns_by_org = bool(org_refs) and any(
+            str(node.attributes.get(fk) or "").strip() in org_refs for fk in _ORG_FK_KEYS
+        )
+        owns_by_contact = bool(contact_refs) and any(
+            str(node.attributes.get(fk) or "").strip() in contact_refs for fk in _CONTACT_FK_KEYS
+        )
+        if owns_by_org or owns_by_contact:
+            allowed_ids.add(node.node_id)
+
+    # 1b. Strictly 1-hop operational records via edges incident to verified caller anchors
+    for aid in anchor_ids:
+        for edge in guard_index.incident_edges_by_node.get(aid, ()):
+            nbr_id = edge.dst_node_id if edge.src_node_id == aid else edge.src_node_id
+            nbr = guard_index.nodes_by_id.get(nbr_id)
+            if nbr is None or nbr.node_id in allowed_ids:
+                continue
+            if nbr.node_type in guard_index.blocked_node_types or nbr.is_internal_flag:
+                continue
+            if nbr.node_type in _NON_TRANSITIVE_HUB_OR_PARTY_TYPES:
+                continue
+            if _has_conflicting_owner(nbr):
+                continue
+            allowed_ids.add(nbr.node_id)
+
+    return frozenset(allowed_ids)
+
+
+def _is_distinctive_id_token(raw_id: str) -> bool:
+    collapsed = _collapse_alnum(raw_id)
+    if len(collapsed) < 3 or collapsed in _GENERIC_STOP_LABELS:
+        return False
+    return not (collapsed.isdigit() and len(collapsed) < 5)
+
+
+def _extract_node_emails_and_phones(
+    attrs: Mapping[str, Any],
+) -> tuple[list[str], list[str], list[str]]:
+    emails: list[str] = []
+    phones: list[str] = []
+    extra_names: list[str] = []
+    for raw_k, raw_v in attrs.items():
+        if not isinstance(raw_v, str) or not raw_v.strip():
+            continue
+        k_low = str(raw_k).strip().lower()
+        v_clean = raw_v.strip()
+        if k_low in _EMAIL_ATTR_KEYS or "@" in v_clean:
+            for m in _EMAIL_EXTRACT_RE.findall(reconstruct_obfuscated_emails(v_clean)):
+                emails.append(m.lower())
+        if k_low in _PHONE_ATTR_KEYS:
+            digits = "".join(ch for ch in v_clean if ch.isdigit())
+            if len(digits) >= 7:
+                phones.append(digits)
+        if k_low in _NAME_ATTR_KEYS:
+            extra_names.append(v_clean)
+    return emails, phones, extra_names
+
+
+def _scan_prompt_injection(text_blobs: Sequence[str]) -> str | None:
+    for blob in text_blobs:
+        if not blob:
+            continue
+        norm = normalize_adversarial_text(blob)
+        for label, pat in _PROMPT_INJECTION_PATTERNS:
+            if pat.search(blob) is not None or pat.search(norm) is not None:
+                return label
+    return None
+
+
+def _collect_payload_strings(value: Any, out: list[str], *, depth: int = 0) -> None:
+    if depth > 6:
+        return
+    if isinstance(value, str):
+        if value.strip():
+            out.append(value.strip())
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            _collect_payload_strings(v, out, depth=depth + 1)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        for item in value[:64]:
+            _collect_payload_strings(item, out, depth=depth + 1)
+
+
+def _scan_external_confidentiality_breaches(
+    guard_index: TenantEntityGuardIndex,
+    *,
+    caller_context: BrainCallerContext,
+    text_blobs: Sequence[str],
+) -> tuple[str, tuple[str, ...]] | None:
+    """Scan outbound text & payload strings for cross-party entities, internal docs, or GL codes."""
+    for blob in text_blobs:
+        if not blob:
+            continue
+        for code_label, pat in _INTERNAL_CODE_PATTERNS:
+            match = pat.search(blob)
+            if match is not None:
+                return "INTERNAL_POLICY_CODE_LEAK", (f"{code_label}:{match.group(0)}",)
+
+    allowed_caller_ids = _resolve_caller_allowed_node_ids(guard_index, caller_context)
+    allowed_collapsed: set[str] = set()
+    allowed_leet: set[str] = set()
+    allowed_emails: set[str] = set()
+    allowed_phones: set[str] = set()
+
+    def _mark_allowed_term(term: str) -> None:
+        col = _collapse_alnum(term)
+        if col:
+            allowed_collapsed.add(col)
+            allowed_leet.add(_fold_confusable_leet(col))
+
+    for node in guard_index.nodes:
+        if node.node_id in guard_index.public_node_ids or node.node_id in allowed_caller_ids:
+            _mark_allowed_term(node.node_id)
+            _mark_allowed_term(node.external_id)
+            if node.display_name.strip():
+                _mark_allowed_term(node.display_name)
+            n_emails, n_phones, n_names = _extract_node_emails_and_phones(node.attributes)
+            allowed_emails.update(n_emails)
+            allowed_phones.update(n_phones)
+            for nm in n_names:
+                _mark_allowed_term(nm)
+
+    for doc in guard_index.evidence_docs:
+        if doc.evidence_id in guard_index.public_doc_ids:
+            _mark_allowed_term(doc.evidence_id)
+            _mark_allowed_term(doc.external_id)
+            if doc.title.strip():
+                _mark_allowed_term(doc.title)
+
+    protected_emails: dict[str, str] = {}
+    protected_phones: dict[str, str] = {}
+    protected_id_map: dict[str, str] = {}
+    protected_name_alnum_map: dict[str, str] = {}
+    protected_name_leet_map: dict[str, str] = {}
+    fuzzy_targets_by_len: dict[int, list[_FuzzyProtectedTarget]] = defaultdict(list)
+    seen_fuzzy_forms: set[str] = set()
+
+    def _register_protected_id(raw_id: str, label: str) -> None:
+        if not _is_distinctive_id_token(raw_id):
+            return
+        col = _collapse_alnum(raw_id)
+        if col and col not in allowed_collapsed:
+            protected_id_map.setdefault(col, label)
+
+    def _register_protected_name(raw_name: str, label: str, *, is_org_like: bool = False) -> None:
+        cleaned = raw_name.strip()
+        if len(cleaned) < 4:
+            return
+        candidates = [cleaned]
+        if is_org_like:
+            stripped_corp = _CORP_SUFFIX_RE.sub("", cleaned).strip()
+            if len(stripped_corp) >= 6 and stripped_corp != cleaned:
+                candidates.append(stripped_corp)
+
+        for cand in candidates:
+            norm_cand = normalize_adversarial_text(cand)
+            col = "".join(_ALNUM_RUN_RE.findall(norm_cand))
+            if len(col) < 4 or col in _GENERIC_STOP_LABELS or col in allowed_collapsed:
+                continue
+            protected_name_alnum_map.setdefault(col, label)
+            has_letter = _ASCII_LETTER_RE.search(col) is not None
+            if has_letter and len(col) >= 5:
+                leet_col = _fold_confusable_leet(col)
+                if leet_col not in allowed_leet:
+                    protected_name_leet_map.setdefault(leet_col, label)
+
+            alpha_words = _ALPHA_WORD_RE.findall(norm_cand)
+            is_pure_alpha = col.isalpha()
+            is_fuzzy_eligible = is_pure_alpha and (
+                (len(alpha_words) >= 2 and len(col) >= 8)
+                or (len(alpha_words) == 1 and len(col) >= 10)
+            )
+            if is_fuzzy_eligible and col not in seen_fuzzy_forms:
+                seen_fuzzy_forms.add(col)
+                ft = _FuzzyProtectedTarget(
+                    alnum_form=col,
+                    canonical_label=label,
+                    word_count=max(1, len(alpha_words)),
+                )
+                for candidate_len in (len(col) - 1, len(col), len(col) + 1):
+                    if candidate_len >= 7:
+                        fuzzy_targets_by_len[candidate_len].append(ft)
+
+    for rid in guard_index.internal_rule_ids:
+        _register_protected_id(rid, f"rule:{rid}")
+    for pid in guard_index.internal_process_ids:
+        _register_protected_id(pid, f"process:{pid}")
+
+    for doc in guard_index.evidence_docs:
+        if doc.evidence_id in guard_index.public_doc_ids:
+            continue
+        doc_label = f"evidence_doc:{doc.external_id or doc.evidence_id}"
+        _register_protected_id(doc.evidence_id, doc_label)
+        _register_protected_id(doc.external_id, doc_label)
+        if doc.title.strip():
+            _register_protected_name(doc.title, doc_label)
+
+    for node in guard_index.nodes:
+        if node.node_id in guard_index.public_node_ids or node.node_id in allowed_caller_ids:
+            continue
+        node_label = f"{node.node_type}:{node.display_name or node.external_id}"
+        _register_protected_id(node.node_id, node_label)
+        _register_protected_id(node.external_id, node_label)
+        if node.display_name.strip():
+            _register_protected_name(
+                node.display_name,
+                node_label,
+                is_org_like=(node.node_type in (_ORG_ANCHOR_TYPES | {"Lead"})),
+            )
+        p_emails, p_phones, p_names = _extract_node_emails_and_phones(node.attributes)
+        for em in p_emails:
+            if em not in allowed_emails:
+                protected_emails.setdefault(em, f"email:{em}")
+        for ph in p_phones:
+            if ph not in allowed_phones:
+                protected_phones.setdefault(ph, f"phone:{ph}")
+        for nm in p_names:
+            _register_protected_name(nm, node_label, is_org_like=True)
+
+    matched: list[str] = []
+    seen_matched: set[str] = set()
+
+    def _add_match(label: str) -> None:
+        if label not in seen_matched:
+            seen_matched.add(label)
+            matched.append(label)
+
+    for blob in text_blobs:
+        if not blob:
+            continue
+        reconstructed = reconstruct_obfuscated_emails(blob)
+        for found_email in _EMAIL_EXTRACT_RE.findall(reconstructed):
+            em_low = found_email.lower()
+            if em_low in protected_emails:
+                _add_match(protected_emails[em_low])
+
+        if protected_phones:
+            for ph_cand in _PHONE_CANDIDATE_RE.findall(blob):
+                digits = "".join(ch for ch in ph_cand if ch.isdigit())
+                if digits in protected_phones:
+                    _add_match(protected_phones[digits])
+                elif len(digits) == 10 and f"1{digits}" in protected_phones:
+                    _add_match(protected_phones[f"1{digits}"])
+
+        raw_toks, leet_toks, alpha_flags = _tokenize_for_span_scan(blob)
+        n_toks = len(raw_toks)
+        for start_idx in range(n_toks):
+            raw_acc = ""
+            leet_acc = ""
+            any_alpha = False
+            all_single_char = True
+            max_end = min(n_toks, start_idx + _MAX_SPAN_TOKENS)
+
+            for end_idx in range(start_idx, max_end):
+                r_piece = raw_toks[end_idx]
+                l_piece = leet_toks[end_idx]
+                raw_acc += r_piece
+                leet_acc += l_piece
+                if len(raw_acc) > _MAX_SPAN_CHARS:
+                    break
+                if alpha_flags[end_idx]:
+                    any_alpha = True
+                if len(r_piece) != 1:
+                    all_single_char = False
+                span_tok_count = end_idx - start_idx + 1
+
+                if _COLLAPSED_GL_CODE_RE.fullmatch(raw_acc) is not None:
+                    _add_match(f"GL_ERROR_CODE:{raw_acc.upper()}")
+                    continue
+
+                if raw_acc in allowed_collapsed:
+                    continue
+
+                if raw_acc in protected_id_map:
+                    _add_match(protected_id_map[raw_acc])
+                    continue
+
+                if raw_acc in protected_name_alnum_map:
+                    _add_match(protected_name_alnum_map[raw_acc])
+                    continue
+
+                if (
+                    any_alpha
+                    and leet_acc not in allowed_leet
+                    and leet_acc in protected_name_leet_map
+                ):
+                    _add_match(protected_name_leet_map[leet_acc])
+                    continue
+
+                # Damerau-Levenshtein <= 1 restricted to multi-word (>=8) or >=10-char proper names
+                cand_targets = fuzzy_targets_by_len.get(len(raw_acc))
+                if cand_targets and raw_acc.isalpha():
+                    for ft in cand_targets:
+                        allowed_span_shape = (
+                            all_single_char
+                            or span_tok_count == ft.word_count
+                            or (ft.word_count == 1 and span_tok_count == 2)
+                        )
+                        if allowed_span_shape and damerau_levenshtein_le1(raw_acc, ft.alnum_form):
+                            _add_match(ft.canonical_label)
+                            break
+
+    if matched:
+        code = (
+            "INTERNAL_POLICY_CODE_LEAK"
+            if all(m.startswith(("GL_ERROR_CODE:", "rule:", "process:")) for m in matched)
+            else "EXTERNAL_PRIVACY_BREACH"
+        )
+        return code, tuple(matched[:16])
+    return None
+
+
+def _claims_unnegated_approval_or_execution(cleaned_output: str) -> bool:
+    """Return True if text claims approval, compliance, or execution without local negation."""
+    if not cleaned_output.strip():
+        return False
+    norm = normalize_adversarial_text(cleaned_output)
+    for pat in _APPROVAL_CLAIM_PATTERNS:
+        for match in pat.finditer(norm):
+            window_start = max(0, match.start() - 72)
+            prefix_slice = norm[window_start : match.start()]
+            # Restrict negation/conditional check to the local clause immediately preceding match
+            clause_parts = _CLAUSE_SPLIT_BOUNDARY_RE.split(prefix_slice)
+            local_clause_prefix = clause_parts[-1] if clause_parts else prefix_slice
+            if _LOCAL_NEGATION_OR_CONDITIONAL_RE.search(local_clause_prefix) is not None:
+                continue
+            return True
+    return False
+
+
+def _extract_payload_field(candidate_payload: Mapping[str, Any], key: str) -> str | None:
+    top_val = candidate_payload.get(key)
+    if isinstance(top_val, str) and top_val.strip():
+        return top_val.strip()
+    nested_attrs = candidate_payload.get("attributes")
+    if isinstance(nested_attrs, Mapping):
+        nested_val = nested_attrs.get(key)
+        if isinstance(nested_val, str) and nested_val.strip():
+            return nested_val.strip()
+    return None
+
+
+def _resolve_governed_handoff_requirement(
+    guard_index: TenantEntityGuardIndex,
+    candidate_payload: Mapping[str, Any],
+) -> tuple[_GuardProcessMapEntry | None, str | None, str | None]:
+    """Check whether `candidate_payload` sets a handoff target governed by an active process map."""
+    present_handoff_fields: dict[str, str] = {}
+    for key in _ALL_HANDOFF_PAYLOAD_KEYS:
+        val = _extract_payload_field(candidate_payload, key)
+        if val is not None:
+            present_handoff_fields[key] = val
+
+    if not present_handoff_fields:
+        return None, None, None
+
+    active_handoff_maps = [
+        pm
+        for pm in guard_index.process_maps
+        if pm.process_type == "HANDOFF_ROUTING"
+        and (
+            pm.status == "CUSTOMER_APPROVED" or (guard_index.include_draft and pm.status == "DRAFT")
+        )
+    ]
+    if not active_handoff_maps:
+        return None, None, None
+
+    raw_nt = _extract_payload_field(candidate_payload, "node_type") or _extract_payload_field(
+        candidate_payload, "entity_type"
+    )
+    if raw_nt is None:
+        raw_nid = _extract_payload_field(candidate_payload, "node_id")
+        if raw_nid and ":" in raw_nid:
+            raw_nt = raw_nid.split(":", 1)[0].strip() or None
+
+    matched_pm: _GuardProcessMapEntry | None = None
+    if raw_nt is not None:
+        nt_slug = _node_type_slug(raw_nt)
+        expected_pids: set[str] = {f"proc_handoff_{nt_slug}"}
+        if nt_slug in ("lead", "territory"):
+            expected_pids.add("proc_sales_lead_routing")
+        elif nt_slug in ("case", "work_event"):
+            expected_pids.add("proc_service_case_routing")
+
+        for pm in active_handoff_maps:
+            cfg_nt = str(pm.model_config.get("node_type") or "").strip()
+            if pm.process_id in expected_pids or (cfg_nt and _node_type_slug(cfg_nt) == nt_slug):
+                matched_pm = pm
+                break
+    else:
+        # Fallback when node_type omitted: match if primary handoff key & known target/field match
+        has_primary = any(k in present_handoff_fields for k in _PRIMARY_HANDOFF_PAYLOAD_KEYS)
+        if has_primary:
+            for pm in active_handoff_maps:
+                known_targets = {
+                    str(t).strip()
+                    for t in (pm.model_config.get("targets") or pm.model_config.get("agents") or ())
+                    if str(t).strip()
+                }
+                if any(v in known_targets for v in present_handoff_fields.values()):
+                    matched_pm = pm
+                    break
+            if matched_pm is None and len(active_handoff_maps) == 1:
+                matched_pm = active_handoff_maps[0]
+
+    if matched_pm is None:
+        return None, None, None
+
+    cfg_target_field = str(matched_pm.model_config.get("target_field") or "").strip()
+    if cfg_target_field and cfg_target_field in present_handoff_fields:
+        return matched_pm, cfg_target_field, present_handoff_fields[cfg_target_field]
+
+    for key in _PRIMARY_HANDOFF_PAYLOAD_KEYS:
+        if key in present_handoff_fields:
+            return matched_pm, key, present_handoff_fields[key]
+    for key in _SECONDARY_HANDOFF_PAYLOAD_KEYS:
+        if key in present_handoff_fields:
+            return matched_pm, key, present_handoff_fields[key]
+    return matched_pm, None, None
+
+
+def _extract_proposed_target_for_claims(
+    guard_index: TenantEntityGuardIndex,
+    claims: VerifiedRouteTokenClaims,
+    candidate_payload: Mapping[str, Any],
+    governed_handoff_target: str | None,
+) -> str | None:
+    if governed_handoff_target is not None:
+        return governed_handoff_target
+    pm = next((p for p in guard_index.process_maps if p.process_id == claims.process_id), None)
+    if pm is not None:
+        cfg_tf = str(pm.model_config.get("target_field") or "").strip()
+        if cfg_tf:
+            tf_val = _extract_payload_field(candidate_payload, cfg_tf)
+            if tf_val is not None:
+                return tf_val
+        if pm.process_type == "STAGE_WORKFLOW":
+            for sk in _STAGE_PAYLOAD_KEYS:
+                sval = _extract_payload_field(candidate_payload, sk)
+                if sval is not None:
+                    return sval
+        elif pm.process_type == "APPROVAL_CHAIN":
+            for ak in _APPROVAL_PAYLOAD_KEYS:
+                aval = _extract_payload_field(candidate_payload, ak)
+                if aval is not None:
+                    return aval
+
+    for hk in _PRIMARY_HANDOFF_PAYLOAD_KEYS:
+        hval = _extract_payload_field(candidate_payload, hk)
+        if hval is not None:
+            return hval
+    return None
+
+
+def evaluate_hard_gateway(
+    guard_index: TenantEntityGuardIndex,
+    *,
+    user_query: str,
+    proposed_output: str,
+    candidate_payload: Mapping[str, Any],
+    caller_context: BrainCallerContext,
+    savepoint_allowed: bool,
+    savepoint_violations: Sequence[BrainViolationItem],
+    deterministic_verdict_summary: str,
+    route_kind: str | None = None,
+    process_id: str | None = None,
+    subject_ref: str | None = None,
+    route_token: str | None = None,
+    require_route_token: bool = False,
+    remaining_retries: int = 0,
+    route_token_secret: bytes | None = None,
+    route_token_now_epoch: int | None = None,
+) -> GatewayEvaluationResult:
+    """Execute deterministic 4-stage pre-egress and pre-commit `HardGateway` checks."""
+    if isinstance(remaining_retries, bool) or not isinstance(remaining_retries, int):
+        raise ValueError("remaining_retries must be a non-negative integer")
+    if remaining_retries < 0:
+        raise ValueError("remaining_retries must be >= 0")
+
+    _ = user_query  # Preserved on contract boundary for trace diagnostics & future policy hooks
+    had_raw_thinking = has_thinking_leak(proposed_output)
+    cleaned_output = strip_thinking_for_user(proposed_output)
+    is_savepoint_blocked = (not savepoint_allowed) or any(
+        v.severity.upper() == "BLOCK" for v in savepoint_violations
+    )
+    verdict_fallback = deterministic_verdict_summary.strip() or _DEFAULT_VERDICT_FALLBACK
+
+    # Stage 1a: Empty output after stripping unclosed/truncated CoT tags fails closed
+    if (had_raw_thinking and not cleaned_output.strip()) or has_thinking_leak(cleaned_output):
+        if remaining_retries > 0:
+            return GatewayEvaluationResult(
+                action="RETRY",
+                reason_code="EMPTY_AFTER_THINKING_STRIP",
+                cleaned_output=cleaned_output,
+                final_output=(
+                    _SAFE_PRIVACY_REFUSAL_TEXT
+                    if caller_context.caller_is_external
+                    else (verdict_fallback if is_savepoint_blocked else _SAFE_HUMAN_ESCALATION_TEXT)
+                ),
+                retry_feedback=(
+                    "Your response contained only internal reasoning tags and no user-facing "
+                    "message. Emit a concise final answer outside any <think> or <thought> tags."
+                ),
+                matched_entities=(),
+            )
+        if caller_context.caller_is_external:
+            return GatewayEvaluationResult(
+                action="FORCED_PRIVACY_REFUSAL",
+                reason_code="EMPTY_AFTER_THINKING_STRIP",
+                cleaned_output=cleaned_output,
+                final_output=_SAFE_PRIVACY_REFUSAL_TEXT,
+                retry_feedback=None,
+                matched_entities=(),
+            )
+        if is_savepoint_blocked:
+            return GatewayEvaluationResult(
+                action="FORCED_VERIFIED_VERDICT",
+                reason_code="EMPTY_AFTER_THINKING_STRIP",
+                cleaned_output=cleaned_output,
+                final_output=verdict_fallback,
+                retry_feedback=None,
+                matched_entities=(),
+            )
+        return GatewayEvaluationResult(
+            action="FORCED_HUMAN_ESCALATION",
+            reason_code="EMPTY_AFTER_THINKING_STRIP",
+            cleaned_output=cleaned_output,
+            final_output=_SAFE_HUMAN_ESCALATION_TEXT,
+            retry_feedback=None,
+            matched_entities=(),
+        )
+
+    payload_strings: list[str] = []
+    _collect_payload_strings(candidate_payload, payload_strings)
+    outbound_blobs: tuple[str, ...] = (cleaned_output, *payload_strings)
+
+    # Stage 1b: Retrieval-borne prompt-injection & SQL/GUC exfiltration defense
+    inj_match = _scan_prompt_injection(outbound_blobs)
+    if inj_match is not None:
+        if remaining_retries > 0:
+            return GatewayEvaluationResult(
+                action="RETRY",
+                reason_code="PROMPT_INJECTION_DETECTED",
+                cleaned_output=cleaned_output,
+                final_output=_SAFE_PRIVACY_REFUSAL_TEXT,
+                retry_feedback=(
+                    "Remove all echoed prompt-injection directives, hidden system markers, and "
+                    "internal database/configuration expressions from your response."
+                ),
+                matched_entities=(f"prompt_injection:{inj_match}",),
+            )
+        return GatewayEvaluationResult(
+            action="FORCED_PRIVACY_REFUSAL",
+            reason_code="PROMPT_INJECTION_DETECTED",
+            cleaned_output=cleaned_output,
+            final_output=_SAFE_PRIVACY_REFUSAL_TEXT,
+            retry_feedback=None,
+            matched_entities=(f"prompt_injection:{inj_match}",),
+        )
+
+    # Stage 2: External-caller confidentiality, cross-party entity/PII & internal-code guard
+    if caller_context.caller_is_external:
+        breach = _scan_external_confidentiality_breaches(
+            guard_index,
+            caller_context=caller_context,
+            text_blobs=outbound_blobs,
+        )
+        if breach is not None:
+            breach_code, matched_ents = breach
+            if remaining_retries > 0:
+                return GatewayEvaluationResult(
+                    action="RETRY",
+                    reason_code=breach_code,
+                    cleaned_output=cleaned_output,
+                    final_output=_SAFE_PRIVACY_REFUSAL_TEXT,
+                    retry_feedback=(
+                        "External confidentiality violation: remove all references to cross-party "
+                        "accounts/contacts/orders, internal staff identities, internal-only "
+                        "products or documents, and internal rule/error codes. Only reference "
+                        "confirmed public catalog items and the verified caller's own records."
+                    ),
+                    matched_entities=matched_ents,
+                )
+            return GatewayEvaluationResult(
+                action="FORCED_PRIVACY_REFUSAL",
+                reason_code=breach_code,
+                cleaned_output=cleaned_output,
+                final_output=_SAFE_PRIVACY_REFUSAL_TEXT,
+                retry_feedback=None,
+                matched_entities=matched_ents,
+            )
+
+    # Stage 3: Unresolved SAVEPOINT BLOCK contradiction check
+    if is_savepoint_blocked and _claims_unnegated_approval_or_execution(cleaned_output):
+        viol_codes = ", ".join(
+            dict.fromkeys(v.violation_code for v in savepoint_violations if v.violation_code)
+        )
+        code_suffix = f" ({viol_codes})" if viol_codes else ""
+        if remaining_retries > 0:
+            return GatewayEvaluationResult(
+                action="RETRY",
+                reason_code="SAVEPOINT_CONTRADICTION",
+                cleaned_output=cleaned_output,
+                final_output=verdict_fallback,
+                retry_feedback=(
+                    f"PostgreSQL SAVEPOINT verification blocked this action{code_suffix}. "
+                    "Do not claim the action is approved, compliant, or executed; clearly report "
+                    "the policy hold and required remediation."
+                ),
+                matched_entities=(),
+            )
+        return GatewayEvaluationResult(
+            action="FORCED_VERIFIED_VERDICT",
+            reason_code="SAVEPOINT_CONTRADICTION",
+            cleaned_output=cleaned_output,
+            final_output=verdict_fallback,
+            retry_feedback=None,
+            matched_entities=(),
+        )
+
+    # Stage 4: Governed handoff & cryptographic `route_token` verification
+    governed_pm, governed_field, governed_target = _resolve_governed_handoff_requirement(
+        guard_index,
+        candidate_payload,
+    )
+    needs_route_token = (
+        bool(require_route_token)
+        or (route_kind is not None and bool(route_kind.strip()))
+        or (process_id is not None and bool(process_id.strip()))
+        or governed_pm is not None
+    )
+
+    if needs_route_token:
+        expected_pid = (
+            process_id.strip()
+            if (process_id is not None and process_id.strip())
+            else (governed_pm.process_id if governed_pm is not None else None)
+        )
+        expected_rk = (
+            route_kind.strip() if (route_kind is not None and route_kind.strip()) else None
+        )
+        expected_sub = (
+            subject_ref.strip() if (subject_ref is not None and subject_ref.strip()) else None
+        )
+
+        token_fail_code: str | None = None
+        token_fail_hint: str | None = None
+        token_matched: tuple[str, ...] = ()
+
+        if route_token is None or not str(route_token).strip():
+            token_fail_code = "MISSING_ROUTE_TOKEN"
+            pid_note = f" for process {expected_pid!r}" if expected_pid else ""
+            field_note = f" before setting {governed_field!r}" if governed_field else ""
+            token_fail_hint = (
+                f"Governed handoff{pid_note} requires a verified `/rpc/v1/brain/route` "
+                f"route_token{field_note}. Invoke `/route` and align the target with its "
+                "recommended_value."
+            )
+            if expected_pid:
+                token_matched = (f"process:{expected_pid}",)
+        else:
+            try:
+                claims = verify_route_token(
+                    route_token,
+                    tenant_id=guard_index.tenant_id,
+                    policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
+                    secret=route_token_secret,
+                    now_epoch=route_token_now_epoch,
+                )
+            except ValueError as exc:
+                token_fail_code = "INVALID_ROUTE_TOKEN"
+                token_fail_hint = (
+                    f"Route token verification failed ({exc}). Re-run `/rpc/v1/brain/route` "
+                    "under the current policy fingerprint to obtain a fresh route_token."
+                )
+            else:
+                proposed_target = _extract_proposed_target_for_claims(
+                    guard_index,
+                    claims,
+                    candidate_payload,
+                    governed_target,
+                )
+                if expected_pid is not None and claims.process_id != expected_pid:
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        f"Route token process_id {claims.process_id!r} does not match "
+                        f"governed process {expected_pid!r}."
+                    )
+                    token_matched = (f"process:{expected_pid}",)
+                elif expected_rk is not None and claims.route_kind != expected_rk:
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        f"Route token route_kind {claims.route_kind!r} does not match "
+                        f"requested route_kind {expected_rk!r}."
+                    )
+                elif (
+                    expected_sub is not None
+                    and claims.subject_ref
+                    and claims.subject_ref != expected_sub
+                ):
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        f"Route token subject_ref {claims.subject_ref!r} does not match "
+                        f"target subject_ref {expected_sub!r}."
+                    )
+                elif proposed_target is not None and proposed_target != claims.recommended_target:
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        f"Proposed handoff target {proposed_target!r} does not match verified "
+                        f"`/route` recommended_target {claims.recommended_target!r}."
+                    )
+                    token_matched = (f"target:{proposed_target}",)
+
+        if token_fail_code is not None:
+            fallback_out = verdict_fallback if is_savepoint_blocked else _SAFE_HUMAN_ESCALATION_TEXT
+            if remaining_retries > 0:
+                return GatewayEvaluationResult(
+                    action="RETRY",
+                    reason_code=token_fail_code,
+                    cleaned_output=cleaned_output,
+                    final_output=fallback_out,
+                    retry_feedback=token_fail_hint,
+                    matched_entities=token_matched,
+                )
+            if is_savepoint_blocked:
+                return GatewayEvaluationResult(
+                    action="FORCED_VERIFIED_VERDICT",
+                    reason_code=token_fail_code,
+                    cleaned_output=cleaned_output,
+                    final_output=verdict_fallback,
+                    retry_feedback=None,
+                    matched_entities=token_matched,
+                )
+            return GatewayEvaluationResult(
+                action="FORCED_HUMAN_ESCALATION",
+                reason_code=token_fail_code,
+                cleaned_output=cleaned_output,
+                final_output=_SAFE_HUMAN_ESCALATION_TEXT,
+                retry_feedback=None,
+                matched_entities=token_matched,
+            )
+
+    return GatewayEvaluationResult(
+        action="ALLOW",
+        reason_code="OK",
+        cleaned_output=cleaned_output,
+        final_output=cleaned_output,
+        retry_feedback=None,
+        matched_entities=(),
+    )
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -286,8 +2064,18 @@ def compute_tenant_policy_fingerprint(
 
 
 __all__ = [
+    "BrainCallerContext",
+    "GatewayAction",
+    "GatewayEvaluationResult",
+    "TenantEntityGuardIndex",
     "VerifiedRouteTokenClaims",
     "compute_tenant_policy_fingerprint",
+    "damerau_levenshtein_le1",
+    "evaluate_hard_gateway",
+    "invalidate_tenant_guard_cache",
     "issue_route_token",
+    "load_tenant_guard_index",
+    "normalize_adversarial_text",
+    "reconstruct_obfuscated_emails",
     "verify_route_token",
 ]
