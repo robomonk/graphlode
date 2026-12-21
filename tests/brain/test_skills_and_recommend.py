@@ -1496,3 +1496,281 @@ def test_skills_models_runtime_and_api_guard_branches(
         )
     finally:
         _deprovision(control_pool, tid)
+
+
+def test_review_round1_prose_handoff_multi_map_negation_lora_empty_api_and_retry_fallback(
+    api_client: _ApiHarness,
+    db_pool: ConnectionCheckoutPool,
+    control_pool: ConnectionCheckoutPool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression tests for Task 5 Round 1 review findings (Items 1..4)."""
+    import psycopg
+
+    import graphlode.brain.api as brain_api_mod
+    from graphlode.brain.models import BrainCallerContext
+
+    # Item 2: DomainSkillIn normalizes empty/whitespace lora_adapter_id to None (SQL NULL),
+    # while SkillDecisionRequest preserves "" as explicit clear-to-NULL sentinel.
+    empty_lora_skill = DomainSkillIn(
+        skill_id="skill_empty_lora_form",
+        skill_title="Empty LoRA Form Submission",
+        lora_adapter_id="",
+        operating_sop="1. Follow SOP.",
+        context_tool_playbook="1. Verify SAVEPOINT.",
+        common_pitfalls="1. Never skip checks.",
+        validator_checklist="1. Confirm 0 blocks.",
+    )
+    assert empty_lora_skill.lora_adapter_id is None
+    assert SkillDecisionRequest(decision="DRAFT", lora_adapter_id="").lora_adapter_id == ""
+
+    tid = _uid("mfg_rev1")
+    hdrs = {"X-Graphlode-Internal-Token": INTERNAL_TOKEN}
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            seed_tenant(cur, tenant_id=tid)
+            conn.commit()
+
+        _seed_regulated_manufacturing_company(db_pool, tid)
+        # Also seed Territory + User + Lead + Quote so proc_sales_lead_routing (territory_users)
+        # coexists alongside proc_handoff_quality_capa and proc_handoff_engineering_change_order!
+        lead_nodes = [
+            BrainNodeIn(
+                node_id="territory:T_ANZ",
+                node_type="Territory",
+                external_id="T_ANZ",
+                display_name="ANZ MedTech Territory",
+                attributes={"states": ["NSW", "VIC"]},
+                source_system="erp_mfg",
+            ),
+            BrainNodeIn(
+                node_id="user:U_TERR_REP",
+                node_type="User",
+                external_id="U_TERR_REP",
+                display_name=" Territory Rep",
+                attributes={},
+                source_system="erp_mfg",
+            ),
+            BrainNodeIn(
+                node_id="opportunity:OPP-R1",
+                node_type="Opportunity",
+                external_id="OPP-R1",
+                display_name="Deal R1",
+                attributes={
+                    "stage_name": "Discovery",
+                    "probability": 40.0,
+                    "owner_id": "U_TERR_REP",
+                },
+                source_system="erp_mfg",
+            ),
+            BrainNodeIn(
+                node_id="quote:Q-R1",
+                node_type="Quote",
+                external_id="Q-R1",
+                display_name="Quote R1",
+                attributes={"status": "Accepted", "opportunity_id": "OPP-R1"},
+                source_system="erp_mfg",
+            ),
+            *[
+                BrainNodeIn(
+                    node_id=f"lead:LD-R{i}",
+                    node_type="Lead",
+                    external_id=f"LD-R{i}",
+                    display_name=f"Lead R{i}",
+                    attributes={"status": "Open", "is_converted": False, "owner_id": "U_TERR_REP"},
+                    source_system="erp_mfg",
+                )
+                for i in range(1, 5)
+            ],
+        ]
+        lead_edges = [
+            BrainEdgeIn(
+                edge_id="e:terr_rep_anz",
+                src_node_id="user:U_TERR_REP",
+                dst_node_id="territory:T_ANZ",
+                edge_type="IN_TERRITORY",
+                source_system="erp_mfg",
+            )
+        ]
+        upsert_brain_bundle(
+            db_pool,
+            CanonicalBrainIngestionBundle(
+                tenant_id=tid,
+                source_system="erp_mfg",
+                nodes=lead_nodes,
+                edges=lead_edges,
+            ),
+        )
+        mine_and_backtest_company_brain(db_pool, tid, run_backtest=False)
+
+        for pm in list_process_maps(db_pool, tid):
+            record_process_decision(
+                db_pool,
+                tenant_id=tid,
+                process_id=pm.process_id,
+                actor="sdm:rev1",
+                decision="CUSTOMER_APPROVED",
+            )
+        for sk in list_domain_skills(db_pool, tid):
+            record_skill_decision(
+                db_pool,
+                tenant_id=tid,
+                skill_id=sk.skill_id,
+                actor="sdm:rev1",
+                decision="CUSTOMER_APPROVED",
+                lora_adapter_id="lora_rev1_worker" if not sk.is_external_safe else None,
+            )
+
+        # Upsert empty-string lora_adapter_id over HTTP /skills/upsert -> 200 & NULL in PG17
+        r_empty_lora = api_client.client.post(
+            "/rpc/v1/brain/skills/upsert",
+            headers=hdrs,
+            json={
+                "tenant_id": tid,
+                "actor": "op:form",
+                "skill": {
+                    **empty_lora_skill.model_dump(mode="json"),
+                    "lora_adapter_id": "",
+                },
+            },
+        )
+        assert r_empty_lora.status_code == 200, r_empty_lora.text
+        assert r_empty_lora.json()["skill"]["lora_adapter_id"] is None
+
+        # Item 1a: Multi-map tenant + proposed_payload={} (no node_type) + territory_users target
+        # using "Forwarded ... to U_TERR_REP" MUST stamp node_type="Lead" and block without token!
+        gw_terr = check_hard_gateway(
+            db_pool,
+            BrainGatewayCheckRequest(
+                tenant_id=tid,
+                query="Who should handle the NSW inbound inquiry?",
+                proposed_output="Forwarded inbound inquiry to U_TERR_REP for follow-up.",
+                candidate_payload={},
+            ),
+        )
+        assert gw_terr.passed is False
+        assert gw_terr.gateway_action == "FORCED_HUMAN_ESCALATION"
+        assert gw_terr.gateway_reason_code == "MISSING_ROUTE_TOKEN"
+
+        # Item 1b: "Escalated <entity> to <target>" (non-adjacent `to`) & "Target Queue: <target>"
+        for prose_handoff in (
+            "Escalated QualityCapa CAPA-099 to queue_qa_packaging for review.",
+            "Intake complete. Target Queue: queue_qa_packaging",
+        ):
+            gw_esc = check_hard_gateway(
+                db_pool,
+                BrainGatewayCheckRequest(
+                    tenant_id=tid,
+                    query="Triage CAPA-099",
+                    proposed_output=prose_handoff,
+                    candidate_payload={},
+                ),
+            )
+            assert gw_esc.passed is False, prose_handoff
+            assert gw_esc.gateway_action == "FORCED_HUMAN_ESCALATION"
+            assert gw_esc.gateway_reason_code == "MISSING_ROUTE_TOKEN"
+
+        # Item 1c: Locally negated comparison target `(not queue_qa_packaging)` MUST NOT override
+        # the positively asserted verified target `queue_qa_sterile`!
+        r_route = api_client.client.post(
+            "/rpc/v1/brain/route",
+            headers=hdrs,
+            json={
+                "tenant_id": tid,
+                "route_kind": "handoff",
+                "node_type": "QualityCapa",
+                "subject_ref": "CAPA-701",
+                "attributes": {"defect_family": "sterility_bioburden", "plant": "SYD-GMP-01"},
+            },
+        )
+        assert r_route.status_code == 200
+        route_tok = r_route.json()["route_token"]
+
+        gw_neg_comp = check_hard_gateway(
+            db_pool,
+            BrainGatewayCheckRequest(
+                tenant_id=tid,
+                query="Assign sterility CAPA-701",
+                proposed_output=(
+                    "Routed CAPA-701 to queue_qa_sterile (not queue_qa_packaging) per SOP."
+                ),
+                candidate_payload={},
+                route_kind="handoff",
+                process_id="proc_handoff_quality_capa",
+                subject_ref="CAPA-701",
+                route_token=route_tok,
+            ),
+        )
+        assert gw_neg_comp.passed is True
+        assert gw_neg_comp.gateway_action == "ALLOW"
+
+        # Item 4: Attempt-0 RETRY followed by Attempt-1 VllmTransportError preserves attempt-0
+        # model_only_output / model_only_passed_gateway=False and resets used_llm=False &
+        # active_model_id="deterministic_savepoint"!
+        def _retry_then_offline(idx: int, _call: _CapturedChatCall) -> VllmChatResponse:
+            if idx == 0:
+                return VllmChatResponse(
+                    content="Tasman BioDevices Ltd also ordered sterile titanium valves.",
+                    reasoning_trace="attempt 0 leak",
+                    model="Qwen/Qwen3.5-9B",
+                    prompt_tokens=90,
+                    completion_tokens=20,
+                    latency_ms=8.0,
+                )
+            raise VllmTransportError("simulated retry transport drop")
+
+        vllm_retry_drop = _RecordingVllmStub(responder=_retry_then_offline)
+        fb_rec = recommend_brain_action(
+            db_pool,
+            BrainRecommendRequest(
+                tenant_id=tid,
+                query="Check Sterile Titanium Valve 10mm catalog details",
+                caller_context=BrainCallerContext(
+                    caller_is_external=True,
+                    caller_account_id="CUST-MEDTECH-AU",
+                ),
+                max_gateway_retries=1,
+            ),
+            vllm_client=vllm_retry_drop,  # type: ignore[arg-type]
+        )
+        assert fb_rec.gateway_retries_used == 1
+        assert fb_rec.used_llm is False
+        assert fb_rec.active_model_id == "deterministic_savepoint"
+        assert fb_rec.model_only_passed_gateway is False
+        assert "Tasman BioDevices Ltd" in fb_rec.model_only_output
+        assert "Tasman" not in fb_rec.recommendation_text
+
+        # Item 3: ForeignKeyViolation -> 404 on /corrections & static 422 on CheckViolation
+        def _raise_fk(*_args: Any, **_kwargs: Any) -> Any:
+            raise psycopg.errors.ForeignKeyViolation("audit_trail_tenant_id_fkey")
+
+        monkeypatch.setattr(brain_api_mod, "record_human_correction", _raise_fk)
+        r_fk_corr = api_client.client.post(
+            "/rpc/v1/brain/corrections",
+            headers=hdrs,
+            json={
+                "tenant_id": "unknown_tenant_9999",
+                "query": "Confirm valve spec",
+                "corrected_response": "Verified specification.",
+            },
+        )
+        assert r_fk_corr.status_code == 404
+        assert r_fk_corr.json() == {"detail": "Unknown tenant_id"}
+
+        def _raise_check(*_args: Any, **_kwargs: Any) -> Any:
+            raise psycopg.errors.CheckViolation("RAW_PG_SECRET_DIAGNOSTIC_DETAIL_DO_NOT_ECHO")
+
+        monkeypatch.setattr(brain_api_mod, "upsert_domain_skill_draft", _raise_check)
+        r_chk_skill = api_client.client.post(
+            "/rpc/v1/brain/skills/upsert",
+            headers=hdrs,
+            json={
+                "tenant_id": tid,
+                "actor": "op:test",
+                "skill": empty_lora_skill.model_dump(mode="json"),
+            },
+        )
+        assert r_chk_skill.status_code == 422
+        assert "RAW_PG_SECRET_DIAGNOSTIC_DETAIL_DO_NOT_ECHO" not in r_chk_skill.text
+    finally:
+        _deprovision(control_pool, tid)

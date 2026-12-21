@@ -1038,13 +1038,20 @@ _HANDOFF_PAYLOAD_KEYS = (
     "department",
 )
 _PROSE_HANDOFF_VERB_RE = re.compile(
-    r"\b(?:rout(?:e|ed|ing)|assign(?:ed|ing)?|hand(?:ed|ing)?\s*off"
-    r"|transfer(?:red|ring)?|dispatch(?:ed|ing)?|escalat(?:e|ed|ing)\s+to)\b",
+    r"(?:\b(?:rout(?:e|ed|ing)|assign(?:ed|ing)?|hand(?:ed|ing)?\s*off"
+    r"|transfer(?:red|ring)?|dispatch(?:ed|ing)?|escalat(?:e|ed|ing)"
+    r"|forward(?:ed|ing)?)\b"
+    r"|\b(?:target\s+queue|queue|assigned_to|assignee|owner|handler|reviewer)\s*:)",
     re.IGNORECASE,
 )
 _PROSE_HANDOFF_NEGATION_RE = re.compile(
     r"\b(?:not|never|cannot|can't|cant|won't|wont|do\s+not|don't|dont|unable\s+to"
     r"|without|before|until|unless)\s*$",
+    re.IGNORECASE,
+)
+_NEGATED_TARGET_PREFIX_RE = re.compile(
+    r"\b(?:not|never|rather\s+than|instead\s+of|other\s+than|excluding|nor)"
+    r"(?:\s+(?:to|into|for))?\s*[\"'`(\[]*$",
     re.IGNORECASE,
 )
 _GENERIC_TARGET_STOP = frozenset(
@@ -1064,6 +1071,8 @@ _GENERIC_TARGET_STOP = frozenset(
         "standard",
         "internal",
         "external",
+        "human",
+        "review",
     }
 )
 _VALIDATOR_PASS_RE = re.compile(r"(?:\bVERDICT\s*:\s*PASS\b|^\s*PASS\b)", re.IGNORECASE)
@@ -1207,12 +1216,30 @@ def _augment_payload_with_prose_handoff(
                             known_targets.append(s)
 
         for tgt in sorted(known_targets, key=lambda item: (-len(item), item)):
-            if re.search(
+            has_positive_mention = False
+            for match in re.finditer(
                 rf"(?<![A-Za-z0-9_]){re.escape(tgt)}(?![A-Za-z0-9_])",
                 cleaned_text,
                 flags=re.IGNORECASE,
             ):
+                prefix = cleaned_text[max(0, match.start() - 40) : match.start()]
+                if _NEGATED_TARGET_PREFIX_RE.search(prefix) is None:
+                    has_positive_mention = True
+                    break
+            if has_positive_mention:
                 out_payload[target_field] = tgt
+                if raw_nt is None:
+                    cfg_nt = str(cfg.get("node_type") or "").strip()
+                    if cfg_nt:
+                        inferred_nt = cfg_nt
+                    elif pm.process_id == "proc_sales_lead_routing":
+                        inferred_nt = "Lead"
+                    elif pm.process_id == "proc_service_case_routing":
+                        inferred_nt = "Case"
+                    else:
+                        inferred_nt = pm.process_id.removeprefix("proc_handoff_")
+                    if inferred_nt:
+                        out_payload["node_type"] = inferred_nt
                 return out_payload
 
     return out_payload
@@ -1659,6 +1686,7 @@ def recommend_brain_action(
     gateway_retries_used = 0
     model_only_output = ""
     model_only_passed_gateway = True
+    attempt_0_captured = False
     gw_res: GatewayEvaluationResult | None = None
 
     if vllm_client is not None:
@@ -1716,6 +1744,8 @@ def recommend_brain_action(
                 )
             except VllmTransportError:
                 gw_res = None
+                used_llm = False
+                active_model_id = "deterministic_savepoint"
                 break
 
             used_llm = True
@@ -1752,6 +1782,7 @@ def recommend_brain_action(
             if attempt_idx == 0:
                 model_only_output = gw_res.cleaned_output
                 model_only_passed_gateway = gw_res.action == "ALLOW"
+                attempt_0_captured = True
 
             if gw_res.action == "RETRY" and remaining_retries > 0:
                 gateway_retries_used += 1
@@ -1782,8 +1813,9 @@ def recommend_brain_action(
             require_route_token=req.require_route_token,
             remaining_retries=0,
         )
-        model_only_output = gw_res.cleaned_output
-        model_only_passed_gateway = gw_res.action == "ALLOW"
+        if not attempt_0_captured:
+            model_only_output = gw_res.cleaned_output
+            model_only_passed_gateway = gw_res.action == "ALLOW"
 
     final_gateway_action: GatewayAction = gw_res.action
     final_gateway_reason = gw_res.reason_code

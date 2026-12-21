@@ -434,7 +434,12 @@ def create_brain_router(
                 status_code=400,
                 content={"detail": "Foreign key reference error in skill upsert"},
             )
-        except (psycopg.errors.CheckViolation, ValueError) as exc:
+        except psycopg.errors.CheckViolation:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Domain skill violated database check constraint"},
+            )
+        except ValueError as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
 
@@ -465,6 +470,17 @@ def create_brain_router(
             return JSONResponse(status_code=403, content={"detail": str(exc)})
         except GraphlodeConstraintError as exc:
             return constraint_error_json(exc)
+        except psycopg.errors.ForeignKeyViolation as exc:
+            constraint = getattr(getattr(exc, "diag", None), "constraint_name", "") or ""
+            if not constraint or constraint.endswith("_tenant_id_fkey"):
+                return JSONResponse(
+                    status_code=404,
+                    content={"detail": "Unknown tenant_id"},
+                )
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Foreign key reference error in human correction"},
+            )
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))

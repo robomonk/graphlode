@@ -685,8 +685,8 @@ class DomainSkillIn(_StrictBrainModel):
     @field_validator("lora_adapter_id")
     @classmethod
     def _check_lora_adapter_id(cls, value: str | None) -> str | None:
-        if value == "":
-            return ""
+        if value is None or not value.strip():
+            return None
         return validate_lora_adapter_id(value)
 
     @field_validator("access_scope")
