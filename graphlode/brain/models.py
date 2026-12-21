@@ -51,6 +51,7 @@ CANONICAL_PARENT_LINK_EDGES: tuple[str, ...] = (
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _RULE_OR_PROC_ID_RE = re.compile(r"^[a-z0-9_]{3,96}$")
 _RULE_TAG_RE = re.compile(r"^[a-z0-9_]{2,48}$")
+_ROUTE_KIND_RE = re.compile(r"^[a-z0-9_]{2,64}$")
 _LORA_ADAPTER_ID_RE = re.compile(r"^[a-zA-Z0-9_./:-]{1,128}$")
 
 
@@ -883,14 +884,18 @@ class BrainRouteRequest(_StrictBrainModel):
     """Request for `POST /rpc/v1/brain/route` executing mined Level-3 process maps."""
 
     tenant_id: str
-    route_kind: Literal["stage", "lead", "case"]
+    route_kind: str
+    process_id: str | None = Field(default=None, max_length=96)
+    subject_ref: str | None = Field(default=None, max_length=256)
+    node_type: str | None = Field(default=None, max_length=64)
+    attributes: dict[str, Any] = Field(default_factory=dict)
     # stage fields
     recorded_stage: str | None = Field(default=None, max_length=128)
     task_subjects: list[str] = Field(default_factory=list, max_length=64)
     margin_threshold: float = Field(default=1.5, ge=0.0, le=100.0)
     # lead fields
     region: str | None = Field(default=None, max_length=32)
-    # case fields
+    # case / open-domain fields
     query: str | None = Field(default=None, max_length=2000)
     issue_id: str | None = Field(default=None, max_length=128)
     product_id: str | None = Field(default=None, max_length=128)
@@ -901,21 +906,62 @@ class BrainRouteRequest(_StrictBrainModel):
     def _check_tenant_id(cls, value: str) -> str:
         return validate_tenant_slug(value)
 
+    @field_validator("route_kind")
+    @classmethod
+    def _check_route_kind(cls, value: str) -> str:
+        return validate_route_kind(value)
+
+    @field_validator("process_id")
+    @classmethod
+    def _check_process_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_rule_or_process_id(cleaned)
+
+    @field_validator("subject_ref", "node_type")
+    @classmethod
+    def _check_opt_clean_str(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Control characters are not permitted in routing identifiers")
+        return cleaned or None
+
 
 class BrainRouteResponse(_StrictBrainModel):
     """Deterministic routing or stage-rectification verdict from mined process maps."""
 
     tenant_id: str
-    route_kind: Literal["stage", "lead", "case"]
+    route_kind: str
     process_id: str
     recommended_value: str | None = None
+    recorded_stage: str | None = None
+    inferred_stage: str | None = None
     candidates: list[str] = Field(default_factory=list)
     mismatch: bool = False
     log_odds_margin: float | None = None
     caveats: list[str] = Field(default_factory=list)
     workflow_warnings: list[BrainViolationItem] = Field(default_factory=list)
     trace_tags: BrainTraceTags
+    route_token: str = Field(min_length=12, max_length=4096)
+    route_token_expires_at: datetime
     latency_ms: float
+
+    @field_validator("route_kind")
+    @classmethod
+    def _check_resp_route_kind(cls, value: str) -> str:
+        return validate_route_kind(value)
+
+    @field_validator("route_token_expires_at")
+    @classmethod
+    def _check_expires_at(cls, value: datetime) -> datetime:
+        normalized = _normalize_optional_utc(value)
+        assert normalized is not None
+        return normalized
 
 
 class BrainWaiverEvidenceCandidate(_StrictBrainModel):
@@ -975,6 +1021,14 @@ def validate_rule_or_process_id(identifier: str) -> str:
     cleaned = identifier.strip()
     if not _RULE_OR_PROC_ID_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid rule/process/skill identifier: {identifier!r}")
+    return cleaned
+
+
+def validate_route_kind(route_kind: str) -> str:
+    """Validate open-domain `route_kind` slug (`^[a-z0-9_]{2,64}$`)."""
+    cleaned = route_kind.strip()
+    if not _ROUTE_KIND_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid route_kind slug: {route_kind!r}")
     return cleaned
 
 

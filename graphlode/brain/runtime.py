@@ -11,6 +11,7 @@ Bridges Multi-Level SOP & Handoff Mining (`graphlode/brain/miner.py`) with:
 from __future__ import annotations
 
 import html
+import math
 import re
 import time
 from collections import Counter, defaultdict
@@ -19,6 +20,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from graphlode.brain.gateway import compute_tenant_policy_fingerprint, issue_route_token
 from graphlode.brain.models import (
     BrainEvidenceHit,
     BrainProcessMapRecord,
@@ -202,58 +204,196 @@ def _select_process_map(
     return None
 
 
-def route_from_process_map(
-    pool: ConnectionCheckoutPool,
+def _runtime_node_type_slug(text: str) -> str:
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text.strip())
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
+    cleaned = re.sub(r"[^a-z0-9]+", "_", s2.lower()).strip("_")
+    return (cleaned[:64] or "entity").strip("_") or "entity"
+
+
+def _extract_caveats(pm: BrainProcessMapRecord) -> list[str]:
+    return [
+        str(a.get("prompt_for_customer"))
+        for a in pm.anomalies
+        if a.get("anomaly_kind") == "FIELD_CONTRADICTION" and a.get("prompt_for_customer")
+    ]
+
+
+def _resolve_target_process_map(
+    procs: list[BrainProcessMapRecord],
     req: BrainRouteRequest,
     *,
-    access_scopes: Sequence[str] = ("org:default",),
-) -> BrainRouteResponse:
-    """Execute a mined Level-3 operational process map (stage inference, lead/case routing)."""
-    t0 = time.perf_counter()
-    tid = validate_tenant_slug(req.tenant_id)
-    scopes = validate_access_scopes(access_scopes)
-    procs = list_process_maps(pool, tid, access_scopes=scopes)
-
-    if req.route_kind == "stage":
-        pid = "proc_sales_pipeline_stages"
-        pm = _select_process_map(procs, pid, include_draft=req.include_draft)
+    tid: str,
+) -> BrainProcessMapRecord:
+    if req.process_id is not None:
+        pm = _select_process_map(procs, req.process_id, include_draft=req.include_draft)
         if pm is None:
             raise ValueError(
-                f"Process map {pid!r} is not active for tenant {tid!r} "
+                f"Process map {req.process_id!r} is not active for tenant {tid!r} "
                 "(approve on Screen D or pass include_draft=true)"
             )
-        cfg = pm.model_config_data
-        stages: list[str] = [str(s) for s in (cfg.get("stages_ordered") or ())]
-        top_lp: dict[str, dict[str, float]] = dict(cfg.get("top_log_probs") or {})
-        def_lp: dict[str, float] = dict(cfg.get("default_log_probs") or {})
-        recorded = (req.recorded_stage or "Unknown").strip() or "Unknown"
+        return pm
 
-        feats: list[str] = []
-        for subj in req.task_subjects:
-            if subj and subj.strip():
-                feats.extend(_tokenize_task(subj))
+    active = [
+        p
+        for p in procs
+        if p.status == "CUSTOMER_APPROVED" or (req.include_draft and p.status == "DRAFT")
+    ]
+    active_by_id = {p.process_id: p for p in active}
+    rk = req.route_kind
 
-        inferred: str | None = None
-        margin = 0.0
-        mismatch = False
-        warnings: list[BrainViolationItem] = []
-        if feats and stages:
-            fc = Counter(feats)
-            scores: dict[str, float] = {}
-            for st in stages:
-                st_lp = top_lp.get(st) or {}
-                dl = float(def_lp.get(st, -10.0))
-                scores[st] = sum(c * float(st_lp.get(f, dl)) for f, c in fc.items())
-            ranked = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
-            best_st, best_ll = ranked[0]
+    raw_nt = req.node_type or (
+        str(req.attributes["node_type"]).strip()
+        if isinstance(req.attributes.get("node_type"), str)
+        and str(req.attributes["node_type"]).strip()
+        else None
+    )
+    nt_slug = _runtime_node_type_slug(raw_nt) if raw_nt else None
+
+    if nt_slug:
+        if rk in {"stage", "stage_workflow"} and f"proc_stage_{nt_slug}" in active_by_id:
+            return active_by_id[f"proc_stage_{nt_slug}"]
+        if rk in {"handoff", "handoff_routing"} and f"proc_handoff_{nt_slug}" in active_by_id:
+            return active_by_id[f"proc_handoff_{nt_slug}"]
+        if rk in {"approval", "approval_chain"} and f"proc_approval_{nt_slug}" in active_by_id:
+            return active_by_id[f"proc_approval_{nt_slug}"]
+
+    legacy_aliases = {
+        "stage": "proc_sales_pipeline_stages",
+        "lead": "proc_sales_lead_routing",
+        "case": "proc_service_case_routing",
+    }
+    if rk in legacy_aliases and nt_slug is None:
+        legacy_pid = legacy_aliases[rk]
+        pm = _select_process_map(procs, legacy_pid, include_draft=req.include_draft)
+        if pm is None:
+            raise ValueError(
+                f"Process map {legacy_pid!r} is not active for tenant {tid!r} "
+                "(approve on Screen D or pass include_draft=true)"
+            )
+        return pm
+
+    if rk == "commercial_approval":
+        for cand_pid in ("proc_commercial_approval_chain", "proc_commercial_agreement_governance"):
+            if cand_pid in active_by_id:
+                return active_by_id[cand_pid]
+
+    for direct_pid in (rk, f"proc_{rk}"):
+        if direct_pid in active_by_id:
+            return active_by_id[direct_pid]
+
+    # Bare entity slug resolution (e.g. route_kind="quality_capa" or "purchase_order")
+    target_slug = nt_slug or rk
+    wants_stage = req.recorded_stage is not None or bool(req.task_subjects)
+    q_low = (req.query or "").lower()
+    wants_approval = "approv" in q_low or "signoff" in q_low or "sign-off" in q_low
+    if wants_stage:
+        pref_order = (
+            f"proc_stage_{target_slug}",
+            f"proc_handoff_{target_slug}",
+            f"proc_approval_{target_slug}",
+        )
+    elif wants_approval:
+        pref_order = (
+            f"proc_approval_{target_slug}",
+            f"proc_handoff_{target_slug}",
+            f"proc_stage_{target_slug}",
+        )
+    else:
+        pref_order = (
+            f"proc_handoff_{target_slug}",
+            f"proc_approval_{target_slug}",
+            f"proc_stage_{target_slug}",
+        )
+    for cand_pid in pref_order:
+        if cand_pid in active_by_id:
+            return active_by_id[cand_pid]
+
+    # Generic process_type fallback ("handoff", "approval", "stage_workflow")
+    type_alias = {
+        "handoff": "HANDOFF_ROUTING",
+        "handoff_routing": "HANDOFF_ROUTING",
+        "approval": "APPROVAL_CHAIN",
+        "approval_chain": "APPROVAL_CHAIN",
+        "stage_workflow": "STAGE_WORKFLOW",
+    }.get(rk)
+    if type_alias is not None:
+        matching_type = sorted(
+            (p for p in active if p.process_type == type_alias),
+            key=lambda p: (-p.empirical_support, p.process_id),
+        )
+        if matching_type:
+            return matching_type[0]
+
+    raise ValueError(
+        f"No active process map matches route_kind={rk!r} for tenant {tid!r} "
+        "(approve on Screen D or pass include_draft=true)"
+    )
+
+
+def _execute_stage_process_map(
+    pool: ConnectionCheckoutPool,
+    *,
+    tid: str,
+    pm: BrainProcessMapRecord,
+    req: BrainRouteRequest,
+    scopes: tuple[str, ...],
+) -> tuple[str | None, str | None, str | None, list[str], bool, float, list[BrainViolationItem]]:
+    cfg = pm.model_config_data
+    stages: list[str] = [str(s) for s in (cfg.get("stages_ordered") or ())]
+    top_lp: dict[str, dict[str, float]] = dict(cfg.get("top_log_probs") or {})
+    def_lp: dict[str, float] = dict(cfg.get("default_log_probs") or {})
+    has_explicit_recorded = bool(req.recorded_stage and req.recorded_stage.strip())
+    recorded = (req.recorded_stage or "Unknown").strip() or "Unknown"
+
+    feats: list[str] = []
+    for subj in req.task_subjects:
+        if subj and subj.strip():
+            feats.extend(_tokenize_task(subj))
+    if req.query and req.query.strip():
+        feats.extend(_tokenize_task(req.query))
+    if pm.process_id != "proc_sales_pipeline_stages":
+        for raw_k, raw_v in sorted(req.attributes.items()):
+            if raw_v is None or isinstance(raw_v, (dict, list)):
+                continue
+            k_low = str(raw_k).strip().lower()
+            if isinstance(raw_v, bool):
+                feats.append(f"ATTR::{k_low}={'true' if raw_v else 'false'}")
+            else:
+                v_low = str(raw_v).strip().lower()
+                if 1 <= len(v_low) <= 64:
+                    feats.append(f"ATTR::{k_low}={v_low}")
+
+    inferred: str | None = None
+    recommended: str | None = None
+    margin = 0.0
+    mismatch = False
+    warnings: list[BrainViolationItem] = []
+
+    if feats and stages:
+        fc = Counter(feats)
+        scores: dict[str, float] = {}
+        for st in stages:
+            st_lp = top_lp.get(st) or {}
+            dl = float(def_lp.get(st, -10.0))
+            scores[st] = sum(c * float(st_lp.get(f, dl)) for f, c in fc.items())
+        ranked = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+        best_st, best_ll = ranked[0]
+        if not has_explicit_recorded and pm.process_id != "proc_sales_pipeline_stages":
+            second_ll = ranked[1][1] if len(ranked) > 1 else best_ll
+            margin = round(best_ll - second_ll, 2)
+            inferred = best_st
+            recommended = best_st
+        else:
             margin = round(best_ll - scores.get(recorded, -1e9), 2)
             if best_st != recorded and margin >= req.margin_threshold:
                 inferred = best_st
+                recommended = best_st
                 mismatch = True
                 wf_resp = verify_workflow_transition_savepoint(
                     pool,
                     tenant_id=tid,
-                    process_id=pid,
+                    process_id=pm.process_id,
                     recorded_stage=recorded,
                     inferred_stage=best_st,
                     log_odds_margin=margin,
@@ -261,36 +401,229 @@ def route_from_process_map(
                     access_scopes=scopes,
                 )
                 warnings = [*wf_resp.violations, *wf_resp.warnings]
+    elif not has_explicit_recorded and stages and pm.process_id != "proc_sales_pipeline_stages":
+        recommended = stages[0]
+        inferred = stages[0]
 
-        trace = BrainTraceTags(
-            rule_tags=["stage_activity_alignment"],
-            violation_codes=[w.violation_code for w in warnings],
-            sop_levels=classify_sop_levels(rule_tags=["stage_activity_alignment"], process_id=pid),
-            process_id=pid,
-            tool_name="brain_route_stage",
-        )
-        return BrainRouteResponse(
-            tenant_id=tid,
-            route_kind="stage",
-            process_id=pid,
-            recommended_value=inferred,
-            candidates=stages,
-            mismatch=mismatch,
-            log_odds_margin=margin,
-            caveats=[],
-            workflow_warnings=warnings,
-            trace_tags=trace,
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-        )
+    return (
+        recommended,
+        recorded if has_explicit_recorded else None,
+        inferred,
+        stages,
+        mismatch,
+        margin,
+        warnings,
+    )
 
-    if req.route_kind == "lead":
-        pid = "proc_sales_lead_routing"
-        pm = _select_process_map(procs, pid, include_draft=req.include_draft)
-        if pm is None:
-            raise ValueError(
-                f"Process map {pid!r} is not active for tenant {tid!r} "
-                "(approve on Screen D or pass include_draft=true)"
-            )
+
+def _execute_open_handoff_map(
+    pm: BrainProcessMapRecord,
+    req: BrainRouteRequest,
+) -> tuple[str | None, list[str]]:
+    cfg = pm.model_config_data
+    targets: list[str] = [str(t) for t in (cfg.get("targets") or cfg.get("agents") or ())]
+    if not targets:
+        return None, []
+
+    feat_map: dict[str, dict[str, dict[str, int]]] = dict(cfg.get("resolved_by_feature") or {})
+    tok_map: dict[str, dict[str, int]] = dict(cfg.get("token_to_target") or {})
+    open_wl: dict[str, int] = dict(cfg.get("open_workload") or {})
+    totals: dict[str, int] = dict(cfg.get("target_totals") or {})
+
+    structured_inputs: dict[str, str] = {}
+    for raw_k, raw_v in req.attributes.items():
+        if raw_v is not None and not isinstance(raw_v, (dict, list, bool)):
+            s_val = str(raw_v).strip().lower()
+            if s_val:
+                structured_inputs[str(raw_k).strip().lower()] = s_val
+    if req.region and req.region.strip():
+        structured_inputs.setdefault("region", req.region.strip().lower())
+    if req.product_id and req.product_id.strip():
+        structured_inputs.setdefault("product_id", req.product_id.strip().lower())
+    if req.issue_id and req.issue_id.strip():
+        structured_inputs.setdefault("issue_id", req.issue_id.strip().lower())
+
+    feat_scores: Counter[str] = Counter()
+    for k_low, v_low in structured_inputs.items():
+        for tgt, cnt in (feat_map.get(k_low) or {}).get(v_low, {}).items():
+            feat_scores[str(tgt)] += int(cnt)
+
+    query_blob = " ".join([req.query or "", *req.task_subjects]).strip().lower()
+    tok_scores: Counter[str] = Counter()
+    if query_blob:
+        for val_dict in feat_map.values():
+            for known_val, cnt_dict in val_dict.items():
+                if len(known_val) >= 3 and known_val in query_blob:
+                    for tgt, cnt in cnt_dict.items():
+                        feat_scores[str(tgt)] += int(cnt)
+        for tok in set(_WORD3_RE.findall(query_blob)):
+            for tgt, cnt in (tok_map.get(tok) or {}).items():
+                tok_scores[str(tgt)] += int(cnt)
+
+    ranked = sorted(
+        targets,
+        key=lambda t: (
+            -feat_scores[t],
+            -tok_scores[t],
+            int(open_wl.get(t, 0)),
+            -int(totals.get(t, 0)),
+            t,
+        ),
+    )
+    return ranked[0], ranked[:10]
+
+
+def _extract_numeric_amount(req: BrainRouteRequest, amount_field: str | None) -> float | None:
+    keys = [
+        *([amount_field] if amount_field else []),
+        "total_amount",
+        "amount",
+        "approved_amount",
+        "order_total",
+        "cost_impact",
+        "estimated_cost",
+        "capex_amount",
+        "value",
+    ]
+    for k in keys:
+        if k in req.attributes:
+            raw = req.attributes[k]
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    parsed = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(parsed):
+                    return parsed
+    return None
+
+
+def _execute_open_approval_map(
+    pm: BrainProcessMapRecord,
+    req: BrainRouteRequest,
+) -> tuple[str | None, list[str]]:
+    cfg = pm.model_config_data
+    approvers: list[str] = [str(a) for a in (cfg.get("approvers") or ())]
+    feat_map: dict[str, dict[str, dict[str, int]]] = dict(cfg.get("approved_by_feature") or {})
+    tok_map: dict[str, dict[str, int]] = dict(cfg.get("token_to_approver") or {})
+    totals: dict[str, int] = dict(cfg.get("approver_totals") or {})
+    amount_tiers: list[dict[str, Any]] = list(cfg.get("amount_tiers") or [])
+    policy_gates: list[dict[str, Any]] = list(cfg.get("policy_gate_tiers") or [])
+    amount_val = _extract_numeric_amount(req, cfg.get("amount_field"))
+
+    tier_bonus: Counter[str] = Counter()
+    if amount_val is not None:
+        for gate in policy_gates:
+            thresh = float(gate.get("threshold") or 0.0)
+            cmp_op = str(gate.get("cmp") or "gt")
+            triggered = amount_val >= thresh if cmp_op == "gte" else amount_val > thresh
+            if triggered:
+                for role in gate.get("required_approver_roles") or ():
+                    r_str = str(role)
+                    if r_str not in approvers:
+                        approvers.append(r_str)
+                    tier_bonus[r_str] += 200
+
+        if amount_tiers:
+            covering = [t for t in amount_tiers if float(t.get("max_amount") or 0.0) >= amount_val]
+            if covering:
+                # Lowest ceiling that still covers the requested amount gets top tier bonus
+                chosen_tier = min(
+                    covering,
+                    key=lambda t: (float(t.get("max_amount") or 0.0), str(t.get("approver"))),
+                )
+                tier_bonus[str(chosen_tier["approver"])] += 100
+                for t in covering:
+                    if float(t.get("min_amount") or 0.0) <= amount_val:
+                        tier_bonus[str(t["approver"])] += 25
+            else:
+                highest = max(
+                    amount_tiers,
+                    key=lambda t: (float(t.get("max_amount") or 0.0), str(t.get("approver"))),
+                )
+                tier_bonus[str(highest["approver"])] += 100
+
+    feat_scores: Counter[str] = Counter()
+    for raw_k, raw_v in req.attributes.items():
+        if raw_v is None or isinstance(raw_v, (dict, list, bool)):
+            continue
+        k_low = str(raw_k).strip().lower()
+        v_low = str(raw_v).strip().lower()
+        for app_id, cnt in (feat_map.get(k_low) or {}).get(v_low, {}).items():
+            feat_scores[str(app_id)] += int(cnt)
+
+    query_blob = " ".join([req.query or "", *req.task_subjects]).strip().lower()
+    tok_scores: Counter[str] = Counter()
+    if query_blob:
+        for val_dict in feat_map.values():
+            for known_val, cnt_dict in val_dict.items():
+                if len(known_val) >= 3 and known_val in query_blob:
+                    for app_id, cnt in cnt_dict.items():
+                        feat_scores[str(app_id)] += int(cnt)
+        for tok in set(_WORD3_RE.findall(query_blob)):
+            for app_id, cnt in (tok_map.get(tok) or {}).items():
+                tok_scores[str(app_id)] += int(cnt)
+
+    if not approvers:
+        return None, []
+
+    ranked = sorted(
+        approvers,
+        key=lambda a: (
+            -feat_scores[a] * 10 - tier_bonus[a],
+            -tok_scores[a],
+            -int(totals.get(a, 0)),
+            a,
+        ),
+    )
+    return ranked[0], ranked[:10]
+
+
+def route_from_process_map(
+    pool: ConnectionCheckoutPool,
+    req: BrainRouteRequest,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> BrainRouteResponse:
+    """Execute a mined Level-3 operational process map and issue an HMAC `/route` token."""
+    t0 = time.perf_counter()
+    tid = validate_tenant_slug(req.tenant_id)
+    scopes = validate_access_scopes(access_scopes)
+    procs = list_process_maps(pool, tid, access_scopes=scopes)
+    pm = _resolve_target_process_map(procs, req, tid=tid)
+    pid = pm.process_id
+    policy_fp = compute_tenant_policy_fingerprint(
+        pool,
+        tid,
+        access_scopes=scopes,
+        include_draft=req.include_draft,
+    )
+
+    recommended_value: str | None = None
+    recorded_stage_out: str | None = None
+    inferred_stage_out: str | None = None
+    candidates: list[str] = []
+    mismatch = False
+    log_odds_margin: float | None = None
+    caveats = _extract_caveats(pm)
+    warnings: list[BrainViolationItem] = []
+    rule_tags_out: list[str] = []
+    tool_name = "brain_route_open_domain"
+
+    if pid == "proc_sales_pipeline_stages":
+        (
+            recommended_value,
+            recorded_stage_out,
+            inferred_stage_out,
+            candidates,
+            mismatch,
+            log_odds_margin,
+            warnings,
+        ) = _execute_stage_process_map(pool, tid=tid, pm=pm, req=req, scopes=scopes)
+        caveats = []
+        rule_tags_out = ["stage_activity_alignment"]
+        tool_name = "brain_route_stage"
+    elif pid == "proc_sales_lead_routing":
         cfg = pm.model_config_data
         region = (req.region or "").strip().upper()
         state_map: dict[str, list[str]] = dict(cfg.get("state_to_territories") or {})
@@ -304,128 +637,168 @@ def route_from_process_map(
             cands,
             key=lambda u: (-int(acc_quotes.get(u, 0)), int(open_leads.get(u, 0)), u),
         )
-        caveats = [
-            str(a.get("prompt_for_customer"))
-            for a in pm.anomalies
-            if a.get("anomaly_kind") == "FIELD_CONTRADICTION" and a.get("prompt_for_customer")
-        ]
-        trace = BrainTraceTags(
-            rule_tags=["lead_handoff_routing"],
-            violation_codes=[],
-            sop_levels=classify_sop_levels(rule_tags=[], process_id=pid),
-            process_id=pid,
-            tool_name="brain_route_lead",
-        )
-        return BrainRouteResponse(
-            tenant_id=tid,
-            route_kind="lead",
-            process_id=pid,
-            recommended_value=ranked_agents[0] if ranked_agents else None,
-            candidates=ranked_agents[:10],
-            mismatch=False,
-            caveats=caveats,
-            trace_tags=trace,
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-        )
+        recommended_value = ranked_agents[0] if ranked_agents else None
+        candidates = ranked_agents[:10]
+        rule_tags_out = ["lead_handoff_routing"]
+        tool_name = "brain_route_lead"
+    elif pid == "proc_service_case_routing":
+        cfg = pm.model_config_data
+        matched_issue = req.issue_id.strip() if req.issue_id else None
+        matched_prod = req.product_id.strip() if req.product_id else None
 
-    # route_kind == "case"
-    pid = "proc_service_case_routing"
-    pm = _select_process_map(procs, pid, include_draft=req.include_draft)
-    if pm is None:
-        raise ValueError(
-            f"Process map {pid!r} is not active for tenant {tid!r} "
-            "(approve on Screen D or pass include_draft=true)"
-        )
-    cfg = pm.model_config_data
-    matched_issue = req.issue_id.strip() if req.issue_id else None
-    matched_prod = req.product_id.strip() if req.product_id else None
-
-    if (matched_issue is None or matched_prod is None) and req.query:
-        q_low = req.query.lower()
-        q_toks = set(_WORD3_RE.findall(q_low))
-        with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
-            cur.execute(
-                """
-                SELECT node_type, external_id, display_name, attributes
-                  FROM graphlode_brain.nodes
-                 WHERE tenant_id = %s
-                   AND node_type IN ('Issue', 'Product', 'Case')
-                 ORDER BY node_id ASC
-                 LIMIT 5000;
-                """,
-                (tid,),
-            )
-            issues_rows: list[tuple[str, str, str]] = []
-            prod_rows: list[tuple[str, str, str]] = []
-            case_by_issue: dict[str, str] = defaultdict(str)
-            for ntype, ext_id, dname, raw_attrs in cur.fetchall():
-                attrs = dict(raw_attrs or {})
-                desc = str(attrs.get("description") or "")
-                if ntype == "Issue":
-                    issues_rows.append((str(ext_id), str(dname), desc))
-                elif ntype == "Product":
-                    prod_rows.append((str(ext_id), str(dname), desc))
-                elif ntype == "Case" and attrs.get("issue_id"):
-                    case_by_issue[str(attrs["issue_id"])] += f" {dname} {desc}"
-
-        if matched_prod is None and prod_rows:
-            for pid_row, pname, _ in sorted(prod_rows, key=lambda x: -len(x[1])):
-                if pname.lower() in q_low:
-                    matched_prod = pid_row
-                    break
-            if matched_prod is None:
-                best_p = 0.0
-                for pid_row, pname, pdesc in prod_rows:
-                    ptoks = set(_WORD3_RE.findall(f"{pname} {pdesc}".lower()))
-                    sc = len(q_toks & ptoks) / max(1.0, len(ptoks) ** 0.5)
-                    if sc > best_p:
-                        best_p = sc
-                        matched_prod = pid_row
-
-        if matched_issue is None and issues_rows:
-            best_i = -1.0
-            for iid_row, iname, idesc in issues_rows:
-                if iname.lower() in q_low:
-                    matched_issue = iid_row
-                    break
-                itoks = set(_WORD3_RE.findall(f"{iname} {idesc}".lower()))
-                ctoks = set(_WORD3_RE.findall(case_by_issue.get(iid_row, "").lower()))
-                sc = 2.0 * len(q_toks & itoks) / max(1.0, len(itoks) ** 0.5) + (
-                    len(q_toks & ctoks) / max(1.0, len(ctoks) ** 0.5)
+        if (matched_issue is None or matched_prod is None) and req.query:
+            q_low = req.query.lower()
+            q_toks = set(_WORD3_RE.findall(q_low))
+            with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
+                cur.execute(
+                    """
+                    SELECT node_type, external_id, display_name, attributes
+                      FROM graphlode_brain.nodes
+                     WHERE tenant_id = %s
+                       AND node_type IN ('Issue', 'Product', 'Case')
+                     ORDER BY node_id ASC
+                     LIMIT 5000;
+                    """,
+                    (tid,),
                 )
-                if sc > best_i:
-                    best_i = sc
-                    matched_issue = iid_row
+                issues_rows: list[tuple[str, str, str]] = []
+                prod_rows: list[tuple[str, str, str]] = []
+                case_by_issue: dict[str, str] = defaultdict(str)
+                for ntype, ext_id, dname, raw_attrs in cur.fetchall():
+                    attrs = dict(raw_attrs or {})
+                    desc = str(attrs.get("description") or "")
+                    if ntype == "Issue":
+                        issues_rows.append((str(ext_id), str(dname), desc))
+                    elif ntype == "Product":
+                        prod_rows.append((str(ext_id), str(dname), desc))
+                    elif ntype == "Case" and attrs.get("issue_id"):
+                        case_by_issue[str(attrs["issue_id"])] += f" {dname} {desc}"
 
-    agents: list[str] = [str(a) for a in (cfg.get("agents") or ())]
-    c_iss: dict[str, int] = dict((cfg.get("closed_by_issue") or {}).get(matched_issue or "", {}))
-    c_prod: dict[str, int] = dict((cfg.get("closed_by_product") or {}).get(matched_prod or "", {}))
-    open_wl: dict[str, int] = dict(cfg.get("open_workload") or {})
-    ranked_case = sorted(
-        agents,
-        key=lambda a: (
-            -int(c_iss.get(a, 0)),
-            -int(c_prod.get(a, 0)),
-            int(open_wl.get(a, 0)),
-            a,
-        ),
+            if matched_prod is None and prod_rows:
+                for pid_row, pname, _ in sorted(prod_rows, key=lambda x: -len(x[1])):
+                    if pname.lower() in q_low:
+                        matched_prod = pid_row
+                        break
+                if matched_prod is None:
+                    best_p = 0.0
+                    for pid_row, pname, pdesc in prod_rows:
+                        ptoks = set(_WORD3_RE.findall(f"{pname} {pdesc}".lower()))
+                        sc = len(q_toks & ptoks) / max(1.0, len(ptoks) ** 0.5)
+                        if sc > best_p:
+                            best_p = sc
+                            matched_prod = pid_row
+
+            if matched_issue is None and issues_rows:
+                best_i = -1.0
+                for iid_row, iname, idesc in issues_rows:
+                    if iname.lower() in q_low:
+                        matched_issue = iid_row
+                        break
+                    itoks = set(_WORD3_RE.findall(f"{iname} {idesc}".lower()))
+                    ctoks = set(_WORD3_RE.findall(case_by_issue.get(iid_row, "").lower()))
+                    sc = 2.0 * len(q_toks & itoks) / max(1.0, len(itoks) ** 0.5) + (
+                        len(q_toks & ctoks) / max(1.0, len(ctoks) ** 0.5)
+                    )
+                    if sc > best_i:
+                        best_i = sc
+                        matched_issue = iid_row
+
+        agents: list[str] = [str(a) for a in (cfg.get("agents") or ())]
+        c_iss: dict[str, int] = dict(
+            (cfg.get("closed_by_issue") or {}).get(matched_issue or "", {})
+        )
+        c_prod: dict[str, int] = dict(
+            (cfg.get("closed_by_product") or {}).get(matched_prod or "", {})
+        )
+        open_wl: dict[str, int] = dict(cfg.get("open_workload") or {})
+        ranked_case = sorted(
+            agents,
+            key=lambda a: (
+                -int(c_iss.get(a, 0)),
+                -int(c_prod.get(a, 0)),
+                int(open_wl.get(a, 0)),
+                a,
+            ),
+        )
+        recommended_value = ranked_case[0] if ranked_case else None
+        candidates = ranked_case[:10]
+        caveats = []
+        rule_tags_out = ["case_handoff_routing"]
+        tool_name = "brain_route_case"
+    elif pm.process_type == "STAGE_WORKFLOW":
+        (
+            recommended_value,
+            recorded_stage_out,
+            inferred_stage_out,
+            candidates,
+            mismatch,
+            log_odds_margin,
+            warnings,
+        ) = _execute_stage_process_map(pool, tid=tid, pm=pm, req=req, scopes=scopes)
+        rule_tags_out = ["stage_activity_alignment"]
+        tool_name = "brain_route_stage"
+    elif pm.process_type == "HANDOFF_ROUTING":
+        recommended_value, candidates = _execute_open_handoff_map(pm, req)
+        rule_tags_out = ["open_domain_handoff_routing"]
+        tool_name = "brain_route_handoff"
+    else:
+        recommended_value, candidates = _execute_open_approval_map(pm, req)
+        rule_tags_out = ["open_domain_approval_routing"]
+        tool_name = "brain_route_approval"
+
+    effective_target = (
+        recommended_value.strip()
+        if (recommended_value is not None and recommended_value.strip())
+        else ((req.recorded_stage or "").strip() or "UNROUTED")
     )
-    trace = BrainTraceTags(
-        rule_tags=["case_handoff_routing"],
-        violation_codes=[],
-        sop_levels=classify_sop_levels(rule_tags=[], process_id=pid),
+    effective_subject_ref = (
+        req.subject_ref
+        or (
+            str(req.attributes["node_id"]).strip()
+            if req.attributes.get("node_id") is not None
+            else ""
+        )
+        or (
+            str(req.attributes["external_id"]).strip()
+            if req.attributes.get("external_id") is not None
+            else ""
+        )
+    )
+    route_token, route_token_expires_at = issue_route_token(
+        tenant_id=tid,
+        route_kind=req.route_kind,
         process_id=pid,
-        tool_name="brain_route_case",
+        recommended_target=effective_target,
+        subject_ref=effective_subject_ref,
+        policy_fingerprint_sha256=policy_fp,
+    )
+
+    trace = BrainTraceTags(
+        rule_tags=rule_tags_out,
+        violation_codes=[w.violation_code for w in warnings],
+        sop_levels=classify_sop_levels(
+            rule_tags=["stage_activity_alignment"] if pm.process_type == "STAGE_WORKFLOW" else [],
+            process_id=pid,
+        ),
+        process_id=pid,
+        policy_fingerprint_sha256=policy_fp,
+        tool_name=tool_name,
     )
     return BrainRouteResponse(
         tenant_id=tid,
-        route_kind="case",
+        route_kind=req.route_kind,
         process_id=pid,
-        recommended_value=ranked_case[0] if ranked_case else None,
-        candidates=ranked_case[:10],
-        mismatch=False,
-        caveats=[],
+        recommended_value=recommended_value,
+        recorded_stage=recorded_stage_out,
+        inferred_stage=inferred_stage_out,
+        candidates=candidates,
+        mismatch=mismatch,
+        log_odds_margin=log_odds_margin,
+        caveats=caveats,
+        workflow_warnings=warnings,
         trace_tags=trace,
+        route_token=route_token,
+        route_token_expires_at=route_token_expires_at,
         latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
     )
 

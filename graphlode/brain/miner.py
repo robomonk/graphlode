@@ -92,6 +92,117 @@ _MAX_MINER_NODES = 25000
 _MAX_MINER_EDGES = 50000
 _MAX_MINER_DOCS = 10000
 _MAX_NB_FEATURES_PER_STAGE = 50
+_MIN_OPEN_DOMAIN_NODES = 5
+_MAX_ACTIVE_PROCESS_MAPS = 256
+
+_LEGACY_PROCESS_IDS: frozenset[str] = frozenset(
+    {
+        "proc_sales_pipeline_stages",
+        "proc_sales_lead_routing",
+        "proc_service_case_routing",
+        "proc_commercial_approval_chain",
+        "proc_commercial_agreement_governance",
+    }
+)
+_LEGACY_COVERED_NODE_TYPES: frozenset[str] = frozenset(
+    {
+        "Opportunity",
+        "Lead",
+        "Territory",
+        "Case",
+        "WorkEvent",
+        "Quote",
+        "Agreement",
+        "User",
+        "KnowledgeDoc",
+    }
+)
+_MASTER_DIRECTORY_NODE_TYPES: frozenset[str] = frozenset(
+    {"Account", "Contact", "Customer", "Supplier", "Product", "Issue"}
+)
+_STAGE_ATTR_CANDIDATES: tuple[str, ...] = (
+    "stage",
+    "stage_name",
+    "status",
+    "qa_status",
+    "approval_status",
+    "lifecycle_state",
+    "workflow_state",
+    "phase",
+    "step",
+    "verdict",
+    "state",
+)
+_PRIMARY_HANDOFF_ATTRS: tuple[str, ...] = (
+    "assigned_to",
+    "queue",
+    "target_queue",
+    "assignee",
+    "handler_id",
+    "reviewer_id",
+    "work_center",
+    "owner_id",
+)
+_SECONDARY_HANDOFF_ATTRS: tuple[str, ...] = ("department",)
+_HANDOFF_EDGE_TYPES: frozenset[str] = frozenset(
+    {
+        "ASSIGNED_TO",
+        "HANDED_OFF_TO",
+        "HANDOFF_TO",
+        "ROUTED_TO",
+        "OWNED_BY",
+        "DISPATCHED_TO",
+        "QUEUED_IN",
+    }
+)
+_APPROVAL_ATTR_CANDIDATES: tuple[str, ...] = (
+    "approved_by",
+    "approver_id",
+    "approver_role",
+    "required_approver",
+    "signoff_role",
+)
+_APPROVAL_EDGE_TYPES: frozenset[str] = frozenset(
+    {
+        "APPROVED_BY",
+        "ESCALATED_TO",
+        "REVIEWED_BY",
+        "SIGNED_OFF_BY",
+        "AUTHORIZED_BY",
+    }
+)
+_AMOUNT_ATTR_CANDIDATES: tuple[str, ...] = (
+    "total_amount",
+    "amount",
+    "approved_amount",
+    "order_total",
+    "cost_impact",
+    "estimated_cost",
+    "capex_amount",
+    "value",
+)
+_EXCLUDED_CONDITIONING_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "node_id",
+        "external_id",
+        "name",
+        "title",
+        "display_name",
+        "description",
+        "notes",
+        "body",
+        "summary",
+    }
+)
+
+
+def _node_type_slug(text: str, max_len: int = 64) -> str:
+    """Convert PascalCase / ACRONYM / free-text node_type into canonical snake_case slug."""
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text.strip())
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
+    cleaned = re.sub(r"[^a-z0-9]+", "_", s2.lower()).strip("_")
+    return (cleaned[:max_len] or "entity").strip("_") or "entity"
 
 
 def _slug(text: str, max_len: int = 44) -> str:
@@ -648,6 +759,759 @@ def _mine_agreement_approval_process(
     }
 
 
+def _mine_commercial_quote_approval_process(
+    quote_nodes: list[dict[str, Any]],
+    candidate_rules: list[dict[str, Any]],
+    approval_edges: list[dict[str, Any]],
+    node_ext_by_id: dict[str, str],
+    field_anomalies: list[dict[str, Any]],
+) -> dict[str, Any]:
+    status_counts: Counter[str] = Counter()
+    approvers: set[str] = set()
+    approver_amounts: dict[str, list[float]] = defaultdict(list)
+
+    quote_by_nid = {str(q["node_id"]): q for q in quote_nodes}
+    for edge in approval_edges:
+        src_nid = str(edge["src_node_id"])
+        if src_nid not in quote_by_nid:
+            continue
+        dst_nid = str(edge["dst_node_id"])
+        approver = node_ext_by_id.get(dst_nid, dst_nid.rsplit(":", 1)[-1])
+        if approver:
+            approvers.add(approver)
+            amt = _to_float(
+                edge["attributes"].get("approved_amount")
+                or quote_by_nid[src_nid]["attributes"].get("total_amount"),
+                -1.0,
+            )
+            if amt >= 0.0:
+                approver_amounts[approver].append(amt)
+
+    for q in quote_nodes:
+        attrs = q["attributes"]
+        st = str(attrs.get("status") or "Draft").strip() or "Draft"
+        status_counts[st] += 1
+        app_attr = str(attrs.get("approved_by") or attrs.get("approver_id") or "").strip()
+        if app_attr:
+            approvers.add(app_attr)
+            amt = _to_float(attrs.get("total_amount") or attrs.get("amount"), -1.0)
+            if amt >= 0.0:
+                approver_amounts[app_attr].append(amt)
+
+    gate_tiers: list[dict[str, Any]] = []
+    for rule in candidate_rules:
+        ast_pred = rule.get("ast_predicate") or {}
+        if ast_pred.get("op") == "approval_gate":
+            roles = _safe_str_list(ast_pred.get("required_approver_roles"))
+            for r in roles:
+                approvers.add(r)
+            gate_tiers.append(
+                {
+                    "threshold": _to_float(ast_pred.get("threshold"), 0.0),
+                    "cmp": str(ast_pred.get("cmp") or "gt"),
+                    "currency": ast_pred.get("currency"),
+                    "required_approver_roles": roles,
+                }
+            )
+    gate_tiers.sort(key=lambda item: float(item["threshold"]))
+
+    amount_tiers: list[dict[str, Any]] = []
+    for app_id, amts in sorted(approver_amounts.items()):
+        ordered = sorted(amts)
+        p95_idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))
+        amount_tiers.append(
+            {
+                "approver": app_id,
+                "min_amount": round(ordered[0], 2),
+                "p95_amount": round(ordered[p95_idx], 2),
+                "max_amount": round(ordered[-1], 2),
+                "count": len(ordered),
+            }
+        )
+    amount_tiers.sort(key=lambda t: (float(t["max_amount"]), str(t["approver"])))
+
+    return {
+        "process_id": "proc_commercial_approval_chain",
+        "process_name": "Commercial Quote & Deal Approval Chain",
+        "process_type": "APPROVAL_CHAIN",
+        "plain_english": (
+            f"Mined from {len(quote_nodes)} Quotes and {len(gate_tiers)} policy approval tier(s)."
+        ),
+        "stages": [{"stage_name": st, "count": cnt} for st, cnt in status_counts.most_common()],
+        "transitions": [
+            {"from": "Quote Submitted", "to": "Approval Gate", "count": len(quote_nodes)},
+            {
+                "from": "Approval Gate",
+                "to": "Accepted",
+                "count": status_counts.get("Accepted", 0) + status_counts.get("Approved", 0),
+            },
+        ],
+        "model_config": {
+            "node_type": "Quote",
+            "node_type_slug": "quote",
+            "approvers": sorted(approvers),
+            "policy_gate_tiers": gate_tiers,
+            "amount_field": "total_amount",
+            "amount_tiers": amount_tiers,
+            "approved_by_feature": {},
+            "token_to_approver": {},
+            "approver_totals": {a: len(approver_amounts.get(a, ())) for a in sorted(approvers)},
+        },
+        "anomalies": field_anomalies,
+        "empirical_support": len(quote_nodes),
+        "anomalies_detected": len(field_anomalies),
+    }
+
+
+def _stage_lifecycle_bucket(stage_label: str) -> int:
+    low = stage_label.strip().lower().replace("_", " ").replace("-", " ")
+    if any(w in low for w in ("draft", "new", "create", "intake", "open", "submit", "logged")):
+        return 0
+    if any(
+        w in low
+        for w in (
+            "closed",
+            "complete",
+            "released",
+            "paid",
+            "done",
+            "cancel",
+            "reject",
+            "archive",
+        )
+    ):
+        return 3
+    if any(
+        w in low for w in ("match", "verif", "effective", "approved", "ready", "final", "signoff")
+    ):
+        return 2
+    return 1
+
+
+def _is_conditioning_attr_key(
+    key: str,
+    *,
+    excluded_exact: set[str],
+) -> bool:
+    k_low = key.strip().lower()
+    if not k_low or k_low in _EXCLUDED_CONDITIONING_KEYS or k_low in excluded_exact:
+        return False
+    return not (
+        k_low.startswith("is_")
+        or k_low.endswith(("_at", "_date", "_ts", "_amount", "_price", "_cost"))
+    )
+
+
+def _select_stage_attr_key(
+    node_type: str,
+    nodes: list[dict[str, Any]],
+) -> str | None:
+    key_map: dict[str, str] = {}
+    for node in nodes:
+        for raw_k in node["attributes"]:
+            k_str = str(raw_k)
+            key_map.setdefault(k_str.lower(), k_str)
+
+    for cand in _STAGE_ATTR_CANDIDATES:
+        actual_key = key_map.get(cand)
+        if actual_key is None:
+            continue
+        vals: list[str] = []
+        for node in nodes:
+            raw_v = node["attributes"].get(actual_key)
+            if raw_v is not None and not isinstance(raw_v, (dict, list, bool)):
+                s_val = str(raw_v).strip()
+                if s_val:
+                    vals.append(s_val)
+        distinct = set(vals)
+        if len(vals) < _MIN_OPEN_DOMAIN_NODES or len(distinct) < 2:
+            continue
+        if (
+            cand == "state"
+            and node_type in _MASTER_DIRECTORY_NODE_TYPES
+            and all(len(v) == 2 and v.isalpha() and v.isupper() for v in distinct)
+        ):
+            continue
+        return actual_key
+    return None
+
+
+def _mine_open_stage_workflow_process(
+    node_type: str,
+    nt_slug: str,
+    nodes: list[dict[str, Any]],
+    stage_key: str,
+    linked_notes: dict[str, list[dict[str, Any]]],
+    field_anomalies: list[dict[str, Any]],
+) -> dict[str, Any]:
+    stage_counts: Counter[str] = Counter()
+    stage_subject_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    stage_feat_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    stage_total_feats: Counter[str] = Counter()
+    vocab: set[str] = set()
+    node_features: dict[str, list[str]] = {}
+    excluded_keys = {
+        stage_key.lower(),
+        *(k.lower() for k in _PRIMARY_HANDOFF_ATTRS),
+        *(k.lower() for k in _APPROVAL_ATTR_CANDIDATES),
+    }
+
+    for node in nodes:
+        ext_id = str(node["external_id"])
+        attrs = node["attributes"]
+        raw_st = attrs.get(stage_key)
+        st = str(raw_st).strip() if raw_st is not None and str(raw_st).strip() else "Unknown"
+        stage_counts[st] += 1
+
+        feats: list[str] = []
+        for note in linked_notes.get(str(node["node_id"]), ()):
+            subj = str(note.get("title") or "").strip()
+            if not subj:
+                continue
+            norm_s = re.sub(r"\s+", " ", subj.lower()).strip()
+            stage_subject_counts[st][norm_s] += 1
+            feats.extend(_tokenize_task(subj))
+
+        for raw_k, raw_v in sorted(attrs.items()):
+            k_str = str(raw_k)
+            if raw_v is None or isinstance(raw_v, (dict, list)):
+                continue
+            if isinstance(raw_v, bool):
+                tok = f"ATTR::{k_str.lower()}={'true' if raw_v else 'false'}"
+                feats.append(tok)
+            elif _is_conditioning_attr_key(k_str, excluded_exact=excluded_keys):
+                v_clean = str(raw_v).strip().lower()
+                if 1 <= len(v_clean) <= 64:
+                    feats.append(f"ATTR::{k_str.lower()}={v_clean}")
+
+        node_features[ext_id] = feats
+        for f in feats:
+            stage_feat_counts[st][f] += 1
+            stage_total_feats[st] += 1
+            vocab.add(f)
+
+    stages_ordered = sorted(
+        stage_counts.keys(),
+        key=lambda s: (_stage_lifecycle_bucket(s), s.lower()),
+    )
+    v_size = max(1, len(vocab))
+    alpha = 0.5
+
+    stage_profiles: list[dict[str, Any]] = []
+    for st in stages_ordered:
+        stage_profiles.append(
+            {
+                "stage_name": st,
+                "record_count": stage_counts[st],
+                "top_empirical_tasks": [
+                    {"task_subject": subj, "count": cnt}
+                    for subj, cnt in stage_subject_counts[st].most_common(6)
+                ],
+            }
+        )
+
+    top_log_probs: dict[str, dict[str, float]] = {}
+    default_log_probs: dict[str, float] = {}
+    for st in stages_ordered:
+        denom = stage_total_feats[st] + alpha * v_size
+        default_log_probs[st] = round(math.log(alpha / denom), 6)
+        top_log_probs[st] = {
+            f: round(math.log((cnt + alpha) / denom), 6)
+            for f, cnt in stage_feat_counts[st].most_common(_MAX_NB_FEATURES_PER_STAGE)
+        }
+
+    stage_anomalies: list[dict[str, Any]] = []
+    for node in nodes:
+        ext_id = str(node["external_id"])
+        raw_st = node["attributes"].get(stage_key)
+        recorded = str(raw_st).strip() if raw_st is not None and str(raw_st).strip() else "Unknown"
+        feats = node_features.get(ext_id, [])
+        if not feats or len(stages_ordered) < 2:
+            continue
+        f_cnt = Counter(feats)
+        scores: dict[str, float] = {}
+        for st in stages_ordered:
+            denom = stage_total_feats[st] + alpha * v_size
+            if st == recorded:
+                denom -= len(feats)
+            denom = max(alpha * v_size, denom)
+            ll = 0.0
+            for f, c in f_cnt.items():
+                base_c = stage_feat_counts[st].get(f, 0)
+                if st == recorded:
+                    base_c = max(0, base_c - c)
+                ll += c * math.log((base_c + alpha) / denom)
+            scores[st] = ll
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+        best_stage, best_ll = ranked[0]
+        margin = best_ll - scores.get(recorded, best_ll)
+        if best_stage != recorded and margin >= 4.0:
+            stage_anomalies.append(
+                {
+                    "anomaly_kind": "STAGE_ACTIVITY_MISMATCH",
+                    "node_type": node_type,
+                    "external_id": ext_id,
+                    "display_name": node["display_name"],
+                    "recorded_stage": recorded,
+                    "inferred_stage": best_stage,
+                    "log_odds_margin": round(margin, 2),
+                }
+            )
+
+    stage_anomalies.sort(key=lambda item: -float(item["log_odds_margin"]))
+    combined_anomalies = [*field_anomalies, *stage_anomalies[:20]]
+    transitions = [
+        {"from": stages_ordered[i], "to": stages_ordered[i + 1]}
+        for i in range(len(stages_ordered) - 1)
+    ]
+
+    return {
+        "process_id": f"proc_stage_{nt_slug[:80]}",
+        "process_name": f"{node_type} Lifecycle Stage Progression",
+        "process_type": "STAGE_WORKFLOW",
+        "plain_english": (
+            f"Empirically mined across {len(nodes)} {node_type} records via `{stage_key}`: "
+            f"{' -> '.join(stages_ordered)}."
+        ),
+        "stages": stage_profiles,
+        "transitions": transitions,
+        "model_config": {
+            "model_type": "multinomial_nb_open_stage",
+            "node_type": node_type,
+            "node_type_slug": nt_slug,
+            "stage_field": stage_key,
+            "stages_ordered": stages_ordered,
+            "stage_counts": dict(stage_counts),
+            "vocab_size": v_size,
+            "alpha": alpha,
+            "default_log_probs": default_log_probs,
+            "top_log_probs": top_log_probs,
+        },
+        "anomalies": combined_anomalies,
+        "empirical_support": len(nodes),
+        "anomalies_detected": len(stage_anomalies) + len(field_anomalies),
+    }
+
+
+def _mine_open_handoff_routing_process(
+    node_type: str,
+    nt_slug: str,
+    nodes: list[dict[str, Any]],
+    edges_by_type: dict[str, list[dict[str, Any]]],
+    node_ext_by_id: dict[str, str],
+    linked_notes: dict[str, list[dict[str, Any]]],
+    field_anomalies: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    node_by_id = {str(n["node_id"]): n for n in nodes}
+    edge_targets_by_src: dict[str, list[str]] = defaultdict(list)
+    total_handoff_edges = 0
+    for etype in sorted(_HANDOFF_EDGE_TYPES):
+        for edge in edges_by_type.get(etype, ()):
+            src_nid = str(edge["src_node_id"])
+            if src_nid not in node_by_id:
+                continue
+            dst_nid = str(edge["dst_node_id"])
+            tgt = node_ext_by_id.get(dst_nid, dst_nid.rsplit(":", 1)[-1]).strip()
+            if tgt:
+                edge_targets_by_src[src_nid].append(tgt)
+                total_handoff_edges += 1
+
+    key_map: dict[str, str] = {}
+    for node in nodes:
+        for raw_k in node["attributes"]:
+            k_str = str(raw_k)
+            key_map.setdefault(k_str.lower(), k_str)
+
+    chosen_target_field: str | None = None
+    allowed_primary = (
+        tuple(k for k in _PRIMARY_HANDOFF_ATTRS if k != "owner_id")
+        if node_type in _MASTER_DIRECTORY_NODE_TYPES
+        else _PRIMARY_HANDOFF_ATTRS
+    )
+    for cand in allowed_primary:
+        actual = key_map.get(cand)
+        if actual is None:
+            continue
+        populated = [
+            str(n["attributes"].get(actual)).strip()
+            for n in nodes
+            if n["attributes"].get(actual) is not None
+            and not isinstance(n["attributes"].get(actual), (dict, list, bool))
+            and str(n["attributes"].get(actual)).strip()
+        ]
+        if len(populated) >= _MIN_OPEN_DOMAIN_NODES or (
+            len(populated) >= 2 and total_handoff_edges >= 2
+        ):
+            chosen_target_field = actual
+            break
+
+    if chosen_target_field is None and node_type not in _MASTER_DIRECTORY_NODE_TYPES:
+        for cand in _SECONDARY_HANDOFF_ATTRS:
+            actual = key_map.get(cand)
+            if actual is None:
+                continue
+            populated = [
+                str(n["attributes"].get(actual)).strip()
+                for n in nodes
+                if n["attributes"].get(actual) is not None
+                and not isinstance(n["attributes"].get(actual), (dict, list, bool))
+                and str(n["attributes"].get(actual)).strip()
+            ]
+            if len(populated) >= _MIN_OPEN_DOMAIN_NODES and len(set(populated)) >= 2:
+                chosen_target_field = actual
+                break
+
+    if chosen_target_field is None and len(edge_targets_by_src) < 3:
+        return None
+
+    stage_key = _select_stage_attr_key(node_type, nodes)
+    excluded_keys = {
+        *({chosen_target_field.lower()} if chosen_target_field is not None else set()),
+        *({stage_key.lower()} if stage_key is not None else set()),
+        *(k.lower() for k in _PRIMARY_HANDOFF_ATTRS),
+        *(k.lower() for k in _APPROVAL_ATTR_CANDIDATES),
+    }
+
+    # Bound conditioning keys to low-to-medium cardinality categorical attributes
+    attr_val_card: dict[str, set[str]] = defaultdict(set)
+    for node in nodes:
+        for raw_k, raw_v in node["attributes"].items():
+            k_str = str(raw_k)
+            if raw_v is None or isinstance(raw_v, (dict, list, bool)):
+                continue
+            if _is_conditioning_attr_key(k_str, excluded_exact=excluded_keys):
+                s_val = str(raw_v).strip().lower()
+                if 1 <= len(s_val) <= 64:
+                    attr_val_card[k_str.lower()].add(s_val)
+    max_card = max(16, len(nodes) // 2 + 1)
+    conditioning_keys = {
+        k_low for k_low, vals in attr_val_card.items() if 1 <= len(vals) <= max_card
+    }
+
+    targets: set[str] = set()
+    target_totals: Counter[str] = Counter()
+    open_workload: Counter[str] = Counter()
+    resolved_by_feature: dict[str, dict[str, Counter[str]]] = defaultdict(
+        lambda: defaultdict(Counter)
+    )
+    token_to_target: dict[str, Counter[str]] = defaultdict(Counter)
+    multi_handoff = sum(1 for tgts in edge_targets_by_src.values() if len(tgts) > 1)
+
+    for node in nodes:
+        nid = str(node["node_id"])
+        attrs = node["attributes"]
+        node_targets: list[str] = []
+        if chosen_target_field is not None:
+            raw_t = attrs.get(chosen_target_field)
+            if raw_t is not None and not isinstance(raw_t, (dict, list, bool)):
+                clean_t = str(raw_t).strip()
+                if clean_t:
+                    node_targets.append(clean_t)
+        for etgt in edge_targets_by_src.get(nid, ()):
+            if etgt not in node_targets:
+                node_targets.append(etgt)
+        if not node_targets:
+            continue
+
+        raw_st = attrs.get(stage_key) if stage_key else attrs.get("status")
+        st_low = str(raw_st or "").strip().lower()
+        is_closed = _stage_lifecycle_bucket(st_low) >= 2 or st_low in _TERMINAL_STATUSES
+        weight = 2 if is_closed else 1
+
+        text_blobs = [str(node["display_name"]), str(attrs.get("description") or "")]
+        for note in linked_notes.get(nid, ()):
+            text_blobs.append(str(note.get("title") or ""))
+
+        for tgt in node_targets:
+            targets.add(tgt)
+            target_totals[tgt] += 1
+            if not is_closed:
+                open_workload[tgt] += 1
+
+            for raw_k, raw_v in attrs.items():
+                k_low = str(raw_k).lower()
+                if (
+                    k_low not in conditioning_keys
+                    or raw_v is None
+                    or isinstance(raw_v, (dict, list, bool))
+                ):
+                    continue
+                v_low = str(raw_v).strip().lower()
+                if v_low:
+                    resolved_by_feature[k_low][v_low][tgt] += weight
+                    text_blobs.append(v_low)
+
+            toks = {
+                w
+                for w in _WORD_RE.findall(" ".join(text_blobs).lower())
+                if len(w) >= 3 and not w.isdigit()
+            }
+            for tok in toks:
+                token_to_target[tok][tgt] += weight
+
+    if not targets:
+        return None
+
+    pruned_tokens: dict[str, dict[str, int]] = {}
+    for tok, cnts in sorted(token_to_target.items()):
+        pruned_tokens[tok] = dict(cnts)
+        if len(pruned_tokens) >= 256:
+            break
+
+    return {
+        "process_id": f"proc_handoff_{nt_slug[:78]}",
+        "process_name": f"{node_type} Queue & Handoff Routing",
+        "process_type": "HANDOFF_ROUTING",
+        "plain_english": (
+            f"Mined from {len(nodes)} {node_type} records and {total_handoff_edges} handoff "
+            f"edge(s) across {len(targets)} target queue(s)/assignee(s)."
+        ),
+        "stages": [
+            {"target": tgt, "record_count": target_totals[tgt], "open_count": open_workload[tgt]}
+            for tgt in sorted(targets)
+        ],
+        "transitions": [
+            {"from": "Intake", "to": "Target Assignment", "count": sum(target_totals.values())},
+            {
+                "from": "Target Assignment",
+                "to": "Resolved",
+                "count": sum(target_totals.values()) - sum(open_workload.values()),
+            },
+        ],
+        "model_config": {
+            "model_type": "empirical_feature_handoff",
+            "node_type": node_type,
+            "node_type_slug": nt_slug,
+            "target_field": chosen_target_field or "assigned_to",
+            "targets": sorted(targets),
+            "target_totals": dict(target_totals),
+            "open_workload": {t: open_workload.get(t, 0) for t in sorted(targets)},
+            "resolved_by_feature": {
+                k: {val: dict(cnts) for val, cnts in sorted(val_map.items())}
+                for k, val_map in sorted(resolved_by_feature.items())
+            },
+            "token_to_target": pruned_tokens,
+            "multi_handoff_records": multi_handoff,
+        },
+        "anomalies": field_anomalies,
+        "empirical_support": len(nodes) + total_handoff_edges,
+        "anomalies_detected": multi_handoff + len(field_anomalies),
+    }
+
+
+def _mine_open_approval_chain_process(
+    node_type: str,
+    nt_slug: str,
+    nodes: list[dict[str, Any]],
+    edges_by_type: dict[str, list[dict[str, Any]]],
+    node_ext_by_id: dict[str, str],
+    field_anomalies: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    node_by_id = {str(n["node_id"]): n for n in nodes}
+    edge_approvers_by_src: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    total_approval_edges = 0
+    for etype in sorted(_APPROVAL_EDGE_TYPES):
+        for edge in edges_by_type.get(etype, ()):
+            src_nid = str(edge["src_node_id"])
+            if src_nid not in node_by_id:
+                continue
+            dst_nid = str(edge["dst_node_id"])
+            approver = node_ext_by_id.get(dst_nid, dst_nid.rsplit(":", 1)[-1]).strip()
+            if approver:
+                edge_approvers_by_src[src_nid].append((approver, edge["attributes"]))
+                total_approval_edges += 1
+
+    key_map: dict[str, str] = {}
+    for node in nodes:
+        for raw_k in node["attributes"]:
+            k_str = str(raw_k)
+            key_map.setdefault(k_str.lower(), k_str)
+
+    chosen_approver_attr: str | None = None
+    for cand in _APPROVAL_ATTR_CANDIDATES:
+        actual = key_map.get(cand)
+        if actual is None:
+            continue
+        cnt = sum(
+            1
+            for n in nodes
+            if n["attributes"].get(actual) is not None and str(n["attributes"].get(actual)).strip()
+        )
+        if cnt >= 2:
+            chosen_approver_attr = actual
+            break
+
+    if total_approval_edges < 2 and chosen_approver_attr is None:
+        return None
+
+    chosen_amount_field: str | None = None
+    for amt_cand in _AMOUNT_ATTR_CANDIDATES:
+        actual_amt = key_map.get(amt_cand)
+        if actual_amt is not None:
+            chosen_amount_field = actual_amt
+            break
+
+    stage_key = _select_stage_attr_key(node_type, nodes)
+    excluded_keys = {
+        *({chosen_approver_attr.lower()} if chosen_approver_attr else set()),
+        *({chosen_amount_field.lower()} if chosen_amount_field else set()),
+        *({stage_key.lower()} if stage_key else set()),
+        *(k.lower() for k in _PRIMARY_HANDOFF_ATTRS),
+        *(k.lower() for k in _APPROVAL_ATTR_CANDIDATES),
+        *(k.lower() for k in _AMOUNT_ATTR_CANDIDATES),
+    }
+
+    approvers: set[str] = set()
+    approver_totals: Counter[str] = Counter()
+    approver_amounts: dict[str, list[float]] = defaultdict(list)
+    approved_by_feature: dict[str, dict[str, Counter[str]]] = defaultdict(
+        lambda: defaultdict(Counter)
+    )
+    token_to_approver: dict[str, Counter[str]] = defaultdict(Counter)
+    chain_transitions: Counter[tuple[str, str]] = Counter()
+
+    for node in nodes:
+        nid = str(node["node_id"])
+        attrs = node["attributes"]
+        seq_approvers: list[str] = [a for a, _ in edge_approvers_by_src.get(nid, ())]
+        if chosen_approver_attr is not None:
+            raw_app = attrs.get(chosen_approver_attr)
+            if isinstance(raw_app, (list, tuple)):
+                for item in _safe_str_list(raw_app):
+                    if item not in seq_approvers:
+                        seq_approvers.append(item)
+            elif raw_app is not None and str(raw_app).strip():
+                app_s = str(raw_app).strip()
+                if app_s not in seq_approvers:
+                    seq_approvers.append(app_s)
+        if not seq_approvers:
+            continue
+
+        node_amt = (
+            _to_float(attrs.get(chosen_amount_field), -1.0)
+            if chosen_amount_field is not None
+            else -1.0
+        )
+        for _, e_attrs in edge_approvers_by_src.get(nid, ()):
+            if node_amt < 0.0 and e_attrs.get("approved_amount") is not None:
+                node_amt = _to_float(e_attrs.get("approved_amount"), -1.0)
+
+        for idx in range(len(seq_approvers) - 1):
+            if seq_approvers[idx] != seq_approvers[idx + 1]:
+                chain_transitions[(seq_approvers[idx], seq_approvers[idx + 1])] += 1
+
+        for app_id in seq_approvers:
+            approvers.add(app_id)
+            approver_totals[app_id] += 1
+            if node_amt >= 0.0:
+                approver_amounts[app_id].append(node_amt)
+            text_parts = [str(node["display_name"])]
+            for raw_k, raw_v in attrs.items():
+                k_str = str(raw_k)
+                if raw_v is None or isinstance(raw_v, (dict, list, bool)):
+                    continue
+                if _is_conditioning_attr_key(k_str, excluded_exact=excluded_keys):
+                    v_low = str(raw_v).strip().lower()
+                    if 1 <= len(v_low) <= 64:
+                        approved_by_feature[k_str.lower()][v_low][app_id] += 1
+                        text_parts.append(v_low)
+            for tok in {
+                w
+                for w in _WORD_RE.findall(" ".join(text_parts).lower())
+                if len(w) >= 3 and not w.isdigit()
+            }:
+                token_to_approver[tok][app_id] += 1
+
+    if not approvers:
+        return None
+
+    amount_tiers: list[dict[str, Any]] = []
+    for app_id, amts in sorted(approver_amounts.items()):
+        ordered = sorted(amts)
+        p95_idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))
+        amount_tiers.append(
+            {
+                "approver": app_id,
+                "min_amount": round(ordered[0], 2),
+                "p95_amount": round(ordered[p95_idx], 2),
+                "max_amount": round(ordered[-1], 2),
+                "count": len(ordered),
+            }
+        )
+    amount_tiers.sort(
+        key=lambda t: (float(t["max_amount"]), float(t["p95_amount"]), str(t["approver"]))
+    )
+
+    transitions: list[dict[str, Any]] = [
+        {"from": src, "to": dst, "count": cnt}
+        for (src, dst), cnt in sorted(chain_transitions.items())
+    ]
+    if not transitions:
+        for app_id in sorted(approvers):
+            transitions.append(
+                {"from": "Submitted", "to": app_id, "count": approver_totals[app_id]}
+            )
+
+    return {
+        "process_id": f"proc_approval_{nt_slug[:77]}",
+        "process_name": f"{node_type} Sign-Off & Approval Chain",
+        "process_type": "APPROVAL_CHAIN",
+        "plain_english": (
+            f"Mined from {len(nodes)} {node_type} records and {total_approval_edges} approval "
+            f"edge(s) across {len(approvers)} approver authority tier(s)."
+        ),
+        "stages": [
+            {"approver": app_id, "approval_count": approver_totals[app_id]}
+            for app_id in sorted(approvers)
+        ],
+        "transitions": transitions,
+        "model_config": {
+            "model_type": "empirical_approval_chain",
+            "node_type": node_type,
+            "node_type_slug": nt_slug,
+            "approvers": sorted(approvers),
+            "approver_totals": dict(approver_totals),
+            "amount_field": chosen_amount_field,
+            "amount_tiers": amount_tiers,
+            "approved_by_feature": {
+                k: {val: dict(cnts) for val, cnts in sorted(val_map.items())}
+                for k, val_map in sorted(approved_by_feature.items())
+            },
+            "token_to_approver": {
+                tok: dict(cnts) for tok, cnts in list(sorted(token_to_approver.items()))[:256]
+            },
+        },
+        "anomalies": field_anomalies,
+        "empirical_support": len(nodes) + total_approval_edges,
+        "anomalies_detected": len(field_anomalies),
+    }
+
+
+def cap_candidate_process_maps(
+    candidate_processes: Sequence[dict[str, Any]],
+    *,
+    max_active: int = _MAX_ACTIVE_PROCESS_MAPS,
+) -> list[dict[str, Any]]:
+    """Bound discovered process maps deterministically (`<= 256`), preserving legacy maps first."""
+    if max_active < 1:
+        raise ValueError(f"max_active must be >= 1, got {max_active}")
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for pm in candidate_processes:
+        by_id[str(pm["process_id"])] = pm
+
+    legacy = sorted(
+        (pm for pid, pm in by_id.items() if pid in _LEGACY_PROCESS_IDS),
+        key=lambda item: str(item["process_id"]),
+    )
+    open_domain = sorted(
+        (pm for pid, pm in by_id.items() if pid not in _LEGACY_PROCESS_IDS),
+        key=lambda item: (-int(item.get("empirical_support", 0)), str(item["process_id"])),
+    )
+    selected = [*legacy, *open_domain][:max_active]
+    return sorted(selected, key=lambda item: str(item["process_id"]))
+
+
 def mine_and_backtest_company_brain(
     pool: ConnectionCheckoutPool,
     tenant_id: str,
@@ -741,9 +1605,15 @@ def mine_and_backtest_company_brain(
                    access_scope
               FROM graphlode_brain.evidence_docs
              WHERE tenant_id = %s
-               AND doc_type IN (
-                   'KnowledgeDoc', 'ContractClause', 'PolicyDoc', 'SOP', 'Runbook',
-                   'WaiverNote', 'ChatterNote', 'TaskNote'
+               AND (
+                   doc_type IN (
+                       'KnowledgeDoc', 'ContractClause', 'PolicyDoc', 'SOP', 'Runbook',
+                       'WaiverNote', 'ChatterNote', 'TaskNote'
+                   )
+                   OR (
+                       linked_node_id IS NOT NULL
+                       AND doc_type NOT IN ('Email', 'EmailMessage', 'VoiceCallTranscript')
+                   )
                )
              ORDER BY evidence_id ASC
              LIMIT %s;
@@ -765,7 +1635,7 @@ def mine_and_backtest_company_brain(
                 policy_docs.append(rec)
             elif dtype in {"WaiverNote", "ChatterNote"}:
                 waiver_evidence_docs.append(rec)
-            elif dtype == "TaskNote" and linked:
+            elif linked:
                 opp_tasks[str(linked)].append(rec)
 
     product_catalog = sorted(
@@ -1261,6 +2131,76 @@ def mine_and_backtest_company_brain(
             )
         )
 
+    if nodes_by_type.get("Quote"):
+        claimed_anomaly_types.add("Quote")
+        quote_approval_edges = [
+            edge for etype in sorted(_APPROVAL_EDGE_TYPES) for edge in edges_by_type.get(etype, ())
+        ]
+        candidate_processes.append(
+            _mine_commercial_quote_approval_process(
+                nodes_by_type["Quote"],
+                candidate_rules,
+                quote_approval_edges,
+                node_ext_by_id,
+                field_anomalies_by_type.get("Quote", []),
+            )
+        )
+
+    # Whole-company open-domain process discovery across arbitrary operational node_types (>= 5)
+    for node_type in sorted(nodes_by_type):
+        if node_type in _LEGACY_COVERED_NODE_TYPES:
+            continue
+        typed_nodes = nodes_by_type[node_type]
+        if len(typed_nodes) < _MIN_OPEN_DOMAIN_NODES:
+            continue
+        nt_slug = _node_type_slug(node_type)
+        nt_anoms = field_anomalies_by_type.get(node_type, [])
+        anoms_attached = False
+
+        stage_key = _select_stage_attr_key(node_type, typed_nodes)
+        if stage_key is not None:
+            candidate_processes.append(
+                _mine_open_stage_workflow_process(
+                    node_type,
+                    nt_slug,
+                    typed_nodes,
+                    stage_key,
+                    opp_tasks,
+                    nt_anoms,
+                )
+            )
+            claimed_anomaly_types.add(node_type)
+            anoms_attached = True
+
+        handoff_pm = _mine_open_handoff_routing_process(
+            node_type,
+            nt_slug,
+            typed_nodes,
+            edges_by_type,
+            node_ext_by_id,
+            opp_tasks,
+            [] if anoms_attached else nt_anoms,
+        )
+        if handoff_pm is not None:
+            candidate_processes.append(handoff_pm)
+            if not anoms_attached and nt_anoms:
+                claimed_anomaly_types.add(node_type)
+                anoms_attached = True
+
+        approval_pm = _mine_open_approval_chain_process(
+            node_type,
+            nt_slug,
+            typed_nodes,
+            edges_by_type,
+            node_ext_by_id,
+            [] if anoms_attached else nt_anoms,
+        )
+        if approval_pm is not None:
+            candidate_processes.append(approval_pm)
+            if not anoms_attached and nt_anoms:
+                claimed_anomaly_types.add(node_type)
+                anoms_attached = True
+
     unclaimed_anoms: list[dict[str, Any]] = []
     for ntype, anoms in sorted(field_anomalies_by_type.items()):
         if ntype not in claimed_anomaly_types:
@@ -1285,6 +2225,11 @@ def mine_and_backtest_company_brain(
                 "anomalies_detected": len(unclaimed_anoms),
             }
         )
+
+    candidate_processes = cap_candidate_process_maps(
+        candidate_processes,
+        max_active=_MAX_ACTIVE_PROCESS_MAPS,
+    )
 
     # Deterministic per-base-id deduplication (never shifts on unrelated earlier rule additions)
     dedup_rules: list[dict[str, Any]] = []
