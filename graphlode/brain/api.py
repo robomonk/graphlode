@@ -18,24 +18,34 @@ from graphlode.brain.models import (
     MAX_BRAIN_INGEST_BYTES,
     MAX_BRAIN_RPC_BYTES,
     BrainAccessCheckRequest,
+    BrainGatewayCheckRequest,
+    BrainHumanCorrectionRequest,
     BrainMineRpcRequest,
     BrainRecommendRequest,
     BrainRetrieveRequest,
     BrainRouteRequest,
+    BrainSkillUpsertResponse,
     BrainVerifyRequest,
     CanonicalBrainIngestionBundle,
+    SkillUpsertRequest,
 )
 from graphlode.brain.runtime import (
     build_verify_trace_tags,
+    check_hard_gateway,
     recommend_brain_action,
     record_brain_trajectory,
+    record_human_correction,
     route_from_process_map,
 )
 from graphlode.brain.savepoint import (
     verify_data_access_savepoint,
     verify_payload_savepoint,
 )
-from graphlode.brain.store import retrieve_evidence_docs, upsert_brain_bundle
+from graphlode.brain.store import (
+    retrieve_evidence_docs,
+    upsert_brain_bundle,
+    upsert_domain_skill_draft,
+)
 from graphlode.db.errors import GraphlodeConstraintError
 from graphlode.db.tx import validate_access_scopes
 from graphlode.runtime.vllm_client import VllmInferenceClient
@@ -355,6 +365,104 @@ def create_brain_router(
             )
         except ValidationError as exc:
             return _validation_error_response(exc)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/gateway_check", dependencies=[Depends(internal_token_dep)])
+    async def post_brain_gateway_check(request: Request) -> JSONResponse:
+        decoded, err_resp = await _read_bounded_json_object(request, max_bytes=MAX_BRAIN_RPC_BYTES)
+        if err_resp is not None:
+            return err_resp
+        assert decoded is not None
+        try:
+            req = BrainGatewayCheckRequest.model_validate(decoded)
+            resp = await run_in_threadpool(
+                check_hard_gateway,
+                _resolve_pool(pool),
+                req,
+                access_scopes=server_rpc_scopes,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(exc)
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/skills/upsert", dependencies=[Depends(internal_token_dep)])
+    async def post_brain_skills_upsert(request: Request) -> JSONResponse:
+        decoded, err_resp = await _read_bounded_json_object(request, max_bytes=MAX_BRAIN_RPC_BYTES)
+        if err_resp is not None:
+            return err_resp
+        assert decoded is not None
+        try:
+            req = SkillUpsertRequest.model_validate(decoded)
+            if req.tenant_id is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "tenant_id is required on /rpc/v1/brain/skills/upsert"},
+                )
+            skill_rec = await run_in_threadpool(
+                upsert_domain_skill_draft,
+                _resolve_pool(pool),
+                tenant_id=req.tenant_id,
+                skill=req.skill,
+                actor=req.actor,
+                policy_fingerprint_sha256=req.policy_fingerprint_sha256,
+                note=req.note,
+                access_scopes=server_rpc_scopes,
+            )
+            resp = BrainSkillUpsertResponse(skill=skill_rec)
+        except ValidationError as exc:
+            return _validation_error_response(exc)
+        except PermissionError as exc:
+            return JSONResponse(status_code=403, content={"detail": str(exc)})
+        except GraphlodeConstraintError as exc:
+            return constraint_error_json(exc)
+        except psycopg.errors.ForeignKeyViolation as exc:
+            constraint = getattr(getattr(exc, "diag", None), "constraint_name", "") or ""
+            if constraint.endswith("_tenant_id_fkey"):
+                return JSONResponse(
+                    status_code=404,
+                    content={"detail": "Unknown tenant_id"},
+                )
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Foreign key reference error in skill upsert"},
+            )
+        except (psycopg.errors.CheckViolation, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/corrections", dependencies=[Depends(internal_token_dep)])
+    async def post_brain_corrections(request: Request) -> JSONResponse:
+        decoded, err_resp = await _read_bounded_json_object(request, max_bytes=MAX_BRAIN_RPC_BYTES)
+        if err_resp is not None:
+            return err_resp
+        assert decoded is not None
+        if trajectory_sink is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "TrajectorySink is not configured for human corrections"},
+            )
+        try:
+            req = BrainHumanCorrectionRequest.model_validate(decoded)
+            resp = await run_in_threadpool(
+                record_human_correction,
+                _resolve_pool(pool),
+                req,
+                actor="rpc:brain_correction",
+                trajectory_sink=trajectory_sink,
+                access_scopes=server_rpc_scopes,
+            )
+        except ValidationError as exc:
+            return _validation_error_response(exc)
+        except PermissionError as exc:
+            return JSONResponse(status_code=403, content={"detail": str(exc)})
         except GraphlodeConstraintError as exc:
             return constraint_error_json(exc)
         except ValueError as exc:

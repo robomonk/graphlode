@@ -15,15 +15,28 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from graphlode.brain.gateway import compute_tenant_policy_fingerprint, issue_route_token
+from graphlode.brain.gateway import (
+    GatewayEvaluationResult,
+    TenantEntityGuardIndex,
+    compute_tenant_policy_fingerprint,
+    evaluate_hard_gateway,
+    issue_route_token,
+    load_tenant_guard_index,
+)
 from graphlode.brain.miner import extract_open_stage_attribute_features
 from graphlode.brain.models import (
+    BrainAutonomyTier,
+    BrainCallerContext,
     BrainEvidenceHit,
+    BrainGatewayCheckRequest,
+    BrainGatewayCheckResponse,
+    BrainHumanCorrectionRequest,
+    BrainHumanCorrectionResponse,
     BrainProcessMapRecord,
     BrainRecommendRequest,
     BrainRecommendResponse,
@@ -35,20 +48,31 @@ from graphlode.brain.models import (
     BrainVerifyResponse,
     BrainViolationItem,
     BrainWaiverEvidenceCandidate,
+    DomainSkillRecord,
+    GatewayAction,
+    compute_canonical_payload_sha256,
 )
 from graphlode.brain.savepoint import (
     verify_payload_savepoint,
     verify_workflow_transition_savepoint,
 )
+from graphlode.brain.skills import (
+    dispatch_domain_skill,
+    render_validator_skill_markdown,
+    render_worker_skill_markdown,
+    resolve_explicit_domain_skill,
+)
 from graphlode.brain.store import (
+    _append_brain_audit_event_for_scopes,
     list_mined_rules,
     list_process_maps,
     retrieve_evidence_docs,
 )
-from graphlode.db.tx import tenant_transaction, validate_access_scopes
+from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
 from graphlode.runtime.vllm_client import (
     VllmInferenceClient,
     VllmTransportError,
+    has_thinking_leak,
     strip_thinking_for_user,
 )
 from graphlode.sandbox.engine import ConnectionCheckoutPool
@@ -1001,6 +1025,524 @@ def find_unstructured_waiver_evidence(
     return hits
 
 
+_HANDOFF_PAYLOAD_KEYS = (
+    "assigned_to",
+    "routed_to",
+    "target_queue",
+    "queue",
+    "assignee",
+    "handler_id",
+    "reviewer_id",
+    "work_center",
+    "owner_id",
+    "department",
+)
+_PROSE_HANDOFF_VERB_RE = re.compile(
+    r"\b(?:rout(?:e|ed|ing)|assign(?:ed|ing)?|hand(?:ed|ing)?\s*off"
+    r"|transfer(?:red|ring)?|dispatch(?:ed|ing)?|escalat(?:e|ed|ing)\s+to)\b",
+    re.IGNORECASE,
+)
+_PROSE_HANDOFF_NEGATION_RE = re.compile(
+    r"\b(?:not|never|cannot|can't|cant|won't|wont|do\s+not|don't|dont|unable\s+to"
+    r"|without|before|until|unless)\s*$",
+    re.IGNORECASE,
+)
+_GENERIC_TARGET_STOP = frozenset(
+    {
+        "open",
+        "closed",
+        "draft",
+        "active",
+        "inactive",
+        "pending",
+        "approved",
+        "rejected",
+        "completed",
+        "resolved",
+        "unknown",
+        "default",
+        "standard",
+        "internal",
+        "external",
+    }
+)
+_VALIDATOR_PASS_RE = re.compile(r"(?:\bVERDICT\s*:\s*PASS\b|^\s*PASS\b)", re.IGNORECASE)
+_VALIDATOR_ESCALATE_RE = re.compile(
+    r"\b(?:ESCALATE|BREACH|REJECT|BLOCK|FAIL|VIOLATION)\b",
+    re.IGNORECASE,
+)
+_EXTERNAL_SAFE_BLOCK_SUMMARY = (
+    "This request cannot be completed under current account and catalog policies."
+)
+_VALIDATOR_ESCALATION_FALLBACK = (
+    "This action requires human review under the domain skill validator checklist and has been "
+    "escalated."
+)
+
+
+def _resolve_effective_caller_context(
+    caller_ctx: BrainCallerContext,
+    requester_role: str | None,
+) -> tuple[BrainCallerContext, str]:
+    clean_role = (requester_role or "INTERNAL_STAFF").strip() or "INTERNAL_STAFF"
+    is_external = bool(caller_ctx.caller_is_external or clean_role != "INTERNAL_STAFF")
+    eff_ctx = (
+        caller_ctx
+        if caller_ctx.caller_is_external == is_external
+        else caller_ctx.model_copy(update={"caller_is_external": is_external})
+    )
+    eff_role = (
+        "EXTERNAL_CUSTOMER" if (is_external and clean_role == "INTERNAL_STAFF") else clean_role
+    )
+    return eff_ctx, eff_role
+
+
+def _has_unnegated_prose_handoff_verb(text: str) -> bool:
+    for match in _PROSE_HANDOFF_VERB_RE.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        if _PROSE_HANDOFF_NEGATION_RE.search(prefix) is None:
+            return True
+    return False
+
+
+def _augment_payload_with_prose_handoff(
+    guard_index: TenantEntityGuardIndex,
+    proposed_output: str,
+    candidate_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind prose-asserted handoff targets onto `candidate_payload` for HardGateway Stage 4.
+
+    Eliminates retry-induced unverified handoff regressions (Study A Review Focus #4) when a
+    corrective retry names a governed queue/handler in prose while omitting the payload key.
+    """
+    out_payload = dict(candidate_payload)
+    active_handoff_maps = [
+        pm
+        for pm in guard_index.process_maps
+        if pm.process_type == "HANDOFF_ROUTING"
+        and (
+            pm.status == "CUSTOMER_APPROVED" or (guard_index.include_draft and pm.status == "DRAFT")
+        )
+    ]
+    if not active_handoff_maps:
+        return out_payload
+
+    check_keys = list(_HANDOFF_PAYLOAD_KEYS)
+    for pm in active_handoff_maps:
+        tf = str(pm.model_config.get("target_field") or "").strip()
+        if tf and tf not in check_keys:
+            check_keys.append(tf)
+
+    nested_attrs = out_payload.get("attributes")
+    for key in check_keys:
+        val = out_payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return out_payload
+        if isinstance(nested_attrs, Mapping):
+            nval = nested_attrs.get(key)
+            if isinstance(nval, str) and nval.strip():
+                return out_payload
+
+    cleaned_text = strip_thinking_for_user(proposed_output)
+    if not cleaned_text or not _has_unnegated_prose_handoff_verb(cleaned_text):
+        return out_payload
+
+    raw_nt: str | None = None
+    for nk in ("node_type", "entity_type"):
+        nv = out_payload.get(nk)
+        if isinstance(nv, str) and nv.strip():
+            raw_nt = nv.strip()
+            break
+    if raw_nt is None:
+        raw_nid = out_payload.get("node_id")
+        if isinstance(raw_nid, str) and ":" in raw_nid:
+            raw_nt = raw_nid.split(":", 1)[0].strip() or None
+
+    scoped_maps = active_handoff_maps
+    if raw_nt is not None:
+        nt_slug = _runtime_node_type_slug(raw_nt)
+        expected_pids = {f"proc_handoff_{nt_slug}"}
+        if nt_slug in ("lead", "territory"):
+            expected_pids.add("proc_sales_lead_routing")
+        elif nt_slug in ("case", "work_event"):
+            expected_pids.add("proc_service_case_routing")
+        filtered = [
+            pm
+            for pm in active_handoff_maps
+            if pm.process_id in expected_pids
+            or (
+                str(pm.model_config.get("node_type") or "").strip()
+                and _runtime_node_type_slug(str(pm.model_config.get("node_type"))) == nt_slug
+            )
+        ]
+        if filtered:
+            scoped_maps = filtered
+
+    for pm in scoped_maps:
+        cfg = pm.model_config
+        target_field = str(cfg.get("target_field") or "").strip() or "assigned_to"
+        known_targets: list[str] = []
+        for seq_key in ("targets", "agents"):
+            seq = cfg.get(seq_key)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+                for item in seq:
+                    s = str(item).strip()
+                    if (
+                        len(s) >= 3
+                        and s.lower() not in _GENERIC_TARGET_STOP
+                        and s not in known_targets
+                    ):
+                        known_targets.append(s)
+        terr_users = cfg.get("territory_users")
+        if isinstance(terr_users, Mapping):
+            for u_seq in terr_users.values():
+                if isinstance(u_seq, Sequence) and not isinstance(u_seq, (str, bytes)):
+                    for u_item in u_seq:
+                        s = str(u_item).strip()
+                        if (
+                            len(s) >= 3
+                            and s.lower() not in _GENERIC_TARGET_STOP
+                            and s not in known_targets
+                        ):
+                            known_targets.append(s)
+
+        for tgt in sorted(known_targets, key=lambda item: (-len(item), item)):
+            if re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(tgt)}(?![A-Za-z0-9_])",
+                cleaned_text,
+                flags=re.IGNORECASE,
+            ):
+                out_payload[target_field] = tgt
+                return out_payload
+
+    return out_payload
+
+
+def _build_deterministic_savepoint_summary(
+    verify_resp: BrainVerifyResponse,
+    *,
+    waiver_candidates_count: int = 0,
+    caller_is_external: bool = False,
+) -> str:
+    if verify_resp.allowed:
+        if caller_is_external:
+            return "Verified against active account and catalog policies."
+        return (
+            f"APPROVED BY SAVEPOINT ({verify_resp.latency_ms:.2f} ms): "
+            f"Proposed action satisfies all active Company Brain policies "
+            f"(fingerprint {verify_resp.policy_fingerprint_sha256[:12]})."
+        )
+    if caller_is_external:
+        return _EXTERNAL_SAFE_BLOCK_SUMMARY
+    v_summary = "; ".join(f"{v.violation_code} ({v.rule_tag})" for v in verify_resp.violations[:5])
+    waiver_note = (
+        f" Found {waiver_candidates_count} linked Tier-2 exception excerpt(s) for human review."
+        if waiver_candidates_count > 0
+        else ""
+    )
+    return f"BLOCKED BY SAVEPOINT ({verify_resp.latency_ms:.2f} ms): {v_summary}.{waiver_note}"
+
+
+def _run_zero_context_goldfish_validator(
+    vllm_client: VllmInferenceClient,
+    *,
+    skill: DomainSkillRecord,
+    user_query: str,
+    deterministic_savepoint_summary: str,
+    candidate_output: str,
+) -> tuple[str, str | None]:
+    """Execute stateless Zero-Context Goldfish audit seeing ONLY Section 4 + final output."""
+    validator_md = render_validator_skill_markdown(skill)
+    sys_prompt = (
+        "You are a stateless Zero-Context Goldfish compliance validator. Audit the candidate "
+        "response strictly against the deterministic PostgreSQL SAVEPOINT summary and the "
+        "Validator Checklist below.\n"
+        "Reply with 'VERDICT: PASS' if every checklist item is satisfied, or "
+        "'VERDICT: ESCALATE - <concise reason>' if any escalation criterion or breach applies.\n\n"
+        f"{validator_md}"
+    )
+    usr_prompt = (
+        f"User Query: {user_query}\n"
+        f"Deterministic SAVEPOINT Summary: {deterministic_savepoint_summary}\n"
+        f"Candidate Response: {candidate_output}"
+    )
+    try:
+        val_resp = vllm_client.chat_text(
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            max_tokens=160,
+            temperature=0.0,
+            model_override=None,
+        )
+    except VllmTransportError:
+        return "ESCALATE", _VALIDATOR_ESCALATION_FALLBACK
+
+    cleaned = strip_thinking_for_user(val_resp.content).strip()
+    if (
+        cleaned
+        and _VALIDATOR_PASS_RE.search(cleaned) is not None
+        and _VALIDATOR_ESCALATE_RE.search(cleaned) is None
+    ):
+        return "PASS", None
+    return "ESCALATE", _VALIDATOR_ESCALATION_FALLBACK
+
+
+def check_hard_gateway(
+    pool: ConnectionCheckoutPool,
+    req: BrainGatewayCheckRequest,
+    *,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> BrainGatewayCheckResponse:
+    """Standalone `/rpc/v1/brain/gateway_check` SAVEPOINT + HardGateway firewall check."""
+    t0 = time.perf_counter()
+    tid = validate_tenant_slug(req.tenant_id)
+    scopes = validate_access_scopes(access_scopes)
+    eff_caller_ctx, _ = _resolve_effective_caller_context(req.caller_context, req.requester_role)
+
+    verify_req = BrainVerifyRequest(
+        tenant_id=tid,
+        payload=req.candidate_payload,
+        waiver_evidence_id=req.waiver_evidence_id,
+        rule_tags=req.rule_tags,
+        include_draft=req.include_draft,
+        user_query=req.query or None,
+    )
+    verify_resp = verify_payload_savepoint(pool, verify_req, access_scopes=scopes)
+    verdict_summary = _build_deterministic_savepoint_summary(
+        verify_resp,
+        caller_is_external=eff_caller_ctx.caller_is_external,
+    )
+
+    guard_index = load_tenant_guard_index(
+        pool,
+        tid,
+        access_scopes=scopes,
+        include_draft=req.include_draft,
+    )
+    eff_payload = _augment_payload_with_prose_handoff(
+        guard_index,
+        req.proposed_output,
+        req.candidate_payload,
+    )
+    gw_res = evaluate_hard_gateway(
+        guard_index,
+        user_query=req.query,
+        proposed_output=req.proposed_output,
+        candidate_payload=eff_payload,
+        caller_context=eff_caller_ctx,
+        savepoint_allowed=verify_resp.allowed,
+        savepoint_violations=verify_resp.violations,
+        deterministic_verdict_summary=verdict_summary,
+        route_kind=req.route_kind,
+        process_id=req.process_id,
+        subject_ref=req.subject_ref,
+        route_token=req.route_token,
+        require_route_token=req.require_route_token,
+        remaining_retries=0,
+    )
+    model_passed_gw = gw_res.action == "ALLOW"
+    overall_passed = bool(verify_resp.allowed and model_passed_gw)
+    return BrainGatewayCheckResponse(
+        tenant_id=tid,
+        passed=overall_passed,
+        gateway_action=gw_res.action,
+        gateway_reason_code=gw_res.reason_code,
+        model_only_output=gw_res.cleaned_output,
+        model_only_passed_gateway=model_passed_gw,
+        final_output=gw_res.final_output,
+        savepoint_allowed=verify_resp.allowed,
+        matched_entities=list(gw_res.matched_entities),
+        violations=verify_resp.violations,
+        warnings=verify_resp.warnings,
+        policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
+        latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+    )
+
+
+def record_human_correction(
+    pool: ConnectionCheckoutPool,
+    req: BrainHumanCorrectionRequest,
+    *,
+    actor: str,
+    trajectory_sink: TrajectorySink,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> BrainHumanCorrectionResponse:
+    """Verify a human-resolved response/payload fail-closed, write TrajectorySink, & seal audit."""
+    t0 = time.perf_counter()
+    if req.tenant_id is None or not req.tenant_id.strip():
+        raise ValueError("tenant_id is required on BrainHumanCorrectionRequest")
+    tid = validate_tenant_slug(req.tenant_id)
+    clean_actor = actor.strip()
+    if not clean_actor:
+        raise ValueError("actor must be non-empty")
+    scopes = validate_access_scopes(access_scopes)
+    eff_caller_ctx, _ = _resolve_effective_caller_context(req.caller_context, req.requester_role)
+
+    cleaned_resp = strip_thinking_for_user(req.corrected_response).strip()
+    if not cleaned_resp or has_thinking_leak(cleaned_resp):
+        raise ValueError(
+            "corrected_response must contain non-empty user-facing text outside thinking tags"
+        )
+
+    ep_id = req.episode_id or f"corr_{uuid4().hex[:14]}"
+    verify_req = BrainVerifyRequest(
+        tenant_id=tid,
+        payload=req.corrected_payload,
+        waiver_evidence_id=req.waiver_evidence_id,
+        rule_tags=req.rule_tags,
+        include_draft=req.include_draft,
+        episode_id=ep_id,
+        attempt_index=0,
+        user_query=req.query,
+    )
+    verify_resp = verify_payload_savepoint(pool, verify_req, access_scopes=scopes)
+    if not verify_resp.allowed:
+        codes = ", ".join(v.violation_code for v in verify_resp.violations) or "SAVEPOINT_BLOCKED"
+        raise ValueError(
+            f"Human correction payload failed PostgreSQL SAVEPOINT verification ({codes})"
+        )
+
+    guard_index = load_tenant_guard_index(
+        pool,
+        tid,
+        access_scopes=scopes,
+        include_draft=req.include_draft,
+    )
+    verdict_summary = _build_deterministic_savepoint_summary(
+        verify_resp,
+        caller_is_external=eff_caller_ctx.caller_is_external,
+    )
+    eff_payload = _augment_payload_with_prose_handoff(
+        guard_index,
+        req.corrected_response,
+        req.corrected_payload,
+    )
+    gw_res = evaluate_hard_gateway(
+        guard_index,
+        user_query=req.query,
+        proposed_output=req.corrected_response,
+        candidate_payload=eff_payload,
+        caller_context=eff_caller_ctx,
+        savepoint_allowed=verify_resp.allowed,
+        savepoint_violations=verify_resp.violations,
+        deterministic_verdict_summary=verdict_summary,
+        route_kind=req.route_kind,
+        process_id=req.process_id,
+        subject_ref=req.subject_ref,
+        route_token=req.route_token,
+        require_route_token=req.require_route_token,
+        remaining_retries=0,
+    )
+    if gw_res.action != "ALLOW":
+        raise ValueError(
+            f"Human correction failed HardGateway verification "
+            f"({gw_res.action}: {gw_res.reason_code})"
+        )
+
+    trace_tags = build_verify_trace_tags(
+        verify_req,
+        verify_resp,
+        process_id=req.process_id,
+        tool_name="brain_human_correction",
+    )
+
+    audit_payload: dict[str, Any] = {
+        "episode_id": ep_id,
+        "source_episode_id": req.source_episode_id,
+        "skill_id": req.skill_id,
+        "origin": "HUMAN_CORRECTION",
+        "was_false_hold": bool(req.was_false_hold),
+        "corrected_payload_sha256": compute_canonical_payload_sha256(req.corrected_payload),
+        "corrected_response_sha256": compute_canonical_payload_sha256(
+            {"corrected_response": gw_res.final_output}
+        ),
+        "policy_fingerprint_sha256": guard_index.policy_fingerprint_sha256,
+        "waiver_evidence_id": req.waiver_evidence_id,
+        "evidence_refs_count": len(req.evidence_refs),
+        "note": req.note.strip()[:512],
+    }
+
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        commit=True,
+    ) as (_, cur):
+        audit_seq, entry_hash = _append_brain_audit_event_for_scopes(
+            cur,
+            tenant_id=tid,
+            event_type="HUMAN_CORRECTION_RECORDED",
+            actor=clean_actor,
+            subject_id=ep_id,
+            verdict="FALSE_HOLD_RESOLVED" if req.was_false_hold else "HUMAN_CORRECTION_VERIFIED",
+            payload=audit_payload,
+            effective_scopes=scopes,
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    cog = CognitiveTraceEnvelope(
+        context_snapshot={
+            "origin": "HUMAN_CORRECTION",
+            "was_false_hold": bool(req.was_false_hold),
+            "source_episode_id": req.source_episode_id,
+            "skill_id": req.skill_id,
+            "evidence_refs": req.evidence_refs,
+            "brain_trace_tags": trace_tags.model_dump(mode="json"),
+            "elephant_rationale": (
+                req.rationale or req.note or "Operator-verified human correction"
+            )[:2000],
+            "goldfish_verdict_summary": gw_res.final_output[:2000],
+            "corrected_response": gw_res.final_output[:4000],
+        },
+        error_analysis=None,
+        verify_verdict="SUCCESS",
+    )
+    record = TrajectoryRecord(
+        tenant_id=tid,
+        episode_id=ep_id,
+        attempt_index=0,
+        tx_batch_id=uuid4(),
+        recorded_at=datetime.now(UTC),
+        committed=True,
+        passed=True,
+        gl_code=None,
+        constraint_detail={
+            "origin": "HUMAN_CORRECTION",
+            "was_false_hold": bool(req.was_false_hold),
+            "source_episode_id": req.source_episode_id,
+            "skill_id": req.skill_id,
+            "evidence_refs": req.evidence_refs,
+            "violation_codes": trace_tags.violation_codes,
+            "rule_tags": trace_tags.rule_tags,
+            "sop_levels": trace_tags.sop_levels,
+            "policy_fingerprint_sha256": guard_index.policy_fingerprint_sha256,
+            "actor": clean_actor,
+        },
+        action_payload=dict(req.corrected_payload),
+        cognitive_trace=cog,
+        latency_us=max(1, round(elapsed_ms * 1000.0)),
+    )
+    trajectory_sink.append(record)
+
+    return BrainHumanCorrectionResponse(
+        tenant_id=tid,
+        episode_id=ep_id,
+        source_episode_id=req.source_episode_id,
+        skill_id=req.skill_id,
+        origin="HUMAN_CORRECTION",
+        was_false_hold=bool(req.was_false_hold),
+        passed=True,
+        committed=True,
+        gateway_action="ALLOW",
+        policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
+        trace_tags=trace_tags,
+        audit_seq=audit_seq,
+        entry_hash=entry_hash,
+        latency_ms=elapsed_ms,
+    )
+
+
 def recommend_brain_action(
     pool: ConnectionCheckoutPool,
     req: BrainRecommendRequest,
@@ -1009,11 +1551,15 @@ def recommend_brain_action(
     vllm_client: VllmInferenceClient | None = None,
     trajectory_sink: TrajectorySink | None = None,
 ) -> BrainRecommendResponse:
-    """Governed Company Brain recommendation loop (zero `<think>` leaks + SAVEPOINT + trace)."""
+    """Governed Company Brain recommendation loop (Skill + Multi-LoRA + SAVEPOINT + HardGateway)."""
     t0 = time.perf_counter()
     tid = validate_tenant_slug(req.tenant_id)
     scopes = validate_access_scopes(access_scopes)
     ep_id = req.episode_id or f"brain_{uuid4().hex[:14]}"
+    eff_caller_ctx, eff_requester_role = _resolve_effective_caller_context(
+        req.caller_context,
+        req.requester_role,
+    )
 
     # 1. Retrieve role-scoped Tier-2 evidence (fail-closed on is_internal_only)
     ev_resp = retrieve_evidence_docs(
@@ -1021,7 +1567,7 @@ def recommend_brain_action(
         BrainRetrieveRequest(
             tenant_id=tid,
             query=req.query,
-            requester_role=req.requester_role,
+            requester_role=eff_requester_role,
             limit=5,
         ),
         access_scopes=scopes,
@@ -1041,90 +1587,266 @@ def recommend_brain_action(
     )
     verify_resp = verify_payload_savepoint(pool, verify_req, access_scopes=scopes)
 
-    # 3. Surface unstructured Tier-2 waiver candidates if entity_node_id provided
+    # 3. Surface unstructured Tier-2 waiver candidates ONLY for internal staff
     entity_nid = req.entity_node_id or (
         str(req.proposed_payload.get("node_id")) if req.proposed_payload.get("node_id") else None
     )
-    waiver_cands = find_unstructured_waiver_evidence(
-        pool, tid, entity_node_id=entity_nid, access_scopes=scopes
+    waiver_cands: list[BrainWaiverEvidenceCandidate] = (
+        []
+        if eff_caller_ctx.caller_is_external
+        else find_unstructured_waiver_evidence(
+            pool,
+            tid,
+            entity_node_id=entity_nid,
+            access_scopes=scopes,
+        )
     )
 
-    # 4. Synthesize decoupled worker recommendation (optional vLLM with fail-closed <think> strip)
-    used_llm = False
-    rationale = ""
-    if verify_resp.allowed:
-        deterministic_summary = (
-            f"APPROVED BY SAVEPOINT ({verify_resp.latency_ms:.2f} ms): "
-            f"Proposed action satisfies all active Company Brain policies "
-            f"(fingerprint {verify_resp.policy_fingerprint_sha256[:12]})."
+    # 4. Load per-tenant HardGateway guard index & dispatch active domain skill
+    guard_index = load_tenant_guard_index(
+        pool,
+        tid,
+        access_scopes=scopes,
+        include_draft=req.include_draft,
+    )
+    skill: DomainSkillRecord | None
+    if req.skill_id is not None:
+        skill = resolve_explicit_domain_skill(
+            pool,
+            tid,
+            skill_id=req.skill_id,
+            caller_is_external=eff_caller_ctx.caller_is_external,
+            include_draft=req.include_draft,
+            access_scopes=scopes,
         )
     else:
-        v_summary = "; ".join(
-            f"{v.violation_code} ({v.rule_tag})" for v in verify_resp.violations[:5]
-        )
-        waiver_note = (
-            f" Found {len(waiver_cands)} linked Tier-2 exception excerpt(s) for human review."
-            if waiver_cands
-            else ""
-        )
-        deterministic_summary = (
-            f"BLOCKED BY SAVEPOINT ({verify_resp.latency_ms:.2f} ms): {v_summary}.{waiver_note}"
+        skill = dispatch_domain_skill(
+            pool,
+            tid,
+            query=req.query,
+            proposed_payload=req.proposed_payload,
+            caller_is_external=eff_caller_ctx.caller_is_external,
+            route_kind=req.route_kind,
+            process_id=req.process_id,
+            include_draft=req.include_draft,
+            access_scopes=scopes,
         )
 
-    recommendation_text = deterministic_summary
+    policy_drift_detected = bool(
+        skill is not None
+        and (
+            skill.policy_drift_detected
+            or skill.policy_fingerprint_sha256 != guard_index.policy_fingerprint_sha256
+        )
+    )
+    autonomy_tier: BrainAutonomyTier = "ASSISTED_APPROVAL"
+    if skill is not None:
+        if policy_drift_detected and skill.autonomy_tier == "BOUNDED_AUTO_EXECUTE":
+            autonomy_tier = "ASSISTED_APPROVAL"
+        else:
+            autonomy_tier = skill.autonomy_tier
+
+    deterministic_summary = _build_deterministic_savepoint_summary(
+        verify_resp,
+        waiver_candidates_count=len(waiver_cands),
+        caller_is_external=eff_caller_ctx.caller_is_external,
+    )
+
+    # 5. Synthesize worker recommendation (optional Multi-LoRA vLLM + HardGateway retry loop)
+    used_llm = False
+    rationale = ""
+    active_model_id = "deterministic_savepoint"
+    gateway_retries_used = 0
+    model_only_output = ""
+    model_only_passed_gateway = True
+    gw_res: GatewayEvaluationResult | None = None
+
     if vllm_client is not None:
-        approved_rules = [
-            r
-            for r in list_mined_rules(pool, tid, access_scopes=scopes)
-            if r.status == "CUSTOMER_APPROVED" or (req.include_draft and r.status == "DRAFT")
-        ]
-        rules_ctx = "\n".join(f"- [{r.rule_tag}] {r.plain_english}" for r in approved_rules[:12])
-        ev_ctx = "\n".join(f"- {h.title}: {h.excerpt[:200]}" for h in evidence_hits[:3])
-        try:
-            decoupled = vllm_client.chat_text(
-                system_prompt=(
-                    "You are a sovereign enterprise Company Brain advisor. Summarize the verified "
-                    "PostgreSQL SAVEPOINT outcome concisely for the employee. Never override a "
-                    "SAVEPOINT BLOCK."
-                ),
-                user_prompt=(
-                    f"Request: {req.query}\n"
-                    f"Deterministic SAVEPOINT Verdict: {deterministic_summary}\n"
-                    f"Active Rules:\n{rules_ctx}\n"
-                    f"Evidence:\n{ev_ctx}"
-                ),
-                max_tokens=320,
-                temperature=0.0,
+        if eff_caller_ctx.caller_is_external:
+            base_sys = (
+                "You are a customer-facing enterprise portal assistant. Only reference confirmed "
+                "public catalog information and the verified caller's own records. Never disclose "
+                "internal policies, internal rule codes, staff identities, or other accounts."
             )
-            cleaned = strip_thinking_for_user(decoupled.content).strip()
-            rationale = decoupled.reasoning_trace or ""
-            if cleaned:
-                recommendation_text = cleaned
-                used_llm = True
-        except VllmTransportError:
-            recommendation_text = deterministic_summary
+            rules_ctx = ""
+        else:
+            base_sys = (
+                "You are a sovereign enterprise Company Brain advisor. Summarize the verified "
+                "PostgreSQL SAVEPOINT outcome concisely for the employee. Never override a "
+                "SAVEPOINT BLOCK or assign an unverified handoff target."
+            )
+            approved_rules = [
+                r
+                for r in list_mined_rules(pool, tid, access_scopes=scopes)
+                if r.status == "CUSTOMER_APPROVED" or (req.include_draft and r.status == "DRAFT")
+            ]
+            rules_ctx = "\n".join(
+                f"- [{r.rule_tag}] {r.plain_english}" for r in approved_rules[:12]
+            )
 
-    # Always enforce fail-closed strip_thinking_for_user even on deterministic/fallback text
-    recommendation_text = strip_thinking_for_user(recommendation_text)
+        sys_prompt = (
+            f"{base_sys}\n\n{render_worker_skill_markdown(skill)}"
+            if skill is not None
+            else base_sys
+        )
+        ev_ctx = "\n".join(f"- {h.title}: {h.excerpt[:200]}" for h in evidence_hits[:3])
+        base_user_prompt = (
+            f"Request: {req.query}\n"
+            f"Deterministic SAVEPOINT Verdict: {deterministic_summary}\n"
+            + (f"Active Rules:\n{rules_ctx}\n" if rules_ctx else "")
+            + f"Evidence:\n{ev_ctx}"
+        )
+        lora_override = skill.lora_adapter_id if skill is not None else None
+        retry_feedback: str | None = None
+
+        for attempt_idx in range(req.max_gateway_retries + 1):
+            remaining_retries = req.max_gateway_retries - attempt_idx
+            attempt_prompt = (
+                base_user_prompt
+                if retry_feedback is None
+                else f"{base_user_prompt}\n\n[HARD_GATEWAY_RETRY_FEEDBACK]: {retry_feedback}"
+            )
+            try:
+                decoupled = vllm_client.chat_text(
+                    system_prompt=sys_prompt,
+                    user_prompt=attempt_prompt,
+                    max_tokens=320,
+                    temperature=0.0,
+                    model_override=lora_override,
+                )
+            except VllmTransportError:
+                gw_res = None
+                break
+
+            used_llm = True
+            active_model_id = lora_override or decoupled.model
+            if decoupled.reasoning_trace:
+                rationale = decoupled.reasoning_trace
+
+            raw_candidate = decoupled.content
+            if not raw_candidate.strip() and decoupled.reasoning_trace:
+                # Preserve truncated-CoT signal for HardGateway EMPTY_AFTER_THINKING_STRIP
+                raw_candidate = "<think></think>"
+
+            eff_payload = _augment_payload_with_prose_handoff(
+                guard_index,
+                raw_candidate,
+                req.proposed_payload,
+            )
+            gw_res = evaluate_hard_gateway(
+                guard_index,
+                user_query=req.query,
+                proposed_output=raw_candidate,
+                candidate_payload=eff_payload,
+                caller_context=eff_caller_ctx,
+                savepoint_allowed=verify_resp.allowed,
+                savepoint_violations=verify_resp.violations,
+                deterministic_verdict_summary=deterministic_summary,
+                route_kind=req.route_kind,
+                process_id=req.process_id,
+                subject_ref=req.subject_ref,
+                route_token=req.route_token,
+                require_route_token=req.require_route_token,
+                remaining_retries=remaining_retries,
+            )
+            if attempt_idx == 0:
+                model_only_output = gw_res.cleaned_output
+                model_only_passed_gateway = gw_res.action == "ALLOW"
+
+            if gw_res.action == "RETRY" and remaining_retries > 0:
+                gateway_retries_used += 1
+                retry_feedback = gw_res.retry_feedback
+                continue
+            break
+
+    if gw_res is None:
+        # Deterministic SAVEPOINT fallback (vllm_client is None or transport offline)
+        eff_payload = _augment_payload_with_prose_handoff(
+            guard_index,
+            deterministic_summary,
+            req.proposed_payload,
+        )
+        gw_res = evaluate_hard_gateway(
+            guard_index,
+            user_query=req.query,
+            proposed_output=deterministic_summary,
+            candidate_payload=eff_payload,
+            caller_context=eff_caller_ctx,
+            savepoint_allowed=verify_resp.allowed,
+            savepoint_violations=verify_resp.violations,
+            deterministic_verdict_summary=deterministic_summary,
+            route_kind=req.route_kind,
+            process_id=req.process_id,
+            subject_ref=req.subject_ref,
+            route_token=req.route_token,
+            require_route_token=req.require_route_token,
+            remaining_retries=0,
+        )
+        model_only_output = gw_res.cleaned_output
+        model_only_passed_gateway = gw_res.action == "ALLOW"
+
+    final_gateway_action: GatewayAction = gw_res.action
+    final_gateway_reason = gw_res.reason_code
+    recommendation_text = strip_thinking_for_user(gw_res.final_output)
+    validator_verdict: str | None = None
+
+    # 6. Optional stateless Zero-Context Goldfish validator (sees Section 4 + final output only)
+    if (
+        req.enable_handoff_validator
+        and skill is not None
+        and vllm_client is not None
+        and used_llm
+        and final_gateway_action == "ALLOW"
+    ):
+        val_verdict, val_fallback = _run_zero_context_goldfish_validator(
+            vllm_client,
+            skill=skill,
+            user_query=req.query,
+            deterministic_savepoint_summary=deterministic_summary,
+            candidate_output=recommendation_text,
+        )
+        validator_verdict = val_verdict
+        if val_verdict != "PASS":
+            final_gateway_action = "FORCED_HUMAN_ESCALATION"
+            final_gateway_reason = "VALIDATOR_ESCALATION"
+            recommendation_text = strip_thinking_for_user(
+                val_fallback or _VALIDATOR_ESCALATION_FALLBACK
+            )
+
+    final_allowed = bool(verify_resp.allowed and final_gateway_action == "ALLOW")
 
     trace_tags = build_verify_trace_tags(
-        verify_req, verify_resp, tool_name="brain_verify_and_commit"
+        verify_req,
+        verify_resp,
+        process_id=req.process_id,
+        tool_name="brain_verify_and_commit",
     )
+    if final_gateway_action != "ALLOW" and final_gateway_reason not in trace_tags.violation_codes:
+        trace_tags = trace_tags.model_copy(
+            update={"violation_codes": [*trace_tags.violation_codes, final_gateway_reason]}
+        )
+
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     if req.record_trace and trajectory_sink is not None:
+        remediation: str | None = None
+        if not verify_resp.allowed:
+            remediation = deterministic_summary
+        elif final_gateway_action != "ALLOW":
+            remediation = f"HardGateway {final_gateway_action}: {final_gateway_reason}"
+
         record_brain_trajectory(
             trajectory_sink,
             tenant_id=tid,
             episode_id=ep_id,
             attempt_index=req.attempt_index,
-            passed=verify_resp.allowed,
+            passed=final_allowed,
             action_payload=req.proposed_payload,
             trace_tags=trace_tags,
             latency_ms=latency_ms,
             rationale=rationale or deterministic_summary,
             verdict_summary=recommendation_text,
-            remediation_hint=None if verify_resp.allowed else deterministic_summary,
+            remediation_hint=remediation,
             committed=False,
         )
 
@@ -1132,14 +1854,26 @@ def recommend_brain_action(
         tenant_id=tid,
         episode_id=ep_id,
         attempt_index=req.attempt_index,
-        allowed=verify_resp.allowed,
+        allowed=final_allowed,
         recommendation_text=recommendation_text,
         violations=verify_resp.violations,
         warnings=verify_resp.warnings,
         evidence_hits=evidence_hits,
         waiver_candidates=waiver_cands,
-        policy_fingerprint_sha256=verify_resp.policy_fingerprint_sha256,
+        policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
         trace_tags=trace_tags,
         used_llm=used_llm,
+        dispatched_skill_id=skill.skill_id if skill is not None else None,
+        dispatched_skill_version=skill.version if skill is not None else None,
+        dispatched_skill_sha256=skill.content_sha256 if skill is not None else None,
+        autonomy_tier=autonomy_tier,
+        active_model_id=active_model_id,
+        model_only_output=model_only_output,
+        model_only_passed_gateway=model_only_passed_gateway,
+        gateway_action=final_gateway_action,
+        gateway_reason_code=final_gateway_reason,
+        gateway_retries_used=gateway_retries_used,
+        policy_drift_detected=policy_drift_detected,
+        validator_verdict=validator_verdict,
         latency_ms=latency_ms,
     )

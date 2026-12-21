@@ -27,8 +27,10 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from graphlode.brain.gateway import invalidate_tenant_guard_cache
 from graphlode.brain.models import CANONICAL_LINE_ITEM_EDGES, BrainMineAndBacktestResult
 from graphlode.brain.savepoint import backtest_mined_rules_savepoint
+from graphlode.brain.skills import seed_company_domain_skills
 from graphlode.brain.store import append_brain_audit_event
 from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
 from graphlode.sandbox.engine import ConnectionCheckoutPool
@@ -2476,6 +2478,14 @@ def mine_and_backtest_company_brain(
                 },
             )
 
+    seeded_skills = seed_company_domain_skills(
+        pool,
+        tid,
+        actor=actor,
+        access_scopes=scopes,
+    )
+    invalidate_tenant_guard_cache(tid)
+
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return BrainMineAndBacktestResult(
         tenant_id=tid,
@@ -2491,6 +2501,7 @@ def mine_and_backtest_company_brain(
         audit_seq=audit_seq,
         entry_hash=entry_hash,
         wall_ms=wall_ms,
+        skills_seeded=len(seeded_skills),
     )
 
 

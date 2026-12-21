@@ -42,6 +42,7 @@ MAX_BRAIN_DOCS_PER_BATCH = 500
 MAX_EVIDENCE_TITLE_BYTES = 2048
 MAX_EVIDENCE_BODY_BYTES = 131072
 MAX_DOMAIN_SKILL_SECTION_CHARS = 4000
+MAX_ACTIVE_DOMAIN_SKILLS = 256
 
 CANONICAL_LINE_ITEM_EDGES: tuple[str, ...] = (
     "QUOTES_PRODUCT",
@@ -632,6 +633,7 @@ class BrainMineAndBacktestResult(_StrictBrainModel):
     audit_seq: int
     entry_hash: str
     wall_ms: float
+    skills_seeded: int = 0
 
 
 class DomainSkillIn(_StrictBrainModel):
@@ -683,6 +685,8 @@ class DomainSkillIn(_StrictBrainModel):
     @field_validator("lora_adapter_id")
     @classmethod
     def _check_lora_adapter_id(cls, value: str | None) -> str | None:
+        if value == "":
+            return ""
         return validate_lora_adapter_id(value)
 
     @field_validator("access_scope")
@@ -826,6 +830,8 @@ class SkillDecisionRequest(_StrictBrainModel):
     @field_validator("lora_adapter_id")
     @classmethod
     def _check_lora_adapter_id(cls, value: str | None) -> str | None:
+        if value == "":
+            return ""
         return validate_lora_adapter_id(value)
 
 
@@ -1023,15 +1029,75 @@ class BrainRecommendRequest(_StrictBrainModel):
     episode_id: str | None = Field(default=None, max_length=128)
     attempt_index: int = Field(default=0, ge=0, le=1000)
     record_trace: bool = True
+    caller_context: BrainCallerContext = Field(default_factory=BrainCallerContext)
+    route_kind: str | None = Field(default=None, max_length=64)
+    process_id: str | None = Field(default=None, max_length=96)
+    subject_ref: str | None = Field(default=None, max_length=256)
+    route_token: str | None = Field(default=None, max_length=4096)
+    require_route_token: bool = False
+    max_gateway_retries: int = Field(default=1, ge=0, le=2)
+    enable_handoff_validator: bool = False
+    skill_id: str | None = Field(default=None, max_length=96)
 
     @field_validator("tenant_id")
     @classmethod
     def _check_tenant_id(cls, value: str) -> str:
         return validate_tenant_slug(value)
 
+    @field_validator("query", "requester_role")
+    @classmethod
+    def _check_non_empty_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must be non-empty")
+        return cleaned
+
+    @field_validator("route_kind")
+    @classmethod
+    def _check_opt_route_kind(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_route_kind(cleaned)
+
+    @field_validator("process_id", "skill_id")
+    @classmethod
+    def _check_opt_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_rule_or_process_id(cleaned)
+
+    @field_validator("subject_ref")
+    @classmethod
+    def _check_opt_subject_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Control characters are not permitted in subject_ref")
+        return cleaned or None
+
+    @field_validator("rule_tags")
+    @classmethod
+    def _check_opt_rule_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for tag in value:
+            t = tag.strip()
+            if not _RULE_TAG_RE.fullmatch(t):
+                raise ValueError(f"Invalid rule_tag: {tag!r}")
+            cleaned.append(t)
+        return cleaned
+
 
 class BrainRecommendResponse(_StrictBrainModel):
-    """Decoupled worker-facing recommendation (zero `<think>` leaks) + SAVEPOINT + trace tags."""
+    """Decoupled worker-facing recommendation (zero `<think>` leaks) + SAVEPOINT + HardGateway."""
 
     tenant_id: str
     episode_id: str
@@ -1045,6 +1111,216 @@ class BrainRecommendResponse(_StrictBrainModel):
     policy_fingerprint_sha256: str
     trace_tags: BrainTraceTags
     used_llm: bool = False
+    dispatched_skill_id: str | None = None
+    dispatched_skill_version: int | None = None
+    dispatched_skill_sha256: str | None = None
+    autonomy_tier: BrainAutonomyTier = "ASSISTED_APPROVAL"
+    active_model_id: str = "deterministic_savepoint"
+    model_only_output: str = ""
+    model_only_passed_gateway: bool = True
+    gateway_action: GatewayAction = "ALLOW"
+    gateway_reason_code: str = "OK"
+    gateway_retries_used: int = 0
+    policy_drift_detected: bool = False
+    validator_verdict: str | None = None
+    latency_ms: float
+
+
+class BrainGatewayCheckRequest(_StrictBrainModel):
+    """Request for standalone `POST /rpc/v1/brain/gateway_check` policy & egress firewall."""
+
+    tenant_id: str
+    query: str = Field(default="", max_length=2000)
+    proposed_output: str = Field(max_length=32768)
+    candidate_payload: dict[str, Any] = Field(default_factory=dict)
+    caller_context: BrainCallerContext = Field(default_factory=BrainCallerContext)
+    requester_role: str | None = Field(default=None, max_length=64)
+    route_kind: str | None = Field(default=None, max_length=64)
+    process_id: str | None = Field(default=None, max_length=96)
+    subject_ref: str | None = Field(default=None, max_length=256)
+    route_token: str | None = Field(default=None, max_length=4096)
+    require_route_token: bool = False
+    waiver_evidence_id: str | None = Field(default=None, max_length=256)
+    rule_tags: list[str] | None = Field(default=None, max_length=64)
+    include_draft: bool = False
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_tenant_id(cls, value: str) -> str:
+        return validate_tenant_slug(value)
+
+    @field_validator("route_kind")
+    @classmethod
+    def _check_opt_route_kind(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_route_kind(cleaned)
+
+    @field_validator("process_id")
+    @classmethod
+    def _check_opt_process_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_rule_or_process_id(cleaned)
+
+    @field_validator("subject_ref")
+    @classmethod
+    def _check_opt_subject_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Control characters are not permitted in subject_ref")
+        return cleaned or None
+
+    @field_validator("rule_tags")
+    @classmethod
+    def _check_opt_rule_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for tag in value:
+            t = tag.strip()
+            if not _RULE_TAG_RE.fullmatch(t):
+                raise ValueError(f"Invalid rule_tag: {tag!r}")
+            cleaned.append(t)
+        return cleaned
+
+
+class BrainGatewayCheckResponse(_StrictBrainModel):
+    """Dual `model_only` + `system_corrected` firewall response from `/gateway_check`."""
+
+    tenant_id: str
+    passed: bool
+    gateway_action: GatewayAction
+    gateway_reason_code: str
+    model_only_output: str
+    model_only_passed_gateway: bool
+    final_output: str
+    savepoint_allowed: bool
+    matched_entities: list[str] = Field(default_factory=list)
+    violations: list[BrainViolationItem] = Field(default_factory=list)
+    warnings: list[BrainViolationItem] = Field(default_factory=list)
+    policy_fingerprint_sha256: str
+    latency_ms: float
+
+
+class BrainHumanCorrectionRequest(_StrictBrainModel):
+    """Operator-verified human correction payload for Slow-Loop Trajectory Factory capture."""
+
+    tenant_id: str | None = None
+    query: str = Field(min_length=1, max_length=2000)
+    corrected_response: str = Field(min_length=1, max_length=32768)
+    corrected_payload: dict[str, Any] = Field(default_factory=dict)
+    source_episode_id: str | None = Field(default=None, max_length=128)
+    episode_id: str | None = Field(default=None, max_length=128)
+    skill_id: str | None = Field(default=None, max_length=96)
+    was_false_hold: StrictBool = False
+    caller_context: BrainCallerContext = Field(default_factory=BrainCallerContext)
+    requester_role: str = Field(default="INTERNAL_STAFF", min_length=1, max_length=64)
+    route_kind: str | None = Field(default=None, max_length=64)
+    process_id: str | None = Field(default=None, max_length=96)
+    subject_ref: str | None = Field(default=None, max_length=256)
+    route_token: str | None = Field(default=None, max_length=4096)
+    require_route_token: bool = False
+    waiver_evidence_id: str | None = Field(default=None, max_length=256)
+    rule_tags: list[str] | None = Field(default=None, max_length=64)
+    evidence_refs: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    rationale: str = Field(default="", max_length=2000)
+    note: str = Field(default="", max_length=512)
+    include_draft: bool = False
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_opt_tenant_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_tenant_slug(value)
+
+    @field_validator("query", "corrected_response", "requester_role")
+    @classmethod
+    def _check_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must be non-empty")
+        return cleaned
+
+    @field_validator("route_kind")
+    @classmethod
+    def _check_opt_route_kind(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_route_kind(cleaned)
+
+    @field_validator("process_id", "skill_id")
+    @classmethod
+    def _check_opt_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_rule_or_process_id(cleaned)
+
+    @field_validator("waiver_evidence_id")
+    @classmethod
+    def _check_opt_waiver_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_evidence_id(cleaned)
+
+    @field_validator("subject_ref", "source_episode_id", "episode_id")
+    @classmethod
+    def _check_opt_clean_token(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Control characters are not permitted in identifiers")
+        return cleaned or None
+
+    @field_validator("rule_tags")
+    @classmethod
+    def _check_opt_rule_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for tag in value:
+            t = tag.strip()
+            if not _RULE_TAG_RE.fullmatch(t):
+                raise ValueError(f"Invalid rule_tag: {tag!r}")
+            cleaned.append(t)
+        return cleaned
+
+
+class BrainHumanCorrectionResponse(_StrictBrainModel):
+    """Audited receipt after persisting a verified `HUMAN_CORRECTION` trajectory & audit row."""
+
+    tenant_id: str
+    episode_id: str
+    source_episode_id: str | None = None
+    skill_id: str | None = None
+    origin: Literal["HUMAN_CORRECTION"] = "HUMAN_CORRECTION"
+    was_false_hold: bool
+    passed: bool = True
+    committed: bool = True
+    gateway_action: GatewayAction = "ALLOW"
+    policy_fingerprint_sha256: str
+    trace_tags: BrainTraceTags
+    audit_seq: int
+    entry_hash: str
     latency_ms: float
 
 
