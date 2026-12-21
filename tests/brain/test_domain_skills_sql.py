@@ -225,13 +225,13 @@ def test_direct_approved_insert_and_in_place_approved_mutation_raise_gl010(
                     """
                     INSERT INTO graphlode_brain.domain_skills (
                         tenant_id, skill_id, version, skill_title,
-                        content_sha256, policy_fingerprint_sha256,
+                        parent_sha256, content_sha256, policy_fingerprint_sha256,
                         operating_sop, context_tool_playbook,
                         common_pitfalls, validator_checklist, status
                     )
                     VALUES (
                         %s, 'skill_lifecycle', 2, 'Duplicate Draft',
-                        repeat('e', 64), repeat('d', 64),
+                        repeat('c', 64), repeat('e', 64), repeat('d', 64),
                         'sop v2', 'ctx v2', 'pit v2', 'val v2', 'DRAFT'
                     );
                     """,
@@ -806,5 +806,177 @@ def test_domain_skill_pydantic_models_and_store_error_guards(
             )
         status_check: BrainSkillStatus = "SUPERSEDED"
         assert status_check == "SUPERSEDED"
+    finally:
+        _deprovision(control_pool, tid)
+
+
+def test_domain_skills_forbid_superseded_or_approved_draft_reset_and_verify_parent_sha256(
+    db_pool: ConnectionCheckoutPool,
+    control_pool: ConnectionCheckoutPool,
+) -> None:
+    tid = _uid("sk_imm_sha")
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            seed_tenant(cur, tenant_id=tid)
+            _set_brain_ctx(cur, tid)
+
+            # 1. Forged non-genesis parent_sha256 on initial v1 INSERT raises GL010
+            cur.execute("SAVEPOINT sp_bad_v1_parent;")
+            with pytest.raises(psycopg.Error) as exc_v1_p:
+                cur.execute(
+                    """
+                    INSERT INTO graphlode_brain.domain_skills (
+                        tenant_id, skill_id, version, skill_title,
+                        parent_sha256, content_sha256, policy_fingerprint_sha256,
+                        operating_sop, context_tool_playbook,
+                        common_pitfalls, validator_checklist, status
+                    )
+                    VALUES (
+                        %s, 'skill_parent_guard', 1, 'Parent Guard v1',
+                        repeat('f', 64), repeat('1', 64), repeat('2', 64),
+                        'sop 1', 'ctx 1', 'pit 1', 'val 1', 'DRAFT'
+                    );
+                    """,
+                    (tid,),
+                )
+            assert exc_v1_p.value.sqlstate == "GL010"
+            cur.execute("ROLLBACK TO SAVEPOINT sp_bad_v1_parent;")
+            conn.commit()
+
+        # 2. upsert_domain_skill_draft ignores caller-forged parent_sha256 on v1 and v2!
+        forged_v1 = _sample_skill_in(
+            skill_id="skill_forged_lineage",
+            operating_sop="v1 verified sop",
+        ).model_copy(update={"parent_sha256": "f" * 64})
+        v1_rec = upsert_domain_skill_draft(
+            db_pool,
+            tenant_id=tid,
+            skill=forged_v1,
+            actor="op:alice",
+        )
+        assert v1_rec.version == 1
+        assert v1_rec.parent_sha256 == "0" * 64
+
+        v1_app, _, _ = record_skill_decision(
+            db_pool,
+            tenant_id=tid,
+            skill_id="skill_forged_lineage",
+            actor="sdm:alice",
+            decision="CUSTOMER_APPROVED",
+        )
+
+        # 3. CUSTOMER_APPROVED -> DRAFT raises GL010
+        with pytest.raises(SopPolicyViolationError) as exc_app_draft:
+            record_skill_decision(
+                db_pool,
+                tenant_id=tid,
+                skill_id="skill_forged_lineage",
+                version=1,
+                actor="sdm:alice",
+                decision="DRAFT",
+            )
+        assert exc_app_draft.value.detail.code == "GL010"
+
+        # 4. Raw SQL v2 INSERT with wrong parent_sha256 while v1 is APPROVED -> GL010
+        with tenant_transaction(db_pool, tid, commit=False) as (_, cur):
+            for bad_parent in ("0" * 64, "e" * 64):
+                cur.execute("SAVEPOINT sp_bad_v2_parent;")
+                with pytest.raises(psycopg.Error) as exc_v2_p:
+                    cur.execute(
+                        """
+                        INSERT INTO graphlode_brain.domain_skills (
+                            tenant_id, skill_id, version, skill_title,
+                            parent_sha256, content_sha256, policy_fingerprint_sha256,
+                            operating_sop, context_tool_playbook,
+                            common_pitfalls, validator_checklist, status
+                        )
+                        VALUES (
+                            %s, 'skill_forged_lineage', 2, 'Forged v2',
+                            %s, repeat('3', 64), repeat('2', 64),
+                            'sop 2', 'ctx 2', 'pit 2', 'val 2', 'DRAFT'
+                        );
+                        """,
+                        (tid, bad_parent),
+                    )
+                assert exc_v2_p.value.sqlstate == "GL010"
+                cur.execute("ROLLBACK TO SAVEPOINT sp_bad_v2_parent;")
+
+        # 5. Store upsert_domain_skill_draft ignores forged parent_sha256 & binds v1.content_sha256
+        forged_v2 = _sample_skill_in(
+            skill_id="skill_forged_lineage",
+            operating_sop="v2 verified sop",
+        ).model_copy(update={"parent_sha256": "9" * 64})
+        v2_rec = upsert_domain_skill_draft(
+            db_pool,
+            tenant_id=tid,
+            skill=forged_v2,
+            actor="op:alice",
+        )
+        assert v2_rec.version == 2
+        assert v2_rec.parent_sha256 == v1_app.content_sha256
+
+        # Promote v2 -> CUSTOMER_APPROVED (v1 -> SUPERSEDED), preserving v2.parent_sha256
+        v2_app, _, _ = record_skill_decision(
+            db_pool,
+            tenant_id=tid,
+            skill_id="skill_forged_lineage",
+            version=2,
+            actor="sdm:alice",
+            decision="CUSTOMER_APPROVED",
+        )
+        assert v2_app.parent_sha256 == v1_app.content_sha256
+
+        # 6. SUPERSEDED -> * (DRAFT, CUSTOMER_REJECTED, SUPERSEDED, CUSTOMER_APPROVED) raise GL010
+        with tenant_transaction(db_pool, tid, commit=False) as (_, cur):
+            for target_status in ("DRAFT", "CUSTOMER_REJECTED", "SUPERSEDED", "CUSTOMER_APPROVED"):
+                cur.execute("SAVEPOINT sp_sup_transition;")
+                with pytest.raises(psycopg.Error) as exc_sup_tr:
+                    cur.execute(
+                        """
+                        UPDATE graphlode_brain.domain_skills
+                           SET status = %s
+                         WHERE tenant_id = %s
+                           AND skill_id = 'skill_forged_lineage'
+                           AND version = 1;
+                        """,
+                        (target_status, tid),
+                    )
+                assert exc_sup_tr.value.sqlstate == "GL010"
+                cur.execute("ROLLBACK TO SAVEPOINT sp_sup_transition;")
+
+        # 7. Deactivate APPROVED v2 -> CUSTOMER_REJECTED succeeds; 2-step -> DRAFT raises GL010
+        v2_deactivated, _, _ = record_skill_decision(
+            db_pool,
+            tenant_id=tid,
+            skill_id="skill_forged_lineage",
+            version=2,
+            actor="sdm:alice",
+            decision="CUSTOMER_REJECTED",
+        )
+        assert v2_deactivated.status == "CUSTOMER_REJECTED"
+
+        with pytest.raises(SopPolicyViolationError) as exc_two_step:
+            record_skill_decision(
+                db_pool,
+                tenant_id=tid,
+                skill_id="skill_forged_lineage",
+                version=2,
+                actor="sdm:alice",
+                decision="DRAFT",
+            )
+        assert exc_two_step.value.detail.code == "GL010"
+
+        # 8. Staging v3 with no active APPROVED version binds parent_sha256 to v2.content_sha256
+        v3_rec = upsert_domain_skill_draft(
+            db_pool,
+            tenant_id=tid,
+            skill=_sample_skill_in(
+                skill_id="skill_forged_lineage",
+                operating_sop="v3 fresh sop after deactivation",
+            ).model_copy(update={"parent_sha256": "a" * 64}),
+            actor="op:alice",
+        )
+        assert v3_rec.version == 3
+        assert v3_rec.parent_sha256 == v2_app.content_sha256
     finally:
         _deprovision(control_pool, tid)

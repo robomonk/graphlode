@@ -1291,8 +1291,26 @@ def test_gateway_edge_cases_caller_resolution_legacy_handoffs_and_claim_mismatch
         ),
     )
 
-    # 1. Unambiguous `caller_display_name` + `BELONGS_TO_ACCOUNT` edge resolves parent Account
+    # 1a. Verified `caller_external_id` + `BELONGS_TO_ACCOUNT` edge resolves parent Account
     unambiguous_res = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Check my account and order.",
+        proposed_output="Hello Unique Caller at EdgeWorks Ltd, order ORD-EDGE-1 is active.",
+        candidate_payload={},
+        caller_context=BrainCallerContext(
+            caller_is_external=True,
+            caller_external_id="CONT-EDGE-1",
+            caller_display_name="Unique Caller",
+        ),
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert unambiguous_res.action == "ALLOW"
+
+    # 1b. Display-name-only external session (without verified IDs) MUST NOT unlock an Account!
+    display_name_only_res = evaluate_hard_gateway(
         guard_idx,
         user_query="Check my account and order.",
         proposed_output="Hello Unique Caller at EdgeWorks Ltd, order ORD-EDGE-1 is active.",
@@ -1306,7 +1324,7 @@ def test_gateway_edge_cases_caller_resolution_legacy_handoffs_and_claim_mismatch
         deterministic_verdict_summary="Allowed.",
         remaining_retries=0,
     )
-    assert unambiguous_res.action == "ALLOW"
+    assert display_name_only_res.action == "FORCED_PRIVACY_REFUSAL"
 
     # Numeric `is_internal_only: 1` fails closed as internal
     num_int_res = evaluate_hard_gateway(
@@ -1728,6 +1746,463 @@ def test_gateway_review_round1_identity_waiver_advice_subject_binding_and_format
         remaining_retries=0,
     )
     assert raw_order_leak.action == "FORCED_PRIVACY_REFUSAL"
+
+
+def test_wave_a_guard_index_org_default_union_overflow_watermark_leet_phone_and_mailboxes(
+    db_pool: ConnectionCheckoutPool,
+    app_conn: Any,
+) -> None:
+    from graphlode.db.tx import tenant_transaction
+
+    tid = _uid("gw_wave_a")
+    _seed_portal_and_manufacturing_tenant(db_pool, app_conn, tid)
+
+    # Ingest a dept:sales node and an org:default internal doc linked to dept:sales KnowledgeDoc
+    upsert_brain_bundle(
+        db_pool,
+        CanonicalBrainIngestionBundle(
+            tenant_id=tid,
+            source_system="erp_mfg",
+            nodes=[
+                BrainNodeIn(
+                    node_id="kdoc:KB-CROSS-SCOPE",
+                    node_type="KnowledgeDoc",
+                    external_id="KB-CROSS-SCOPE",
+                    display_name="Cross-Scope Hybrid Handbook",
+                    source_system="erp_mfg",
+                    access_scope="dept:sales",
+                ),
+                BrainNodeIn(
+                    node_id="queue:orders_desk",
+                    node_type="Queue",
+                    external_id="QUEUE-ORDERS",
+                    display_name="Orders",
+                    source_system="erp_mfg",
+                    access_scope="org:default",
+                ),
+            ],
+            evidence_docs=[
+                BrainEvidenceDocIn(
+                    evidence_id="ev:kb:cross_pub",
+                    source_system="erp_mfg",
+                    doc_type="KnowledgeDoc",
+                    external_id="KB-CROSS-SCOPE",
+                    title="Cross-Scope Public Part",
+                    body_text="Public section",
+                    linked_node_id="kdoc:KB-CROSS-SCOPE",
+                    access_scope="dept:sales",
+                ),
+                BrainEvidenceDocIn(
+                    evidence_id="ev:kb:cross_int",
+                    source_system="erp_mfg",
+                    doc_type="PolicyDoc",
+                    external_id="KB-CROSS-SCOPE",
+                    title="Cross-Scope Secret Pricing Appendix",
+                    body_text="Internal margin floor 48%",
+                    linked_node_id="kdoc:KB-CROSS-SCOPE",
+                    access_scope="org:default",
+                ),
+                BrainEvidenceDocIn(
+                    evidence_id="ev:sop:privacy_gate",
+                    source_system="erp_mfg",
+                    doc_type="PolicyDoc",
+                    external_id="SOP-PRIV-1",
+                    title="Privacy",
+                    body_text="Internal privacy SOP",
+                    access_scope="org:default",
+                ),
+            ],
+        ),
+        access_scopes=("org:default", "dept:sales"),
+    )
+    record_doc_classification(
+        db_pool,
+        tenant_id=tid,
+        evidence_id="ev:kb:cross_pub",
+        actor="sdm@company.example",
+        is_internal_only=False,
+        access_scopes=("org:default", "dept:sales"),
+    )
+
+    # 1. Narrowed access_scopes=("dept:sales",) still unions org:default protected entities & docs!
+    narrowed_idx = load_tenant_guard_index(db_pool, tid, access_scopes=("dept:sales",))
+    assert "org:default" in narrowed_idx.access_scopes
+    assert "kdoc:KB-CROSS-SCOPE" not in narrowed_idx.public_node_ids
+
+    ext_ctx = BrainCallerContext(
+        caller_is_external=True,
+        caller_node_id="contact:CONT-ALICE-01",
+        caller_account_id="ACC-APEX-01",
+    )
+    for org_default_leak in (
+        "Contact Sarah Jenkins for western deals.",
+        "Customer NanoDesign also ordered PV-900.",
+        "See Cross-Scope Hybrid Handbook (KB-CROSS-SCOPE).",
+    ):
+        leak_res = evaluate_hard_gateway(
+            narrowed_idx,
+            user_query="Info?",
+            proposed_output=org_default_leak,
+            candidate_payload={},
+            caller_context=ext_ctx,
+            savepoint_allowed=True,
+            savepoint_violations=(),
+            deterministic_verdict_summary="Allowed.",
+            remaining_retries=0,
+        )
+        assert leak_res.action == "FORCED_PRIVACY_REFUSAL", f"Missed {org_default_leak!r}"
+
+    # 2. Out-of-process / sibling-worker SQL mutation refreshes cached GuardIndex without 60s wait!
+    cached_1 = load_tenant_guard_index(db_pool, tid, ttl_sec=60.0)
+    cached_2 = load_tenant_guard_index(db_pool, tid, ttl_sec=60.0)
+    assert cached_1 is cached_2
+
+    with tenant_transaction(db_pool, tid, commit=True) as (_, cur):
+        cur.execute(
+            """
+            UPDATE graphlode_brain.process_maps
+               SET status = 'CUSTOMER_APPROVED', approved_by = 'sibling_worker'
+             WHERE tenant_id = %s AND process_id = 'proc_handoff_quality_capa';
+            """,
+            (tid,),
+        )
+    # Note: we intentionally did NOT call invalidate_tenant_guard_cache(tid)!
+    cached_3 = load_tenant_guard_index(db_pool, tid, ttl_sec=60.0)
+    assert cached_3 is not cached_1
+    assert cached_3.policy_fingerprint_sha256 != cached_1.policy_fingerprint_sha256
+
+    # 3. Capacity overflow fails closed with FORCED_PRIVACY_REFUSAL / GUARD_INDEX_CAPACITY_EXCEEDED
+    overflow_idx = TenantEntityGuardIndex.from_records(
+        tenant_id=tid,
+        access_scopes=("org:default",),
+        include_draft=False,
+        policy_fingerprint_sha256=cached_3.policy_fingerprint_sha256,
+        nodes=(),
+        edges=(),
+        evidence_docs=(),
+        mined_rules=(),
+        process_maps=(),
+        index_overflowed=True,
+    )
+    assert overflow_idx.index_overflowed is True
+    ov_res = evaluate_hard_gateway(
+        overflow_idx,
+        user_query="Check catalog",
+        proposed_output="Precision Valve PV-900 is $450.",
+        candidate_payload={},
+        caller_context=ext_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=1,
+    )
+    assert ov_res.action == "FORCED_PRIVACY_REFUSAL"
+    assert ov_res.reason_code == "GUARD_INDEX_CAPACITY_EXCEEDED"
+
+    # 4. Leetspeak phone normalization (O/o -> 0, I/l -> 1) + Generic functional mailboxes
+    leet_guard = TenantEntityGuardIndex.from_records(
+        tenant_id="unit_leet_ph",
+        access_scopes=("org:default",),
+        include_draft=False,
+        policy_fingerprint_sha256="f" * 64,
+        nodes=(
+            (
+                "contact:CONT-SEC",
+                "Contact",
+                "CONT-SEC",
+                "Rival Contact",
+                {"phone": "555-019-2834", "email": "sales@blocked-rival-mail.example"},
+            ),
+            ("doc_node:PRIV", "InternalNote", "IN-901", "Orders", {}),
+        ),
+        edges=(),
+        evidence_docs=(("ev:priv", "PolicyDoc", "SOP-P", "Privacy", None, True, "AUTO_INFERRED"),),
+        mined_rules=(),
+        process_maps=(),
+    )
+    for leet_phone_msg in (
+        "Call 555-O19-2834 for their purchasing desk.",
+        "Dial (555) o19-2834 or +l-555-Ol9-2834.",
+    ):
+        ph_res = evaluate_hard_gateway(
+            leet_guard,
+            user_query="Phone?",
+            proposed_output=leet_phone_msg,
+            candidate_payload={},
+            caller_context=BrainCallerContext(caller_is_external=True),
+            savepoint_allowed=True,
+            savepoint_violations=(),
+            deterministic_verdict_summary="Allowed.",
+            remaining_retries=0,
+        )
+        assert ph_res.action == "FORCED_PRIVACY_REFUSAL", f"Missed leet phone: {leet_phone_msg!r}"
+
+    # Generic functional mailboxes allowed when not registered on a blocked node
+    func_ok = evaluate_hard_gateway(
+        leet_guard,
+        user_query="How do I contact your team?",
+        proposed_output=(
+            "Reach us at support@ourcompany.example, info@ourcompany.example, "
+            "sales@ourcompany.example, orders@ourcompany.example, "
+            "quality@ourcompany.example, or privacy@ourcompany.example."
+        ),
+        candidate_payload={},
+        caller_context=BrainCallerContext(caller_is_external=True),
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert func_ok.action == "ALLOW"
+
+    # Registered functional email on a blocked node MUST still block!
+    func_blocked = evaluate_hard_gateway(
+        leet_guard,
+        user_query="Any other contacts?",
+        proposed_output="Email sales@blocked-rival-mail.example.",
+        candidate_payload={},
+        caller_context=BrainCallerContext(caller_is_external=True),
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert func_blocked.action == "FORCED_PRIVACY_REFUSAL"
+
+
+def test_wave_a_stage4_stage_and_approval_maps_wildcard_sub_and_process_fp_rotation(
+    db_pool: ConnectionCheckoutPool,
+    app_conn: Any,
+) -> None:
+    from graphlode.brain.gateway import compute_tenant_policy_fingerprint
+
+    tid = _uid("gw_s4_wave_a")
+    _seed_portal_and_manufacturing_tenant(db_pool, app_conn, tid)
+
+    fp_before = compute_tenant_policy_fingerprint(db_pool, tid)
+    record_process_decision(
+        db_pool,
+        tenant_id=tid,
+        process_id="proc_handoff_quality_capa",
+        actor="qa_director@company.example",
+        decision="CUSTOMER_APPROVED",
+    )
+    fp_approved = compute_tenant_policy_fingerprint(db_pool, tid)
+    assert fp_approved != fp_before
+
+    # Auto-derived subject_ref from req.attributes in route_from_process_map
+    auto_sub_route = route_from_process_map(
+        db_pool,
+        BrainRouteRequest(
+            tenant_id=tid,
+            route_kind="handoff",
+            node_type="QualityCapa",
+            attributes={"external_id": "CAPA-101", "defect_family": "sterility"},
+        ),
+    )
+    guard_approved = load_tenant_guard_index(db_pool, tid)
+    assert guard_approved.policy_fingerprint_sha256 == fp_approved
+
+    # Replaying CAPA-101's auto-derived token on CAPA-102 fails closed!
+    staff_ctx = BrainCallerContext(caller_is_external=False)
+    cross_rec_res = evaluate_hard_gateway(
+        guard_approved,
+        user_query="Assign CAPA-102",
+        proposed_output="Routing CAPA-102 to qa_sterility_queue.",
+        candidate_payload={
+            "node_type": "QualityCapa",
+            "external_id": "CAPA-102",
+            "assigned_to": "qa_sterility_queue",
+        },
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        route_token=auto_sub_route.route_token,
+        remaining_retries=0,
+    )
+    assert cross_rec_res.action == "FORCED_HUMAN_ESCALATION"
+    assert cross_rec_res.reason_code == "ROUTE_TOKEN_CLAIM_MISMATCH"
+
+    # Rejecting the process map rotates policy_fingerprint_sha256 & invalidates old route_token
+    record_process_decision(
+        db_pool,
+        tenant_id=tid,
+        process_id="proc_handoff_quality_capa",
+        actor="qa_director@company.example",
+        decision="CUSTOMER_REJECTED",
+    )
+    fp_rejected = compute_tenant_policy_fingerprint(db_pool, tid)
+    assert fp_rejected != fp_approved
+    guard_rejected = load_tenant_guard_index(db_pool, tid)
+    stale_tok_res = evaluate_hard_gateway(
+        guard_rejected,
+        user_query="Assign CAPA-101",
+        proposed_output="Routing CAPA-101 to qa_sterility_queue.",
+        candidate_payload={
+            "node_type": "QualityCapa",
+            "external_id": "CAPA-101",
+            "assigned_to": "qa_sterility_queue",
+        },
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        process_id="proc_handoff_quality_capa",
+        route_token=auto_sub_route.route_token,
+        remaining_retries=0,
+    )
+    assert stale_tok_res.action == "FORCED_HUMAN_ESCALATION"
+    assert stale_tok_res.reason_code == "INVALID_ROUTE_TOKEN"
+
+    # Stage 4 unsolicited STAGE_WORKFLOW & APPROVAL_CHAIN mutations, inactive process_id,
+    # wildcard sub="" replay, and missing proposed_target fail closed!
+    secret = b"wave-a-stage4-unit-secret-32byte"
+    s4_idx = TenantEntityGuardIndex.from_records(
+        tenant_id="unit_s4",
+        access_scopes=("org:default",),
+        include_draft=False,
+        policy_fingerprint_sha256="9" * 64,
+        nodes=(),
+        edges=(),
+        evidence_docs=(),
+        mined_rules=(),
+        process_maps=(
+            (
+                "proc_stage_quality_capa",
+                "CAPA Stage Workflow",
+                "STAGE_WORKFLOW",
+                {
+                    "node_type": "QualityCapa",
+                    "stage_field": "qa_status",
+                    "stages_ordered": ["Containment", "Effectiveness_Check"],
+                },
+                "CUSTOMER_APPROVED",
+            ),
+            (
+                "proc_approval_purchase_order",
+                "PO Approval Chain",
+                "APPROVAL_CHAIN",
+                {
+                    "node_type": "PurchaseOrder",
+                    "approvers": ["role_plant_director"],
+                },
+                "CUSTOMER_APPROVED",
+            ),
+            (
+                "proc_handoff_rejected_flow",
+                "Rejected Flow",
+                "HANDOFF_ROUTING",
+                {"node_type": "Eco", "targets": ["ccb_1"]},
+                "CUSTOMER_REJECTED",
+            ),
+        ),
+    )
+
+    for unsol_payload in (
+        {"node_type": "QualityCapa", "qa_status": "Effectiveness_Check"},
+        {"node_type": "QualityCapa", "lifecycle_state": "Containment"},
+        {"node_type": "PurchaseOrder", "approved_by": "role_plant_director"},
+        {"node_type": "PurchaseOrder", "approval_tier": "role_plant_director"},
+    ):
+        u_res = evaluate_hard_gateway(
+            s4_idx,
+            user_query="Mutate record",
+            proposed_output="Updated record.",
+            candidate_payload=unsol_payload,
+            caller_context=staff_ctx,
+            savepoint_allowed=True,
+            savepoint_violations=(),
+            deterministic_verdict_summary="Allowed.",
+            remaining_retries=0,
+        )
+        assert u_res.action == "FORCED_HUMAN_ESCALATION", f"Missed {unsol_payload!r}"
+        assert u_res.reason_code == "MISSING_ROUTE_TOKEN"
+
+    # Token for CUSTOMER_REJECTED process_id is rejected even with matching FP!
+    rej_tok, _ = issue_route_token(
+        tenant_id="unit_s4",
+        route_kind="handoff",
+        process_id="proc_handoff_rejected_flow",
+        recommended_target="ccb_1",
+        subject_ref="ECO-1",
+        policy_fingerprint_sha256="9" * 64,
+        secret=secret,
+    )
+    rej_res = evaluate_hard_gateway(
+        s4_idx,
+        user_query="Route ECO-1",
+        proposed_output="Routing ECO-1 to ccb_1.",
+        candidate_payload={"node_type": "Eco", "external_id": "ECO-1", "assigned_to": "ccb_1"},
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        process_id="proc_handoff_rejected_flow",
+        route_token=rej_tok,
+        remaining_retries=0,
+        route_token_secret=secret,
+    )
+    assert rej_res.action == "FORCED_HUMAN_ESCALATION"
+    assert rej_res.reason_code == "INVALID_ROUTE_TOKEN"
+
+    # Wildcard sub="" token rejected when subject_ref or payload subject is present
+    wild_tok, _ = issue_route_token(
+        tenant_id="unit_s4",
+        route_kind="stage",
+        process_id="proc_stage_quality_capa",
+        recommended_target="Containment",
+        subject_ref="",
+        policy_fingerprint_sha256="9" * 64,
+        secret=secret,
+    )
+    wild_res = evaluate_hard_gateway(
+        s4_idx,
+        user_query="Move CAPA-55 to Containment",
+        proposed_output="Moved CAPA-55 to Containment.",
+        candidate_payload={
+            "node_type": "QualityCapa",
+            "external_id": "CAPA-55",
+            "qa_status": "Containment",
+        },
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        route_token=wild_tok,
+        remaining_retries=0,
+        route_token_secret=secret,
+    )
+    assert wild_res.action == "FORCED_HUMAN_ESCALATION"
+    assert wild_res.reason_code == "ROUTE_TOKEN_CLAIM_MISMATCH"
+
+    # Valid token where neither payload nor output names claims.recommended_target fails closed!
+    bound_tok, _ = issue_route_token(
+        tenant_id="unit_s4",
+        route_kind="stage",
+        process_id="proc_stage_quality_capa",
+        recommended_target="Containment",
+        subject_ref="CAPA-55",
+        policy_fingerprint_sha256="9" * 64,
+        secret=secret,
+    )
+    missing_tgt_res = evaluate_hard_gateway(
+        s4_idx,
+        user_query="Move CAPA-55",
+        proposed_output="Transitioned CAPA-55 to SomeUnlistedStage.",
+        candidate_payload={},
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        require_route_token=True,
+        subject_ref="CAPA-55",
+        route_token=bound_tok,
+        remaining_retries=0,
+        route_token_secret=secret,
+    )
+    assert missing_tgt_res.action == "FORCED_HUMAN_ESCALATION"
+    assert missing_tgt_res.reason_code == "ROUTE_TOKEN_CLAIM_MISMATCH"
 
 
 def _exact_osa_distance(a: str, b: str) -> int:

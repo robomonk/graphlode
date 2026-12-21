@@ -184,8 +184,28 @@ def _fetch_tenant_policy_fingerprint_cur(cur: psycopg.Cursor[Any], tid: str) -> 
         """,
         (tid,),
     )
-    rows = [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4]) for r in cur.fetchall()]
-    return compute_policy_fingerprint(rows)
+    rule_rows = [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4]) for r in cur.fetchall()]
+    cur.execute(
+        """
+        SELECT process_id, process_type, stages, transitions, model_config
+          FROM graphlode_brain.process_maps
+         WHERE tenant_id = %s
+           AND status = 'CUSTOMER_APPROVED'
+         ORDER BY process_id ASC;
+        """,
+        (tid,),
+    )
+    proc_rows = [
+        (
+            str(r[0]),
+            str(r[1]),
+            list(r[2] or []),
+            list(r[3] or []),
+            dict(r[4] or {}),
+        )
+        for r in cur.fetchall()
+    ]
+    return compute_policy_fingerprint(rule_rows, proc_rows)
 
 
 def _append_brain_audit_event_for_scopes(
@@ -1286,7 +1306,7 @@ def upsert_domain_skill_draft(
             (tid, skill.skill_id),
         )
         existing = cur.fetchall()
-        approved_sha = _GENESIS_HEX
+        approved_sha: str | None = None
         draft_version: int | None = None
         max_version = 0
         for row in existing:
@@ -1298,7 +1318,15 @@ def upsert_domain_skill_draft(
             elif st == "DRAFT":
                 draft_version = ver
 
-        parent_sha = skill.parent_sha256 if skill.parent_sha256 != _GENESIS_HEX else approved_sha
+        target_version = draft_version if draft_version is not None else (max_version + 1)
+        if approved_sha is not None:
+            parent_sha = approved_sha
+        else:
+            prior_sha = next(
+                (str(r[2]).strip() for r in existing if int(r[0]) < target_version),
+                None,
+            )
+            parent_sha = prior_sha if prior_sha is not None else _GENESIS_HEX
 
         if draft_version is not None:
             target_version = draft_version
@@ -1739,7 +1767,11 @@ def _fetch_approved_skill_artifacts(
     )
     procs = [_row_to_process_record(r) for r in cur.fetchall()]
     current_fp = compute_policy_fingerprint(
-        [(r.rule_id, r.rule_kind, r.rule_tag, r.severity, r.ast_predicate) for r in rules]
+        [(r.rule_id, r.rule_kind, r.rule_tag, r.severity, r.ast_predicate) for r in rules],
+        [
+            (p.process_id, p.process_type, p.stages, p.transitions, p.model_config_data)
+            for p in procs
+        ],
     )
     cur.execute(
         f"""

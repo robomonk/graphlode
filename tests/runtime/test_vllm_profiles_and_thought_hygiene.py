@@ -217,6 +217,72 @@ def test_malformed_angle_crossing_and_punctuation_truncated_delimiters_fail_clos
         assert not has_thinking_leak(p_out)
 
 
+def test_gemma4_channel_thought_and_start_of_thought_delimiters_fail_closed() -> None:
+    # 1. Gemma 4 native HF template <|channel>thought\n...<channel|>
+    ch_out, ch_trace = split_thinking_and_output(
+        "<|channel>thought\nsecret plan<channel|>Final answer"
+    )
+    assert ch_out == "Final answer"
+    assert ch_trace == "secret plan"
+    assert (
+        strip_thinking_for_user("<|channel>thought\nsecret plan<channel|>Final answer")
+        == "Final answer"
+    )
+    assert not has_thinking_leak(ch_out)
+
+    # Unclosed <|channel>thought variants strip fail-closed
+    unch_out, unch_trace = split_thinking_and_output(
+        "Safe prefix <|channel>thought\ntruncated secret"
+    )
+    assert unch_out == "Safe prefix"
+    assert unch_trace == "truncated secret"
+
+    unch_bare_out, unch_bare_trace = split_thinking_and_output("Safe prefix <|channel>thought")
+    assert unch_bare_out == "Safe prefix"
+    assert unch_bare_trace == ""
+
+    # Orphan <channel|> closer strips prefix fail-closed
+    orph_ch_out, orph_ch_trace = split_thinking_and_output("orphan secret <channel|>Final answer")
+    assert orph_ch_out == "Final answer"
+    assert orph_ch_trace == "orphan secret"
+
+    # 2. <start_of_thought>...<end_of_thought> / </end_of_thought> / </start_of_thought>
+    for closer in ("<end_of_thought>", "</end_of_thought>", "</start_of_thought>"):
+        sot_out, sot_trace = split_thinking_and_output(
+            f"<start_of_thought>secret{closer}Final answer"
+        )
+        assert sot_out == "Final answer"
+        assert sot_trace == "secret"
+        assert not has_thinking_leak(sot_out)
+
+    unsot_out, unsot_trace = split_thinking_and_output("Safe prefix <start_of_thought>secret")
+    assert unsot_out == "Safe prefix"
+    assert unsot_trace == "secret"
+
+    unsot_part_out, unsot_part_trace = split_thinking_and_output(
+        "Safe prefix <start_of_thought secret"
+    )
+    assert unsot_part_out == "Safe prefix"
+    assert "secret" in unsot_part_trace
+
+    for orphan_sot_closer in ("<end_of_thought>", "</end_of_thought>", "</start_of_thought>"):
+        osot_out, osot_trace = split_thinking_and_output(f"secret{orphan_sot_closer}Final")
+        assert osot_out == "Final"
+        assert osot_trace == "secret"
+
+    # 3. has_thinking_leak returns True across all new delimiters
+    for tok in (
+        "<|channel>thought",
+        "<channel|>",
+        "<start_of_thought>",
+        "<end_of_thought>",
+        "</start_of_thought>",
+        "</end_of_thought>",
+    ):
+        assert has_thinking_leak(tok) is True, f"Expected leak True on {tok!r}"
+        assert has_thinking_leak(f"prefix {tok} suffix") is True
+
+
 @settings(max_examples=120)
 @given(
     fragments=st.lists(
@@ -231,6 +297,14 @@ def test_malformed_angle_crossing_and_punctuation_truncated_delimiters_fail_clos
                     "<|thought|>",
                     "<thought|>",
                     "<|/thought|>",
+                    "<|channel>thought",
+                    "<|channel>thought\n",
+                    "<channel|>",
+                    "<|/channel|>",
+                    "<start_of_thought>",
+                    "<end_of_thought>",
+                    "</end_of_thought>",
+                    "</start_of_thought>",
                     "<THINK>",
                     "</THOUGHT>",
                     "<|THOUGHT|>",
@@ -240,6 +314,8 @@ def test_malformed_angle_crossing_and_punctuation_truncated_delimiters_fail_clos
                     "<thought ",
                     "<|thought",
                     "<thought|",
+                    "<start_of_thought ",
+                    "<channel|",
                     "</think foo ",
                     "<|/thought foo ",
                     "<think:",
@@ -268,10 +344,29 @@ def test_hypothesis_split_thinking_never_leaks_any_delimiter(
     safe_text=st.from_regex(r"[A-Za-z0-9 ,.:;#-]{1,40}", fullmatch=True),
     secret_id=st.from_regex(r"SECRET_[A-Z0-9]{6,12}", fullmatch=True),
     opener=st.sampled_from(
-        ["<think>", "<thought>", "<|thought|>", "<THINK>", "<THOUGHT>", "<|THOUGHT|>"]
+        [
+            "<think>",
+            "<thought>",
+            "<|thought|>",
+            "<|channel>thought\n",
+            "<start_of_thought>",
+            "<THINK>",
+            "<THOUGHT>",
+            "<|THOUGHT|>",
+        ]
     ),
     closer=st.sampled_from(
-        ["</think>", "</thought>", "<thought|>", "<|/thought|>", "<THOUGHT|>", "<|/THOUGHT|>"]
+        [
+            "</think>",
+            "</thought>",
+            "<thought|>",
+            "<|/thought|>",
+            "<channel|>",
+            "<end_of_thought>",
+            "</start_of_thought>",
+            "<THOUGHT|>",
+            "<|/THOUGHT|>",
+        ]
     ),
 )
 def test_hypothesis_unclosed_opener_and_orphan_closer_fail_closed(

@@ -579,9 +579,11 @@ def _map_service_exception(exc: Exception) -> JSONResponse:
         return _json_error(400, str(exc), sqlstate=exc.detail.code)
     if isinstance(exc, psycopg.errors.UniqueViolation):
         return _json_error(409, "Conflicting active version state for domain artifact")
+    if isinstance(exc, psycopg.errors.CheckViolation):
+        return _json_error(400, "Request violated database check constraint")
     if isinstance(
         exc,
-        (ValidationError, ValueError, VllmOriginSecurityError, psycopg.errors.CheckViolation),
+        (ValidationError, ValueError, VllmOriginSecurityError),
     ):
         return _json_error(400, str(exc))
     raise exc

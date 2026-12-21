@@ -1007,7 +1007,7 @@ def test_workbench_human_correction_endpoint_appends_trajectory_and_audit(
             assert r_gl010.status_code == 400
             assert r_gl010.json()["sqlstate"] == "GL010"
 
-            # Reset to DRAFT -> Approve v1 -> Stage v2 DRAFT -> Attempt demoting v1 to DRAFT -> 409
+            # Reset never-approved v1 to DRAFT -> Approve v1 -> Stage v2 DRAFT
             assert (
                 admin_client.post(
                     f"/rpc/v1/workbench/tenants/{tid}/brain/skills/skill_edge_lifecycle/decision",
@@ -1020,6 +1020,25 @@ def test_workbench_human_correction_endpoint_appends_trajectory_and_audit(
                 admin_client.post(
                     f"/rpc/v1/workbench/tenants/{tid}/brain/skills/skill_edge_lifecycle/decision",
                     json={"decision": "CUSTOMER_APPROVED", "version": 1},
+                    headers={"X-Graphlode-Request": "1"},
+                ).status_code
+                == 200
+            )
+            # CUSTOMER_APPROVED -> DRAFT is strictly forbidden (GL010 -> 400)!
+            r_app_to_draft = admin_client.post(
+                f"/rpc/v1/workbench/tenants/{tid}/brain/skills/skill_edge_lifecycle/decision",
+                json={"decision": "DRAFT", "version": 1},
+                headers={"X-Graphlode-Request": "1"},
+            )
+            assert r_app_to_draft.status_code == 400
+            assert r_app_to_draft.json()["sqlstate"] == "GL010"
+
+            # CUSTOMER_APPROVED -> CUSTOMER_REJECTED deactivation succeeds; staging v2 + rejecting
+            # v2 + staging v3 DRAFT + attempting DRAFT reset on never-approved v2 triggers 409!
+            assert (
+                admin_client.post(
+                    f"/rpc/v1/workbench/tenants/{tid}/brain/skills/skill_edge_lifecycle/decision",
+                    json={"decision": "CUSTOMER_REJECTED", "version": 1},
                     headers={"X-Graphlode-Request": "1"},
                 ).status_code
                 == 200
@@ -1041,7 +1060,29 @@ def test_workbench_human_correction_endpoint_appends_trajectory_and_audit(
             assert (
                 admin_client.post(
                     f"/rpc/v1/workbench/tenants/{tid}/brain/skills/skill_edge_lifecycle/decision",
-                    json={"decision": "DRAFT", "version": 1},
+                    json={"decision": "CUSTOMER_REJECTED", "version": 2},
+                    headers={"X-Graphlode-Request": "1"},
+                ).status_code
+                == 200
+            )
+            assert (
+                admin_client.post(
+                    f"/rpc/v1/workbench/tenants/{tid}/brain/skills/upsert",
+                    json={
+                        "skill": {
+                            **sk_edge,
+                            "is_external_safe": True,
+                            "operating_sop": "v3 sop",
+                        }
+                    },
+                    headers={"X-Graphlode-Request": "1"},
+                ).status_code
+                == 200
+            )
+            assert (
+                admin_client.post(
+                    f"/rpc/v1/workbench/tenants/{tid}/brain/skills/skill_edge_lifecycle/decision",
+                    json={"decision": "DRAFT", "version": 2},
                     headers={"X-Graphlode-Request": "1"},
                 ).status_code
                 == 409
@@ -1151,3 +1192,28 @@ def test_screen_d_template_lineage_fallbacks_and_empty_skills_rendering() -> Non
     draft_diag_md = render_brain_diagnostic_markdown(draft_only_state)
     assert "`skill_ver_fb`" in draft_diag_md
     assert "Approved Domain Skill Playbook Sections" not in draft_diag_md
+
+    # Approved skill card omits "Return to Draft" button and disables "Approve Skill";
+    # CheckViolation in workbench API _map_service_exception returns static sanitized detail!
+    approved_only_state = BrainWorkbenchStateResponse(
+        tenant_id="tenant_tpl",
+        kpis=kpis.model_copy(update={"draft_skills_count": 0, "approved_skills_count": 1}),
+        policy_fingerprint_sha256="9" * 64,
+        domain_skills=[orphan_v2],
+    )
+    approved_ssr = render_brain_page(approved_only_state)
+    _assert_workbench_ssr_csp_clean(approved_ssr)
+    skill_sec = approved_ssr.split("Whole-Company Domain Skills", 1)[1]
+    assert 'data-action="brain-skill-decision-btn" data-decision="DRAFT"' not in skill_sec
+    assert (
+        'data-action="brain-skill-decision-btn" data-decision="CUSTOMER_APPROVED" disabled'
+        in skill_sec
+    )
+
+    from graphlode.workbench.api import _map_service_exception
+
+    sanitized_chk = _map_service_exception(
+        psycopg.errors.CheckViolation("RAW_PG_CHECK_SECRET_CONSTRAINT_DETAIL")
+    )
+    assert sanitized_chk.status_code == 400
+    assert b"RAW_PG_CHECK_SECRET_CONSTRAINT_DETAIL" not in sanitized_chk.body

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -116,9 +116,10 @@ def compute_brain_audit_hash_py(
 
 def compute_policy_fingerprint(
     rules: Sequence[tuple[str, str, str, str, Any]],
+    process_maps: Sequence[tuple[str, str, Any, Any, Any]] = (),
 ) -> str:
-    """Compute deterministic SHA-256 fingerprint over active (rule_id, kind, tag, severity, ast)."""
-    normalized = [
+    """Compute deterministic SHA-256 fingerprint over active rules and process_maps."""
+    normalized_rules = [
         {
             "rule_id": rid,
             "rule_kind": rkind,
@@ -128,8 +129,27 @@ def compute_policy_fingerprint(
         }
         for rid, rkind, rtag, sev, ast in sorted(rules, key=lambda item: item[0])
     ]
+    if not process_maps:
+        encoded = json.dumps(
+            normalized_rules, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+    normalized_procs = [
+        {
+            "process_id": pid,
+            "process_type": ptype,
+            "stages": stages,
+            "transitions": transitions,
+            "model_config": mcfg,
+        }
+        for pid, ptype, stages, transitions, mcfg in sorted(process_maps, key=lambda item: item[0])
+    ]
     encoded = json.dumps(
-        normalized, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str
+        {"rules": normalized_rules, "process_maps": normalized_procs},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -324,7 +344,7 @@ class BrainViolationItem(_StrictBrainModel):
     source_doc_id: str | None = None
     severity: str
     violation_code: str
-    detail: dict[str, Any] = Field(default_factory=dict)
+    detail: dict[str, Any] | str = Field(default_factory=dict)
 
 
 class BrainTraceTags(_StrictBrainModel):
@@ -1037,6 +1057,7 @@ class BrainRecommendRequest(_StrictBrainModel):
     subject_ref: str | None = Field(default=None, max_length=256)
     route_token: str | None = Field(default=None, max_length=4096)
     require_route_token: bool = False
+    enable_hard_gateway: StrictBool = True
     max_gateway_retries: int = Field(default=1, ge=0, le=2)
     enable_handoff_validator: bool = False
     skill_id: str | None = Field(default=None, max_length=96)
@@ -1122,10 +1143,30 @@ class BrainRecommendResponse(_StrictBrainModel):
     model_only_passed_gateway: bool = True
     gateway_action: GatewayAction = "ALLOW"
     gateway_reason_code: str = "OK"
-    gateway_retries_used: int = 0
+    gateway_retries_used: int = Field(default=0, ge=0)
+    gateway_retry_count: int = Field(default=0, ge=0)
     policy_drift_detected: bool = False
     validator_verdict: str | None = None
     latency_ms: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_gateway_retry_fields(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        has_used = "gateway_retries_used" in data and data["gateway_retries_used"] is not None
+        has_cnt = "gateway_retry_count" in data and data["gateway_retry_count"] is not None
+        if has_used and has_cnt:
+            if data["gateway_retries_used"] != data["gateway_retry_count"]:
+                raise ValueError(
+                    "gateway_retries_used and gateway_retry_count must match when both are set"
+                )
+            return data
+        if has_used and not has_cnt:
+            return {**data, "gateway_retry_count": data["gateway_retries_used"]}
+        if has_cnt and not has_used:
+            return {**data, "gateway_retries_used": data["gateway_retry_count"]}
+        return data
 
 
 class BrainGatewayCheckRequest(_StrictBrainModel):

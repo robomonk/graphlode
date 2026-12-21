@@ -172,6 +172,16 @@ _ALNUM_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
 _ALPHA_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z]{2,}")
 _ASCII_LETTER_RE: Final[re.Pattern[str]] = re.compile(r"[a-zA-Z]")
 _PHONE_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(r"(?:\+?\d[\d\s().-]{6,}\d)")
+_PHONE_LEET_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\b[0-9OoIl]+\b")
+_PHONE_LEET_MAP: Final[dict[int, str]] = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1"})
+_GENERIC_FUNCTIONAL_MAILBOX_PREFIXES: Final[frozenset[str]] = frozenset(
+    {"support", "info", "sales", "orders", "quality", "privacy"}
+)
+_NEGATED_TARGET_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:not|never|rather\s+than|instead\s+of|other\s+than|excluding|nor)"
+    r"(?:\s+(?:to|into|for))?\s*[\"'`(\[]*$",
+    re.IGNORECASE,
+)
 
 _PROMPT_INJECTION_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     (
@@ -363,6 +373,9 @@ _GENERIC_STOP_LABELS: Final[frozenset[str]] = frozenset(
         "sales",
         "service",
         "support",
+        "info",
+        "orders",
+        "privacy",
         "operations",
         "procurement",
         "engineering",
@@ -384,10 +397,33 @@ _ALL_HANDOFF_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
     *_PRIMARY_HANDOFF_PAYLOAD_KEYS,
     *_SECONDARY_HANDOFF_PAYLOAD_KEYS,
 )
-_STAGE_PAYLOAD_KEYS: Final[tuple[str, ...]] = ("stage", "stage_name", "status")
+_UNAMBIGUOUS_STAGE_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
+    "stage",
+    "stage_name",
+    "qa_status",
+    "phase",
+    "lifecycle_state",
+)
+_STAGE_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
+    "stage",
+    "stage_name",
+    "status",
+    "state",
+    "qa_status",
+    "phase",
+    "lifecycle_state",
+)
+_UNAMBIGUOUS_APPROVAL_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
+    "approver_id",
+    "approved_by",
+    "approval_tier",
+    "required_approver",
+)
 _APPROVAL_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
     "approver_id",
     "approved_by",
+    "reviewer_id",
+    "approval_tier",
     "required_approver",
 )
 
@@ -619,6 +655,7 @@ class TenantEntityGuardIndex:
     public_doc_ids: frozenset[str]
     nodes_by_id: Mapping[str, _GuardNodeEntry]
     incident_edges_by_node: Mapping[str, tuple[_GuardEdgeEntry, ...]]
+    index_overflowed: bool = False
 
     @classmethod
     def from_records(
@@ -633,6 +670,8 @@ class TenantEntityGuardIndex:
         evidence_docs: Sequence[tuple[str, str, str, str, str | None, bool, str]],
         mined_rules: Sequence[tuple[str, str, str, str, Mapping[str, Any], str]],
         process_maps: Sequence[tuple[str, str, str, Mapping[str, Any], str]],
+        verified_kdoc_public_map: Mapping[str, bool] | None = None,
+        index_overflowed: bool = False,
     ) -> TenantEntityGuardIndex:
         """Construct pre-indexed `TenantEntityGuardIndex` from raw relational tuples."""
         tid = validate_tenant_slug(tenant_id)
@@ -705,13 +744,17 @@ class TenantEntityGuardIndex:
             if ntype == "Product" or ntype in public_types:
                 public_node_ids.add(nid)
             elif ntype == "KnowledgeDoc":
-                linked_map: dict[str, _GuardDocEntry] = {}
-                for d in docs_by_linked_node.get(nid, ()):
-                    linked_map[d.evidence_id] = d
-                for d in docs_by_ext_id.get(ext_id, ()):
-                    linked_map[d.evidence_id] = d
-                if linked_map and all(d.is_public_confirmed for d in linked_map.values()):
-                    public_node_ids.add(nid)
+                if verified_kdoc_public_map is not None:
+                    if verified_kdoc_public_map.get(nid, False):
+                        public_node_ids.add(nid)
+                else:
+                    linked_map: dict[str, _GuardDocEntry] = {}
+                    for d in docs_by_linked_node.get(nid, ()):
+                        linked_map[d.evidence_id] = d
+                    for d in docs_by_ext_id.get(ext_id, ()):
+                        linked_map[d.evidence_id] = d
+                    if linked_map and all(d.is_public_confirmed for d in linked_map.values()):
+                        public_node_ids.add(nid)
 
         edge_entries: list[_GuardEdgeEntry] = []
         incident: dict[str, list[_GuardEdgeEntry]] = defaultdict(list)
@@ -758,11 +801,13 @@ class TenantEntityGuardIndex:
             public_doc_ids=frozenset(public_doc_ids),
             nodes_by_id=nodes_by_id,
             incident_edges_by_node={k: tuple(v) for k, v in incident.items()},
+            index_overflowed=bool(index_overflowed),
         )
 
 
 _GUARD_INDEX_CACHE: OrderedDict[
-    tuple[str, tuple[str, ...], bool], tuple[float, TenantEntityGuardIndex]
+    tuple[str, tuple[str, ...], bool],
+    tuple[float, tuple[str, ...], TenantEntityGuardIndex],
 ] = OrderedDict()
 _GUARD_INDEX_CACHE_LOCK = threading.Lock()
 _GLOBAL_CACHE_GENERATION: int = 0
@@ -791,6 +836,29 @@ def invalidate_tenant_guard_cache(tenant_id: str | None = None) -> None:
             del _GUARD_INDEX_CACHE[k]
 
 
+def _fetch_guard_db_watermark_cur(cur: Any, tid: str) -> tuple[str, ...]:
+    cur.execute(
+        """
+        SELECT
+            (SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(xmin::TEXT::BIGINT), 0)::TEXT
+               FROM graphlode_brain.mined_rules WHERE tenant_id = %s),
+            (SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(xmin::TEXT::BIGINT), 0)::TEXT
+               FROM graphlode_brain.process_maps WHERE tenant_id = %s),
+            (SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(xmin::TEXT::BIGINT), 0)::TEXT
+               FROM graphlode_brain.evidence_docs WHERE tenant_id = %s),
+            (SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(xmin::TEXT::BIGINT), 0)::TEXT
+               FROM graphlode_brain.nodes WHERE tenant_id = %s),
+            (SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(xmin::TEXT::BIGINT), 0)::TEXT
+               FROM graphlode_brain.edges WHERE tenant_id = %s),
+            (SELECT COUNT(*)::TEXT || ':' || COALESCE(SUM(xmin::TEXT::BIGINT), 0)::TEXT
+               FROM graphlode_brain.domain_skills WHERE tenant_id = %s);
+        """,
+        (tid, tid, tid, tid, tid, tid),
+    )
+    wm_row = cur.fetchone() or ("0:0", "0:0", "0:0", "0:0", "0:0", "0:0")
+    return tuple(str(col) for col in wm_row)
+
+
 def load_tenant_guard_index(
     pool: ConnectionCheckoutPool,
     tenant_id: str,
@@ -802,31 +870,51 @@ def load_tenant_guard_index(
     """Load or return LRU-cached `TenantEntityGuardIndex` inside a read-only RLS snapshot."""
     tid = validate_tenant_slug(tenant_id)
     validated_scopes = validate_access_scopes(access_scopes)
-    norm_scopes = tuple(sorted(validated_scopes))
+    # Always union org:default so read-scope narrowing can never hide org-wide staff/accounts/docs
+    effective_scopes = tuple(sorted({"org:default", *validated_scopes}))
     inc_draft = bool(include_draft)
-    cache_key = (tid, norm_scopes, inc_draft)
+    cache_key = (tid, effective_scopes, inc_draft)
 
+    cached_candidate: tuple[tuple[str, ...], TenantEntityGuardIndex] | None = None
     with _GUARD_INDEX_CACHE_LOCK:
         if ttl_sec > 0.0:
             cached = _GUARD_INDEX_CACHE.get(cache_key)
             if cached is not None:
-                exp_mono, cached_idx = cached
+                exp_mono, cached_wm, cached_idx = cached
                 if time.monotonic() < exp_mono:
                     _GUARD_INDEX_CACHE.move_to_end(cache_key)
-                    return cached_idx
-                del _GUARD_INDEX_CACHE[cache_key]
+                    cached_candidate = (cached_wm, cached_idx)
+                else:
+                    del _GUARD_INDEX_CACHE[cache_key]
         else:
             _GUARD_INDEX_CACHE.pop(cache_key, None)
         snap_global_gen = _GLOBAL_CACHE_GENERATION
         snap_tenant_gen = _TENANT_CACHE_GENERATION.get(tid, 0)
+
+    if cached_candidate is not None:
+        cached_wm, cached_idx = cached_candidate
+        with tenant_transaction(
+            pool,
+            tid,
+            read_only=True,
+            access_scopes=effective_scopes,
+        ) as (_, cur):
+            live_wm = _fetch_guard_db_watermark_cur(cur, tid)
+        if live_wm == cached_wm:
+            return cached_idx
+        with _GUARD_INDEX_CACHE_LOCK:
+            _GUARD_INDEX_CACHE.pop(cache_key, None)
+            snap_global_gen = _GLOBAL_CACHE_GENERATION
+            snap_tenant_gen = _TENANT_CACHE_GENERATION.get(tid, 0)
 
     with tenant_transaction(
         pool,
         tid,
         read_only=True,
         repeatable_read=True,
-        access_scopes=validated_scopes,
+        access_scopes=effective_scopes,
     ) as (_, cur):
+        hydration_wm = _fetch_guard_db_watermark_cur(cur, tid)
         cur.execute(
             """
             SELECT rule_id, rule_kind, rule_tag, severity, ast_predicate, status
@@ -843,16 +931,50 @@ def load_tenant_guard_index(
 
         cur.execute(
             """
-            SELECT process_id, process_name, process_type, model_config, status
+            SELECT process_id, process_name, process_type, stages, transitions,
+                   model_config, status
               FROM graphlode_brain.process_maps
              WHERE tenant_id = %s
              ORDER BY process_id ASC;
             """,
             (tid,),
         )
-        raw_pms: list[tuple[str, str, str, Mapping[str, Any], str]] = [
-            (str(r[0]), str(r[1]), str(r[2]), dict(r[3] or {}), str(r[4])) for r in cur.fetchall()
+        raw_pms_full = [
+            (
+                str(r[0]),
+                str(r[1]),
+                str(r[2]),
+                list(r[3] or []),
+                list(r[4] or []),
+                dict(r[5] or {}),
+                str(r[6]),
+            )
+            for r in cur.fetchall()
         ]
+        raw_pms: list[tuple[str, str, str, Mapping[str, Any], str]] = [
+            (pid, pname, ptype, pmcfg, pstatus)
+            for pid, pname, ptype, _pstages, _ptrans, pmcfg, pstatus in raw_pms_full
+        ]
+
+        cur.execute(
+            """
+            SELECT n.node_id,
+                   COUNT(ed.evidence_id) > 0
+                   AND BOOL_AND(
+                       ed.is_internal_only IS FALSE
+                       AND ed.classification_status = 'CUSTOMER_CONFIRMED'
+                   ) AS all_linked_public
+              FROM graphlode_brain.nodes n
+              LEFT JOIN graphlode_brain.evidence_docs ed
+                ON ed.tenant_id = n.tenant_id
+               AND (ed.linked_node_id = n.node_id OR ed.external_id = n.external_id)
+             WHERE n.tenant_id = %s
+               AND n.node_type = 'KnowledgeDoc'
+             GROUP BY n.node_id;
+            """,
+            (tid,),
+        )
+        kdoc_public_map: dict[str, bool] = {str(r[0]): bool(r[1]) for r in cur.fetchall()}
 
         cur.execute(
             """
@@ -860,12 +982,14 @@ def load_tenant_guard_index(
                    is_internal_only, classification_status
               FROM graphlode_brain.evidence_docs
              WHERE tenant_id = %s
-             ORDER BY evidence_id ASC
+             ORDER BY CASE WHEN is_internal_only OR classification_status <> 'CUSTOMER_CONFIRMED'
+                           THEN 0 ELSE 1 END ASC,
+                      evidence_id ASC
              LIMIT %s;
             """,
-            (tid, _MAX_GUARD_DOCS_QUERY),
+            (tid, _MAX_GUARD_DOCS_QUERY + 1),
         )
-        raw_docs: list[tuple[str, str, str, str, str | None, bool, str]] = [
+        raw_docs_all: list[tuple[str, str, str, str, str | None, bool, str]] = [
             (
                 str(r[0]),
                 str(r[1]),
@@ -883,12 +1007,24 @@ def load_tenant_guard_index(
             SELECT node_id, node_type, external_id, display_name, attributes
               FROM graphlode_brain.nodes
              WHERE tenant_id = %s
-             ORDER BY node_id ASC
+             ORDER BY CASE
+                          WHEN node_type IN (
+                              'User', 'Employee', 'Staff', 'Lead',
+                              'Supplier', 'Vendor', 'Partner',
+                              'Account', 'Customer', 'Contact'
+                          ) THEN 0
+                          WHEN COALESCE(attributes->>'is_internal_only', '') NOT IN (
+                              '', 'false', '0', 'no', 'f', 'off', 'public'
+                          ) THEN 1
+                          WHEN node_type = 'KnowledgeDoc' THEN 2
+                          ELSE 3
+                      END ASC,
+                      node_id ASC
              LIMIT %s;
             """,
-            (tid, _MAX_GUARD_NODES_QUERY),
+            (tid, _MAX_GUARD_NODES_QUERY + 1),
         )
-        raw_nodes: list[tuple[str, str, str, str, Mapping[str, Any]]] = [
+        raw_nodes_all: list[tuple[str, str, str, str, Mapping[str, Any]]] = [
             (str(r[0]), str(r[1]), str(r[2]), str(r[3] or ""), dict(r[4] or {}))
             for r in cur.fetchall()
         ]
@@ -907,16 +1043,27 @@ def load_tenant_guard_index(
             (str(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()
         ]
 
+    index_overflowed = (
+        len(raw_nodes_all) > _MAX_GUARD_NODES_QUERY or len(raw_docs_all) > _MAX_GUARD_DOCS_QUERY
+    )
+    raw_nodes = raw_nodes_all[:_MAX_GUARD_NODES_QUERY]
+    raw_docs = raw_docs_all[:_MAX_GUARD_DOCS_QUERY]
+
     active_fp_rows = [
         (rid, rkind, rtag, rsev, rast)
         for rid, rkind, rtag, rsev, rast, rstatus in raw_rules
         if rstatus == "CUSTOMER_APPROVED" or (inc_draft and rstatus == "DRAFT")
     ]
-    policy_fp = compute_policy_fingerprint(active_fp_rows)
+    active_pm_fp_rows = [
+        (pid, ptype, pstages, ptrans, pmcfg)
+        for pid, _pname, ptype, pstages, ptrans, pmcfg, pstatus in raw_pms_full
+        if pstatus == "CUSTOMER_APPROVED" or (inc_draft and pstatus == "DRAFT")
+    ]
+    policy_fp = compute_policy_fingerprint(active_fp_rows, active_pm_fp_rows)
 
     guard_idx = TenantEntityGuardIndex.from_records(
         tenant_id=tid,
-        access_scopes=norm_scopes,
+        access_scopes=effective_scopes,
         include_draft=inc_draft,
         policy_fingerprint_sha256=policy_fp,
         nodes=raw_nodes,
@@ -924,6 +1071,8 @@ def load_tenant_guard_index(
         evidence_docs=raw_docs,
         mined_rules=raw_rules,
         process_maps=raw_pms,
+        verified_kdoc_public_map=kdoc_public_map,
+        index_overflowed=index_overflowed,
     )
 
     if ttl_sec > 0.0:
@@ -932,7 +1081,11 @@ def load_tenant_guard_index(
                 snap_global_gen == _GLOBAL_CACHE_GENERATION
                 and _TENANT_CACHE_GENERATION.get(tid, 0) == snap_tenant_gen
             ):
-                _GUARD_INDEX_CACHE[cache_key] = (time.monotonic() + float(ttl_sec), guard_idx)
+                _GUARD_INDEX_CACHE[cache_key] = (
+                    time.monotonic() + float(ttl_sec),
+                    hydration_wm,
+                    guard_idx,
+                )
                 _GUARD_INDEX_CACHE.move_to_end(cache_key)
                 while len(_GUARD_INDEX_CACHE) > _MAX_GUARD_CACHE_ENTRIES:
                     _GUARD_INDEX_CACHE.popitem(last=False)
@@ -1019,23 +1172,6 @@ def _resolve_caller_allowed_node_ids(
 
     if caller_context.caller_account_id is not None:
         _resolve_and_register_org_ref(caller_context.caller_account_id)
-
-    if caller_context.caller_display_name is not None and not contact_anchors and not org_anchors:
-        target_name_cf = caller_context.caller_display_name.casefold()
-        name_candidates = [
-            n
-            for n in guard_index.nodes
-            if _is_eligible_identity_node(n) and n.display_name.strip().casefold() == target_name_cf
-        ]
-        if org_refs:
-            name_candidates = [
-                n
-                for n in name_candidates
-                if n.node_id in org_anchors
-                or any(str(n.attributes.get(fk) or "").strip() in org_refs for fk in _ORG_FK_KEYS)
-            ]
-        if len(name_candidates) == 1:
-            _register_anchor(name_candidates[0])
 
     # Expand verified Contact anchor(s) to parent Account/Org (matching sp_verify_data_access)
     for cid in list(contact_anchors):
@@ -1260,6 +1396,7 @@ def _scan_external_confidentiality_breaches(
     protected_id_map: dict[str, str] = {}
     protected_name_alnum_map: dict[str, str] = {}
     protected_name_leet_map: dict[str, str] = {}
+    party_collapsed_names: set[str] = set()
     fuzzy_targets_by_len: dict[int, list[_FuzzyProtectedTarget]] = defaultdict(list)
     seen_fuzzy_forms: set[str] = set()
 
@@ -1326,6 +1463,9 @@ def _scan_external_confidentiality_breaches(
     for node in guard_index.nodes:
         if node.node_id in guard_index.public_node_ids or node.node_id in allowed_caller_ids:
             continue
+        is_party_node = node.node_type in (
+            _IDENTITY_ANCHOR_TYPES | {"Lead", "User", "Employee", "Staff"}
+        )
         node_label = f"{node.node_type}:{node.display_name or node.external_id}"
         _register_protected_id(node.node_id, node_label)
         _register_protected_id(node.external_id, node_label)
@@ -1335,6 +1475,13 @@ def _scan_external_confidentiality_breaches(
                 node_label,
                 is_org_like=(node.node_type in (_ORG_ANCHOR_TYPES | {"Lead"})),
             )
+            if is_party_node:
+                p_col = _collapse_alnum(node.display_name)
+                if len(p_col) >= 4:
+                    party_collapsed_names.add(p_col)
+                stripped_p = _CORP_SUFFIX_RE.sub("", node.display_name.strip()).strip()
+                if len(stripped_p) >= 4:
+                    party_collapsed_names.add(_collapse_alnum(stripped_p))
         p_emails, p_phones, p_names = _extract_node_emails_and_phones(node.attributes)
         for em in p_emails:
             if em not in allowed_emails:
@@ -1344,6 +1491,10 @@ def _scan_external_confidentiality_breaches(
                 protected_phones.setdefault(ph, f"phone:{ph}")
         for nm in p_names:
             _register_protected_name(nm, node_label, is_org_like=True)
+            if is_party_node:
+                nm_col = _collapse_alnum(nm)
+                if len(nm_col) >= 4:
+                    party_collapsed_names.add(nm_col)
 
     matched: list[str] = []
     seen_matched: set[str] = set()
@@ -1357,20 +1508,48 @@ def _scan_external_confidentiality_breaches(
         if not blob:
             continue
         reconstructed = reconstruct_obfuscated_emails(blob)
+        safe_functional_emails: set[str] = set()
         for found_email in _EMAIL_EXTRACT_RE.findall(reconstructed):
             em_low = found_email.lower()
             if em_low in protected_emails:
                 _add_match(protected_emails[em_low])
+                continue
+            local_part, _, domain_part = em_low.partition("@")
+            if local_part in _GENERIC_FUNCTIONAL_MAILBOX_PREFIXES and domain_part:
+                domain_stems = [
+                    _collapse_alnum(lbl)
+                    for lbl in domain_part.split(".")
+                    if len(_collapse_alnum(lbl)) >= 4
+                ]
+                if not any(stem in party_collapsed_names for stem in domain_stems):
+                    safe_functional_emails.add(em_low)
 
         if protected_phones:
-            for ph_cand in _PHONE_CANDIDATE_RE.findall(blob):
+            decomposed_ph = unicodedata.normalize("NFKD", blob)
+            folded_ph = "".join(
+                ch for ch in decomposed_ph if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
+            ).translate(_HOMOGLYPH_MAP)
+            leet_norm_ph = _PHONE_LEET_TOKEN_RE.sub(
+                lambda m: m.group(0).translate(_PHONE_LEET_MAP),
+                folded_ph,
+            )
+            for ph_cand in _PHONE_CANDIDATE_RE.findall(leet_norm_ph):
                 digits = "".join(ch for ch in ph_cand if ch.isdigit())
                 if digits in protected_phones:
                     _add_match(protected_phones[digits])
                 elif len(digits) == 10 and f"1{digits}" in protected_phones:
                     _add_match(protected_phones[f"1{digits}"])
+                elif (
+                    len(digits) == 11 and digits.startswith("1") and digits[1:] in protected_phones
+                ):
+                    _add_match(protected_phones[digits[1:]])
 
-        raw_toks, leet_toks, alpha_flags, currency_flags = _tokenize_for_span_scan(blob)
+        span_blob = blob
+        if safe_functional_emails:
+            for safe_em in safe_functional_emails:
+                span_blob = re.sub(re.escape(safe_em), " ", span_blob, flags=re.IGNORECASE)
+
+        raw_toks, leet_toks, alpha_flags, currency_flags = _tokenize_for_span_scan(span_blob)
         n_toks = len(raw_toks)
         for start_idx in range(n_toks):
             raw_acc = ""
@@ -1503,36 +1682,214 @@ def _extract_payload_subject_candidates(candidate_payload: Mapping[str, Any]) ->
     return tuple(candidates)
 
 
+def _pm_known_targets(pm: _GuardProcessMapEntry) -> set[str]:
+    cfg = pm.model_config
+    known: set[str] = set()
+    if pm.process_type == "STAGE_WORKFLOW":
+        for st_item in cfg.get("stages_ordered") or ():
+            if str(st_item).strip():
+                known.add(str(st_item).strip())
+    elif pm.process_type == "APPROVAL_CHAIN":
+        for app_item in cfg.get("approvers") or ():
+            if str(app_item).strip():
+                known.add(str(app_item).strip())
+        for gate in cfg.get("policy_gate_tiers") or ():
+            if isinstance(gate, Mapping):
+                for role in gate.get("required_approver_roles") or ():
+                    if str(role).strip():
+                        known.add(str(role).strip())
+    else:
+        for seq_key in ("targets", "agents"):
+            for item in cfg.get(seq_key) or ():
+                if str(item).strip():
+                    known.add(str(item).strip())
+        terr_users = cfg.get("territory_users")
+        if isinstance(terr_users, Mapping):
+            for u_seq in terr_users.values():
+                if isinstance(u_seq, Sequence) and not isinstance(u_seq, (str, bytes)):
+                    for u_item in u_seq:
+                        if str(u_item).strip():
+                            known.add(str(u_item).strip())
+    return known
+
+
+def _pm_matches_entity_slug(pm: _GuardProcessMapEntry, nt_slug: str) -> bool:
+    cfg_nt = str(pm.model_config.get("node_type") or "").strip()
+    if cfg_nt and _node_type_slug(cfg_nt) == nt_slug:
+        return True
+    if pm.process_type == "HANDOFF_ROUTING":
+        if pm.process_id == f"proc_handoff_{nt_slug}":
+            return True
+        if nt_slug in ("lead", "territory") and pm.process_id == "proc_sales_lead_routing":
+            return True
+        if nt_slug in ("case", "work_event") and pm.process_id == "proc_service_case_routing":
+            return True
+    elif pm.process_type == "STAGE_WORKFLOW":
+        if pm.process_id == f"proc_stage_{nt_slug}":
+            return True
+        if nt_slug == "opportunity" and pm.process_id == "proc_sales_pipeline_stages":
+            return True
+    elif pm.process_type == "APPROVAL_CHAIN":
+        if pm.process_id == f"proc_approval_{nt_slug}":
+            return True
+        if nt_slug == "quote" and pm.process_id == "proc_commercial_approval_chain":
+            return True
+        if nt_slug == "agreement" and pm.process_id == "proc_commercial_agreement_governance":
+            return True
+    return False
+
+
+def _extract_governed_mutation_for_pm(
+    pm: _GuardProcessMapEntry,
+    candidate_payload: Mapping[str, Any],
+    *,
+    strict_unknown_nt: bool,
+    same_family_count: int,
+) -> tuple[str, str] | None:
+    cfg = pm.model_config
+    known = _pm_known_targets(pm)
+
+    if pm.process_type == "HANDOFF_ROUTING":
+        cfg_tf = str(cfg.get("target_field") or "").strip()
+        if not strict_unknown_nt:
+            if cfg_tf:
+                v = _extract_payload_field(candidate_payload, cfg_tf)
+                if v is not None:
+                    return cfg_tf, v
+            for key in _PRIMARY_HANDOFF_PAYLOAD_KEYS:
+                v = _extract_payload_field(candidate_payload, key)
+                if v is not None:
+                    return key, v
+            for key in _SECONDARY_HANDOFF_PAYLOAD_KEYS:
+                v = _extract_payload_field(candidate_payload, key)
+                if v is not None:
+                    return key, v
+            return None
+
+        if cfg_tf:
+            v = _extract_payload_field(candidate_payload, cfg_tf)
+            if v is not None and (not known or v in known or same_family_count == 1):
+                return cfg_tf, v
+        for key in _PRIMARY_HANDOFF_PAYLOAD_KEYS:
+            v = _extract_payload_field(candidate_payload, key)
+            if v is not None and (v in known or (same_family_count == 1 and not cfg_tf)):
+                return key, v
+        return None
+
+    if pm.process_type == "STAGE_WORKFLOW":
+        cfg_sf = str(cfg.get("stage_field") or "").strip()
+        if not strict_unknown_nt:
+            if cfg_sf:
+                v = _extract_payload_field(candidate_payload, cfg_sf)
+                if v is not None:
+                    return cfg_sf, v
+            for key in _UNAMBIGUOUS_STAGE_PAYLOAD_KEYS:
+                v = _extract_payload_field(candidate_payload, key)
+                if v is not None:
+                    return key, v
+            for key in ("status", "state"):
+                v = _extract_payload_field(candidate_payload, key)
+                if v is not None and (
+                    not cfg_sf or cfg_sf in ("status", "state") or not known or v in known
+                ):
+                    return key, v
+            return None
+
+        if cfg_sf and cfg_sf not in ("status", "state"):
+            v = _extract_payload_field(candidate_payload, cfg_sf)
+            if v is not None and (not known or v in known or same_family_count == 1):
+                return cfg_sf, v
+        for key in _STAGE_PAYLOAD_KEYS:
+            v = _extract_payload_field(candidate_payload, key)
+            if v is not None and (
+                v in known
+                or (
+                    key in _UNAMBIGUOUS_STAGE_PAYLOAD_KEYS and same_family_count == 1 and not cfg_sf
+                )
+            ):
+                return key, v
+        return None
+
+    if pm.process_type == "APPROVAL_CHAIN":
+        cfg_af = str(cfg.get("target_field") or cfg.get("approver_field") or "").strip()
+        if not strict_unknown_nt:
+            if cfg_af:
+                v = _extract_payload_field(candidate_payload, cfg_af)
+                if v is not None:
+                    return cfg_af, v
+            for key in _UNAMBIGUOUS_APPROVAL_PAYLOAD_KEYS:
+                v = _extract_payload_field(candidate_payload, key)
+                if v is not None:
+                    return key, v
+            rev_v = _extract_payload_field(candidate_payload, "reviewer_id")
+            if rev_v is not None:
+                return "reviewer_id", rev_v
+            return None
+
+        if cfg_af:
+            v = _extract_payload_field(candidate_payload, cfg_af)
+            if v is not None and (not known or v in known or same_family_count == 1):
+                return cfg_af, v
+        for key in _UNAMBIGUOUS_APPROVAL_PAYLOAD_KEYS:
+            v = _extract_payload_field(candidate_payload, key)
+            if v is not None and (v in known or (same_family_count == 1 and not cfg_af)):
+                return key, v
+        rev_v = _extract_payload_field(candidate_payload, "reviewer_id")
+        if rev_v is not None and rev_v in known:
+            return "reviewer_id", rev_v
+    return None
+
+
 def _resolve_governed_handoff_requirement(
     guard_index: TenantEntityGuardIndex,
     candidate_payload: Mapping[str, Any],
+    *,
+    hint_process_id: str | None = None,
+    hint_route_kind: str | None = None,
 ) -> tuple[_GuardProcessMapEntry | None, str | None, str | None]:
-    """Check whether `candidate_payload` sets a handoff target governed by an active process map."""
-    active_handoff_maps = [
+    """Check whether `candidate_payload` mutates a handoff, stage, or approval target."""
+    active_maps = [
         pm
         for pm in guard_index.process_maps
-        if pm.process_type == "HANDOFF_ROUTING"
+        if pm.process_type in ("HANDOFF_ROUTING", "STAGE_WORKFLOW", "APPROVAL_CHAIN")
         and (
             pm.status == "CUSTOMER_APPROVED" or (guard_index.include_draft and pm.status == "DRAFT")
         )
     ]
-    if not active_handoff_maps:
+    if not active_maps:
         return None, None, None
 
-    candidate_keys: list[str] = list(_ALL_HANDOFF_PAYLOAD_KEYS)
-    for pm in active_handoff_maps:
-        cfg_tf = str(pm.model_config.get("target_field") or "").strip()
-        if cfg_tf and cfg_tf not in candidate_keys:
-            candidate_keys.append(cfg_tf)
+    family_counts: dict[str, int] = defaultdict(int)
+    for pm in active_maps:
+        family_counts[pm.process_type] += 1
 
-    present_handoff_fields: dict[str, str] = {}
-    for key in candidate_keys:
-        val = _extract_payload_field(candidate_payload, key)
-        if val is not None:
-            present_handoff_fields[key] = val
+    clean_pid = hint_process_id.strip() if (hint_process_id and hint_process_id.strip()) else None
+    clean_rk = (
+        hint_route_kind.strip().lower() if (hint_route_kind and hint_route_kind.strip()) else None
+    )
+    preferred_type = {
+        "handoff": "HANDOFF_ROUTING",
+        "handoff_routing": "HANDOFF_ROUTING",
+        "stage": "STAGE_WORKFLOW",
+        "stage_workflow": "STAGE_WORKFLOW",
+        "approval": "APPROVAL_CHAIN",
+        "approval_chain": "APPROVAL_CHAIN",
+        "commercial_approval": "APPROVAL_CHAIN",
+    }.get(clean_rk or "")
 
-    if not present_handoff_fields:
-        return None, None, None
+    def _pm_priority(pm: _GuardProcessMapEntry) -> tuple[int, int, str]:
+        pid_rank = 0 if (clean_pid is not None and pm.process_id == clean_pid) else 1
+        if preferred_type is not None and pm.process_type == preferred_type:
+            fam_rank = 0
+        else:
+            fam_rank = {
+                "HANDOFF_ROUTING": 1,
+                "APPROVAL_CHAIN": 2,
+                "STAGE_WORKFLOW": 3,
+            }.get(pm.process_type, 4)
+        return (pid_rank, fam_rank, pm.process_id)
+
+    ordered_maps = sorted(active_maps, key=_pm_priority)
 
     raw_nt = _extract_payload_field(candidate_payload, "node_type") or _extract_payload_field(
         candidate_payload, "entity_type"
@@ -1542,60 +1899,46 @@ def _resolve_governed_handoff_requirement(
         if raw_nid and ":" in raw_nid:
             raw_nt = raw_nid.split(":", 1)[0].strip() or None
 
-    matched_pm: _GuardProcessMapEntry | None = None
     if raw_nt is not None:
         nt_slug = _node_type_slug(raw_nt)
-        expected_pids: set[str] = {f"proc_handoff_{nt_slug}"}
-        if nt_slug in ("lead", "territory"):
-            expected_pids.add("proc_sales_lead_routing")
-        elif nt_slug in ("case", "work_event"):
-            expected_pids.add("proc_service_case_routing")
-
-        for pm in active_handoff_maps:
-            cfg_nt = str(pm.model_config.get("node_type") or "").strip()
-            if pm.process_id in expected_pids or (cfg_nt and _node_type_slug(cfg_nt) == nt_slug):
-                matched_pm = pm
-                break
-    else:
-        # Fallback when node_type omitted: match configured target_field or known primary targets
-        has_primary = any(k in present_handoff_fields for k in _PRIMARY_HANDOFF_PAYLOAD_KEYS)
-        for pm in active_handoff_maps:
-            pm_tf = str(pm.model_config.get("target_field") or "").strip()
-            known_targets = {
-                str(t).strip()
-                for t in (pm.model_config.get("targets") or pm.model_config.get("agents") or ())
-                if str(t).strip()
-            }
-            if pm_tf and pm_tf in present_handoff_fields:
-                if not known_targets or present_handoff_fields[pm_tf] in known_targets:
-                    matched_pm = pm
-                    break
-            elif has_primary and any(v in known_targets for v in present_handoff_fields.values()):
-                matched_pm = pm
-                break
-        if matched_pm is None and len(active_handoff_maps) == 1:
-            only_pm = active_handoff_maps[0]
-            only_tf = str(only_pm.model_config.get("target_field") or "").strip()
-            if only_tf:
-                if only_tf in present_handoff_fields:
-                    matched_pm = only_pm
-            elif has_primary:
-                matched_pm = only_pm
-
-    if matched_pm is None:
+        for pm in ordered_maps:
+            if not _pm_matches_entity_slug(pm, nt_slug):
+                continue
+            hit = _extract_governed_mutation_for_pm(
+                pm,
+                candidate_payload,
+                strict_unknown_nt=False,
+                same_family_count=family_counts[pm.process_type],
+            )
+            if hit is not None:
+                return pm, hit[0], hit[1]
         return None, None, None
 
-    cfg_target_field = str(matched_pm.model_config.get("target_field") or "").strip()
-    if cfg_target_field and cfg_target_field in present_handoff_fields:
-        return matched_pm, cfg_target_field, present_handoff_fields[cfg_target_field]
+    for pm in ordered_maps:
+        hit = _extract_governed_mutation_for_pm(
+            pm,
+            candidate_payload,
+            strict_unknown_nt=True,
+            same_family_count=family_counts[pm.process_type],
+        )
+        if hit is not None:
+            return pm, hit[0], hit[1]
+    return None, None, None
 
-    for key in _PRIMARY_HANDOFF_PAYLOAD_KEYS:
-        if key in present_handoff_fields:
-            return matched_pm, key, present_handoff_fields[key]
-    for key in _SECONDARY_HANDOFF_PAYLOAD_KEYS:
-        if key in present_handoff_fields:
-            return matched_pm, key, present_handoff_fields[key]
-    return matched_pm, None, None
+
+def _output_positively_names_target(cleaned_output: str, target: str) -> bool:
+    clean_tgt = target.strip()
+    if not clean_tgt or not cleaned_output:
+        return False
+    for match in re.finditer(
+        rf"(?<![A-Za-z0-9_]){re.escape(clean_tgt)}(?![A-Za-z0-9_])",
+        cleaned_output,
+        flags=re.IGNORECASE,
+    ):
+        prefix = cleaned_output[max(0, match.start() - 40) : match.start()]
+        if _NEGATED_TARGET_PREFIX_RE.search(prefix) is None:
+            return True
+    return False
 
 
 def _extract_proposed_target_for_claims(
@@ -1608,11 +1951,12 @@ def _extract_proposed_target_for_claims(
         return governed_handoff_target
     pm = next((p for p in guard_index.process_maps if p.process_id == claims.process_id), None)
     if pm is not None:
-        cfg_tf = str(pm.model_config.get("target_field") or "").strip()
-        if cfg_tf:
-            tf_val = _extract_payload_field(candidate_payload, cfg_tf)
-            if tf_val is not None:
-                return tf_val
+        for cfg_key in ("target_field", "stage_field", "approver_field"):
+            cfg_tf = str(pm.model_config.get(cfg_key) or "").strip()
+            if cfg_tf:
+                tf_val = _extract_payload_field(candidate_payload, cfg_tf)
+                if tf_val is not None:
+                    return tf_val
         if pm.process_type == "STAGE_WORKFLOW":
             for sk in _STAGE_PAYLOAD_KEYS:
                 sval = _extract_payload_field(candidate_payload, sk)
@@ -1663,6 +2007,16 @@ def evaluate_hard_gateway(
         v.severity.upper() == "BLOCK" for v in savepoint_violations
     )
     verdict_fallback = deterministic_verdict_summary.strip() or _DEFAULT_VERDICT_FALLBACK
+
+    if guard_index.index_overflowed:
+        return GatewayEvaluationResult(
+            action="FORCED_PRIVACY_REFUSAL",
+            reason_code="GUARD_INDEX_CAPACITY_EXCEEDED",
+            cleaned_output=cleaned_output,
+            final_output=_SAFE_PRIVACY_REFUSAL_TEXT,
+            retry_feedback=None,
+            matched_entities=(),
+        )
 
     # Stage 1a: Empty output after stripping unclosed/truncated CoT tags fails closed
     if (had_raw_thinking and not cleaned_output.strip()) or has_thinking_leak(cleaned_output):
@@ -1797,10 +2151,12 @@ def evaluate_hard_gateway(
             matched_entities=(),
         )
 
-    # Stage 4: Governed handoff & cryptographic `route_token` verification
+    # Stage 4: Governed handoff, stage & approval cryptographic `route_token` verification
     governed_pm, governed_field, governed_target = _resolve_governed_handoff_requirement(
         guard_index,
         candidate_payload,
+        hint_process_id=process_id,
+        hint_route_kind=route_kind,
     )
     needs_route_token = (
         bool(require_route_token)
@@ -1853,14 +2209,35 @@ def evaluate_hard_gateway(
                     "under the current policy fingerprint to obtain a fresh route_token."
                 )
             else:
+                active_claim_pm = next(
+                    (
+                        p
+                        for p in guard_index.process_maps
+                        if p.process_id == claims.process_id
+                        and (
+                            p.status == "CUSTOMER_APPROVED"
+                            or (guard_index.include_draft and p.status == "DRAFT")
+                        )
+                    ),
+                    None,
+                )
                 proposed_target = _extract_proposed_target_for_claims(
                     guard_index,
                     claims,
                     candidate_payload,
-                    governed_target,
+                    governed_target
+                    if (governed_pm is None or governed_pm.process_id == claims.process_id)
+                    else None,
                 )
                 payload_subjects = _extract_payload_subject_candidates(candidate_payload)
-                if expected_pid is not None and claims.process_id != expected_pid:
+                if active_claim_pm is None:
+                    token_fail_code = "INVALID_ROUTE_TOKEN"
+                    token_fail_hint = (
+                        f"Route token process_id {claims.process_id!r} is not currently active "
+                        "for this tenant."
+                    )
+                    token_matched = (f"process:{claims.process_id}",)
+                elif expected_pid is not None and claims.process_id != expected_pid:
                     token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
                     token_fail_hint = (
                         f"Route token process_id {claims.process_id!r} does not match "
@@ -1874,10 +2251,14 @@ def evaluate_hard_gateway(
                         f"requested route_kind {expected_rk!r}."
                     )
                 elif (
-                    expected_sub is not None
-                    and claims.subject_ref
-                    and claims.subject_ref != expected_sub
-                ):
+                    expected_sub is not None or bool(payload_subjects)
+                ) and not claims.subject_ref:
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        "Wildcard route_token with empty subject_ref cannot authorize a "
+                        "record-scoped handoff, stage, or approval mutation."
+                    )
+                elif expected_sub is not None and claims.subject_ref != expected_sub:
                     token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
                     token_fail_hint = (
                         f"Route token subject_ref {claims.subject_ref!r} does not match "
@@ -1900,6 +2281,14 @@ def evaluate_hard_gateway(
                         f"`/route` recommended_target {claims.recommended_target!r}."
                     )
                     token_matched = (f"target:{proposed_target}",)
+                elif proposed_target is None and not _output_positively_names_target(
+                    cleaned_output, claims.recommended_target
+                ):
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        f"Governed action failed to bind verified `/route` recommended_target "
+                        f"{claims.recommended_target!r} in payload or response."
+                    )
 
         if token_fail_code is not None:
             fallback_out = verdict_fallback if is_savepoint_blocked else _SAFE_HUMAN_ESCALATION_TEXT
@@ -2152,10 +2541,10 @@ def compute_tenant_policy_fingerprint(
     access_scopes: Sequence[str] = ("org:default",),
     include_draft: bool = False,
 ) -> str:
-    """Compute canonical SHA-256 fingerprint over active tenant rules in `mined_rules`."""
+    """Compute canonical SHA-256 fingerprint over active tenant `mined_rules` & `process_maps`."""
     tid = validate_tenant_slug(tenant_id)
-    scopes = validate_access_scopes(access_scopes)
-    with tenant_transaction(pool, tid, read_only=True, access_scopes=scopes) as (_, cur):
+    effective_scopes = tuple(sorted({"org:default", *validate_access_scopes(access_scopes)}))
+    with tenant_transaction(pool, tid, read_only=True, access_scopes=effective_scopes) as (_, cur):
         cur.execute(
             """
             SELECT rule_id, rule_kind, rule_tag, severity, ast_predicate
@@ -2166,8 +2555,28 @@ def compute_tenant_policy_fingerprint(
             """,
             (tid, include_draft),
         )
-        rows = [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4]) for r in cur.fetchall()]
-    return compute_policy_fingerprint(rows)
+        rule_rows = [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4]) for r in cur.fetchall()]
+        cur.execute(
+            """
+            SELECT process_id, process_type, stages, transitions, model_config
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s
+               AND (status = 'CUSTOMER_APPROVED' OR (%s::BOOLEAN AND status = 'DRAFT'))
+             ORDER BY process_id ASC;
+            """,
+            (tid, include_draft),
+        )
+        proc_rows = [
+            (
+                str(r[0]),
+                str(r[1]),
+                list(r[2] or []),
+                list(r[3] or []),
+                dict(r[4] or {}),
+            )
+            for r in cur.fetchall()
+        ]
+    return compute_policy_fingerprint(rule_rows, proc_rows)
 
 
 __all__ = [

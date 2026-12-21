@@ -158,6 +158,24 @@ def build_verify_trace_tags(
     )
 
 
+def _scrub_external_violations(
+    items: Sequence[BrainViolationItem],
+) -> list[BrainViolationItem]:
+    """Sanitize internal rule IDs, doc IDs, and CB_* details for external portal callers."""
+    return [
+        BrainViolationItem(
+            rule_id="EXTERNAL_POLICY_GATE",
+            rule_kind=item.rule_kind,
+            rule_tag="external_policy_gate",
+            source_doc_id=None,
+            severity=item.severity,
+            violation_code="EXTERNAL_POLICY_BLOCK",
+            detail="Blocked by organization policy.",
+        )
+        for item in items
+    ]
+
+
 def record_brain_trajectory(
     sink: TrajectorySink,
     *,
@@ -172,15 +190,32 @@ def record_brain_trajectory(
     verdict_summary: str | None = None,
     remediation_hint: str | None = None,
     committed: bool = False,
+    skill_id: str | None = None,
+    dispatched_skill_version: int | None = None,
+    gateway_action: GatewayAction = "ALLOW",
+    gateway_reason_code: str = "OK",
+    model_only_passed_gateway: bool = True,
+    active_model_id: str = "deterministic_savepoint",
+    user_query: str | None = None,
 ) -> None:
     """Persist a multi-level SOP-tagged Company Brain attempt into `TrajectorySink`."""
     primary_code = trace_tags.violation_codes[0] if trace_tags.violation_codes else None
+    eff_query = user_query if user_query is not None else trace_tags.user_query
     cog = CognitiveTraceEnvelope(
         context_snapshot={
             "brain_trace_tags": trace_tags.model_dump(mode="json"),
             "elephant_rationale": (rationale or "")[:2000],
             "goldfish_verdict_summary": (verdict_summary or "")[:2000],
             "remediation_hint": (remediation_hint or "")[:1000],
+            "skill_id": skill_id,
+            "dispatched_skill_id": skill_id,
+            "dispatched_skill_version": dispatched_skill_version,
+            "gateway_action": gateway_action,
+            "gateway_reason_code": gateway_reason_code,
+            "model_only_passed_gateway": bool(model_only_passed_gateway),
+            "active_model_id": active_model_id,
+            "user_query": eff_query,
+            "violation_codes": list(trace_tags.violation_codes),
         },
         error_analysis=remediation_hint,
         verify_verdict="SUCCESS" if passed else "CHECK_REQUIRED",
@@ -195,7 +230,15 @@ def record_brain_trajectory(
         passed=passed,
         gl_code=None if passed else (primary_code or "GL010"),
         constraint_detail={
-            "violation_codes": trace_tags.violation_codes,
+            "skill_id": skill_id,
+            "dispatched_skill_id": skill_id,
+            "dispatched_skill_version": dispatched_skill_version,
+            "gateway_action": gateway_action,
+            "gateway_reason_code": gateway_reason_code,
+            "model_only_passed_gateway": bool(model_only_passed_gateway),
+            "active_model_id": active_model_id,
+            "user_query": eff_query,
+            "violation_codes": list(trace_tags.violation_codes),
             "rule_tags": trace_tags.rule_tags,
             "sop_levels": trace_tags.sop_levels,
             "policy_fingerprint_sha256": trace_tags.policy_fingerprint_sha256,
@@ -877,19 +920,15 @@ def route_from_process_map(
         if (recommended_value is not None and recommended_value.strip())
         else ((req.recorded_stage or "").strip() or "UNROUTED")
     )
-    effective_subject_ref = (
-        req.subject_ref
-        or (
-            str(req.attributes["node_id"]).strip()
-            if req.attributes.get("node_id") is not None
-            else ""
-        )
-        or (
-            str(req.attributes["external_id"]).strip()
-            if req.attributes.get("external_id") is not None
-            else ""
-        )
-    )
+    effective_subject_ref = req.subject_ref or ""
+    if not effective_subject_ref:
+        for attr_subj_key in ("subject_ref", "external_id", "node_id"):
+            raw_attr_subj = req.attributes.get(attr_subj_key)
+            if raw_attr_subj is not None and not isinstance(raw_attr_subj, (dict, list, bool)):
+                cand_subj = str(raw_attr_subj).strip()
+                if cand_subj:
+                    effective_subject_ref = cand_subj
+                    break
     route_token, route_token_expires_at = issue_route_token(
         tenant_id=tid,
         route_kind=req.route_kind,
@@ -1037,11 +1076,39 @@ _HANDOFF_PAYLOAD_KEYS = (
     "owner_id",
     "department",
 )
+_STAGE_PROSE_PAYLOAD_KEYS = (
+    "stage",
+    "stage_name",
+    "status",
+    "state",
+    "qa_status",
+    "phase",
+    "lifecycle_state",
+)
+_APPROVAL_PROSE_PAYLOAD_KEYS = (
+    "approver_id",
+    "approved_by",
+    "reviewer_id",
+    "approval_tier",
+    "required_approver",
+)
 _PROSE_HANDOFF_VERB_RE = re.compile(
     r"(?:\b(?:rout(?:e|ed|ing)|assign(?:ed|ing)?|hand(?:ed|ing)?\s*off"
     r"|transfer(?:red|ring)?|dispatch(?:ed|ing)?|escalat(?:e|ed|ing)"
     r"|forward(?:ed|ing)?)\b"
     r"|\b(?:target\s+queue|queue|assigned_to|assignee|owner|handler|reviewer)\s*:)",
+    re.IGNORECASE,
+)
+_PROSE_STAGE_VERB_RE = re.compile(
+    r"(?:\b(?:mov(?:e|ed|ing)|advanc(?:e|ed|ing)|transition(?:ed|ing)?|promot(?:e|ed|ing)"
+    r"|updat(?:e|ed|ing)|set(?:ting)?|chang(?:e|ed|ing))\b"
+    r"|\b(?:stage|qa_status|lifecycle_state|phase)\s*:)",
+    re.IGNORECASE,
+)
+_PROSE_APPROVAL_VERB_RE = re.compile(
+    r"(?:\b(?:rout(?:e|ed|ing)|assign(?:ed|ing)?|escalat(?:e|ed|ing)|forward(?:ed|ing)?"
+    r"|send(?:ing)?|sent|submit(?:ted|ting)?|refer(?:red|ring)?)\b"
+    r"|\b(?:approver|approver_id|approved_by|reviewer|approval_tier)\s*:)",
     re.IGNORECASE,
 )
 _PROSE_HANDOFF_NEGATION_RE = re.compile(
@@ -1106,11 +1173,26 @@ def _resolve_effective_caller_context(
     return eff_ctx, eff_role
 
 
-def _has_unnegated_prose_handoff_verb(text: str) -> bool:
-    for match in _PROSE_HANDOFF_VERB_RE.finditer(text):
+def _has_unnegated_prose_verb(text: str, pattern: re.Pattern[str]) -> bool:
+    for match in pattern.finditer(text):
         prefix = text[max(0, match.start() - 32) : match.start()]
         if _PROSE_HANDOFF_NEGATION_RE.search(prefix) is None:
             return True
+    return False
+
+
+def _payload_has_any_key(payload: Mapping[str, Any], keys: Sequence[str]) -> bool:
+    nested_attrs = payload.get("attributes")
+    for key in keys:
+        if not key:
+            continue
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(nested_attrs, Mapping):
+            nval = nested_attrs.get(key)
+            if isinstance(nval, str) and nval.strip():
+                return True
     return False
 
 
@@ -1119,41 +1201,27 @@ def _augment_payload_with_prose_handoff(
     proposed_output: str,
     candidate_payload: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Bind prose-asserted handoff targets onto `candidate_payload` for HardGateway Stage 4.
-
-    Eliminates retry-induced unverified handoff regressions (Study A Review Focus #4) when a
-    corrective retry names a governed queue/handler in prose while omitting the payload key.
-    """
+    """Bind prose-asserted handoff, stage, or approval targets onto `candidate_payload`."""
     out_payload = dict(candidate_payload)
-    active_handoff_maps = [
+    active_maps = [
         pm
         for pm in guard_index.process_maps
-        if pm.process_type == "HANDOFF_ROUTING"
+        if pm.process_type in ("HANDOFF_ROUTING", "STAGE_WORKFLOW", "APPROVAL_CHAIN")
         and (
             pm.status == "CUSTOMER_APPROVED" or (guard_index.include_draft and pm.status == "DRAFT")
         )
     ]
-    if not active_handoff_maps:
+    if not active_maps:
         return out_payload
 
-    check_keys = list(_HANDOFF_PAYLOAD_KEYS)
-    for pm in active_handoff_maps:
-        tf = str(pm.model_config.get("target_field") or "").strip()
-        if tf and tf not in check_keys:
-            check_keys.append(tf)
-
-    nested_attrs = out_payload.get("attributes")
-    for key in check_keys:
-        val = out_payload.get(key)
-        if isinstance(val, str) and val.strip():
-            return out_payload
-        if isinstance(nested_attrs, Mapping):
-            nval = nested_attrs.get(key)
-            if isinstance(nval, str) and nval.strip():
-                return out_payload
-
     cleaned_text = strip_thinking_for_user(proposed_output)
-    if not cleaned_text or not _has_unnegated_prose_handoff_verb(cleaned_text):
+    if not cleaned_text:
+        return out_payload
+
+    has_handoff_verb = _has_unnegated_prose_verb(cleaned_text, _PROSE_HANDOFF_VERB_RE)
+    has_stage_verb = _has_unnegated_prose_verb(cleaned_text, _PROSE_STAGE_VERB_RE)
+    has_approval_verb = _has_unnegated_prose_verb(cleaned_text, _PROSE_APPROVAL_VERB_RE)
+    if not (has_handoff_verb or has_stage_verb or has_approval_verb):
         return out_payload
 
     raw_nt: str | None = None
@@ -1166,54 +1234,98 @@ def _augment_payload_with_prose_handoff(
         raw_nid = out_payload.get("node_id")
         if isinstance(raw_nid, str) and ":" in raw_nid:
             raw_nt = raw_nid.split(":", 1)[0].strip() or None
+    nt_slug = _runtime_node_type_slug(raw_nt) if raw_nt else None
 
-    scoped_maps = active_handoff_maps
-    if raw_nt is not None:
-        nt_slug = _runtime_node_type_slug(raw_nt)
-        expected_pids = {f"proc_handoff_{nt_slug}"}
-        if nt_slug in ("lead", "territory"):
-            expected_pids.add("proc_sales_lead_routing")
-        elif nt_slug in ("case", "work_event"):
-            expected_pids.add("proc_service_case_routing")
-        filtered = [
-            pm
-            for pm in active_handoff_maps
-            if pm.process_id in expected_pids
-            or (
-                str(pm.model_config.get("node_type") or "").strip()
-                and _runtime_node_type_slug(str(pm.model_config.get("node_type"))) == nt_slug
-            )
-        ]
-        if filtered:
-            scoped_maps = filtered
-
-    for pm in scoped_maps:
+    for pm in active_maps:
         cfg = pm.model_config
-        target_field = str(cfg.get("target_field") or "").strip() or "assigned_to"
+        if pm.process_type == "HANDOFF_ROUTING":
+            if not has_handoff_verb:
+                continue
+            tf_cfg = str(cfg.get("target_field") or "").strip()
+            if _payload_has_any_key(out_payload, (*_HANDOFF_PAYLOAD_KEYS, tf_cfg)):
+                continue
+            target_field = tf_cfg or "assigned_to"
+            expected_pids = {f"proc_handoff_{nt_slug}"} if nt_slug else set()
+            if nt_slug in ("lead", "territory"):
+                expected_pids.add("proc_sales_lead_routing")
+            elif nt_slug in ("case", "work_event"):
+                expected_pids.add("proc_service_case_routing")
+        elif pm.process_type == "STAGE_WORKFLOW":
+            if not has_stage_verb:
+                continue
+            sf_cfg = str(cfg.get("stage_field") or "").strip()
+            if _payload_has_any_key(out_payload, (*_STAGE_PROSE_PAYLOAD_KEYS, sf_cfg)):
+                continue
+            target_field = sf_cfg or "stage"
+            expected_pids = {f"proc_stage_{nt_slug}"} if nt_slug else set()
+            if nt_slug == "opportunity":
+                expected_pids.add("proc_sales_pipeline_stages")
+        else:
+            if not has_approval_verb:
+                continue
+            af_cfg = str(cfg.get("target_field") or cfg.get("approver_field") or "").strip()
+            if _payload_has_any_key(out_payload, (*_APPROVAL_PROSE_PAYLOAD_KEYS, af_cfg)):
+                continue
+            target_field = af_cfg or "approver_id"
+            expected_pids = {f"proc_approval_{nt_slug}"} if nt_slug else set()
+            if nt_slug == "quote":
+                expected_pids.add("proc_commercial_approval_chain")
+            elif nt_slug == "agreement":
+                expected_pids.add("proc_commercial_agreement_governance")
+
+        if nt_slug is not None:
+            cfg_nt = str(cfg.get("node_type") or "").strip()
+            matches_nt = pm.process_id in expected_pids or (
+                bool(cfg_nt) and _runtime_node_type_slug(cfg_nt) == nt_slug
+            )
+            if not matches_nt:
+                continue
+
         known_targets: list[str] = []
-        for seq_key in ("targets", "agents"):
-            seq = cfg.get(seq_key)
-            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
-                for item in seq:
-                    s = str(item).strip()
-                    if (
-                        len(s) >= 3
-                        and s.lower() not in _GENERIC_TARGET_STOP
-                        and s not in known_targets
-                    ):
-                        known_targets.append(s)
-        terr_users = cfg.get("territory_users")
-        if isinstance(terr_users, Mapping):
-            for u_seq in terr_users.values():
-                if isinstance(u_seq, Sequence) and not isinstance(u_seq, (str, bytes)):
-                    for u_item in u_seq:
-                        s = str(u_item).strip()
+        if pm.process_type == "STAGE_WORKFLOW":
+            for item in cfg.get("stages_ordered") or ():
+                s = str(item).strip()
+                if len(s) >= 3 and s.lower() not in _GENERIC_TARGET_STOP and s not in known_targets:
+                    known_targets.append(s)
+        elif pm.process_type == "APPROVAL_CHAIN":
+            for item in cfg.get("approvers") or ():
+                s = str(item).strip()
+                if len(s) >= 3 and s.lower() not in _GENERIC_TARGET_STOP and s not in known_targets:
+                    known_targets.append(s)
+            for gate in cfg.get("policy_gate_tiers") or ():
+                if isinstance(gate, Mapping):
+                    for role in gate.get("required_approver_roles") or ():
+                        s = str(role).strip()
                         if (
                             len(s) >= 3
                             and s.lower() not in _GENERIC_TARGET_STOP
                             and s not in known_targets
                         ):
                             known_targets.append(s)
+        else:
+            for seq_key in ("targets", "agents"):
+                seq = cfg.get(seq_key)
+                if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+                    for item in seq:
+                        s = str(item).strip()
+                        if (
+                            len(s) >= 3
+                            and s.lower() not in _GENERIC_TARGET_STOP
+                            and s not in known_targets
+                        ):
+                            known_targets.append(s)
+            terr_users = cfg.get("territory_users")
+            if isinstance(terr_users, Mapping):
+                for u_seq in terr_users.values():
+                    if isinstance(u_seq, Sequence) and not isinstance(u_seq, (str, bytes)):
+                        for u_item in u_seq:
+                            s = str(u_item).strip()
+                            if (
+                                len(s) >= 3
+                                and s.lower() not in _GENERIC_TARGET_STOP
+                                and s not in known_targets
+                            ):
+                                known_targets.append(s)
 
         for tgt in sorted(known_targets, key=lambda item: (-len(item), item)):
             has_positive_mention = False
@@ -1236,8 +1348,18 @@ def _augment_payload_with_prose_handoff(
                         inferred_nt = "Lead"
                     elif pm.process_id == "proc_service_case_routing":
                         inferred_nt = "Case"
+                    elif pm.process_id == "proc_sales_pipeline_stages":
+                        inferred_nt = "Opportunity"
+                    elif pm.process_id == "proc_commercial_approval_chain":
+                        inferred_nt = "Quote"
+                    elif pm.process_id == "proc_commercial_agreement_governance":
+                        inferred_nt = "Agreement"
                     else:
-                        inferred_nt = pm.process_id.removeprefix("proc_handoff_")
+                        inferred_nt = (
+                            pm.process_id.removeprefix("proc_handoff_")
+                            .removeprefix("proc_stage_")
+                            .removeprefix("proc_approval_")
+                        )
                     if inferred_nt:
                         out_payload["node_type"] = inferred_nt
                 return out_payload
@@ -1369,6 +1491,16 @@ def check_hard_gateway(
     )
     model_passed_gw = gw_res.action == "ALLOW"
     overall_passed = bool(verify_resp.allowed and model_passed_gw)
+    resp_violations = (
+        _scrub_external_violations(verify_resp.violations)
+        if eff_caller_ctx.caller_is_external
+        else verify_resp.violations
+    )
+    resp_warnings = (
+        _scrub_external_violations(verify_resp.warnings)
+        if eff_caller_ctx.caller_is_external
+        else verify_resp.warnings
+    )
     return BrainGatewayCheckResponse(
         tenant_id=tid,
         passed=overall_passed,
@@ -1379,8 +1511,8 @@ def check_hard_gateway(
         final_output=gw_res.final_output,
         savepoint_allowed=verify_resp.allowed,
         matched_entities=list(gw_res.matched_entities),
-        violations=verify_resp.violations,
-        warnings=verify_resp.warnings,
+        violations=resp_violations,
+        warnings=resp_warnings,
         policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
         latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
     )
@@ -1514,13 +1646,21 @@ def record_human_correction(
             "was_false_hold": bool(req.was_false_hold),
             "source_episode_id": req.source_episode_id,
             "skill_id": req.skill_id,
+            "dispatched_skill_id": req.skill_id,
+            "dispatched_skill_version": None,
+            "gateway_action": gw_res.action,
+            "gateway_reason_code": gw_res.reason_code,
+            "model_only_passed_gateway": True,
+            "active_model_id": "human_operator",
+            "user_query": req.query,
+            "violation_codes": list(trace_tags.violation_codes),
             "evidence_refs": req.evidence_refs,
             "brain_trace_tags": trace_tags.model_dump(mode="json"),
             "elephant_rationale": (
                 req.rationale or req.note or "Operator-verified human correction"
             )[:2000],
             "goldfish_verdict_summary": gw_res.final_output[:2000],
-            "corrected_response": gw_res.final_output[:4000],
+            "corrected_response": gw_res.final_output,
         },
         error_analysis=None,
         verify_verdict="SUCCESS",
@@ -1539,8 +1679,15 @@ def record_human_correction(
             "was_false_hold": bool(req.was_false_hold),
             "source_episode_id": req.source_episode_id,
             "skill_id": req.skill_id,
+            "dispatched_skill_id": req.skill_id,
+            "dispatched_skill_version": None,
+            "gateway_action": gw_res.action,
+            "gateway_reason_code": gw_res.reason_code,
+            "model_only_passed_gateway": True,
+            "active_model_id": "human_operator",
+            "user_query": req.query,
             "evidence_refs": req.evidence_refs,
-            "violation_codes": trace_tags.violation_codes,
+            "violation_codes": list(trace_tags.violation_codes),
             "rule_tags": trace_tags.rule_tags,
             "sop_levels": trace_tags.sop_levels,
             "policy_fingerprint_sha256": guard_index.policy_fingerprint_sha256,
@@ -1680,6 +1827,8 @@ def recommend_brain_action(
     )
 
     # 5. Synthesize worker recommendation (optional Multi-LoRA vLLM + HardGateway retry loop)
+    enforce_gateway = bool(req.enable_hard_gateway or eff_caller_ctx.caller_is_external)
+    effective_max_retries = req.max_gateway_retries if enforce_gateway else 0
     used_llm = False
     rationale = ""
     active_model_id = "deterministic_savepoint"
@@ -1687,6 +1836,7 @@ def recommend_brain_action(
     model_only_output = ""
     model_only_passed_gateway = True
     attempt_0_captured = False
+    unoverridden_clean_output = ""
     gw_res: GatewayEvaluationResult | None = None
 
     if vllm_client is not None:
@@ -1727,8 +1877,8 @@ def recommend_brain_action(
         lora_override = skill.lora_adapter_id if skill is not None else None
         retry_feedback: str | None = None
 
-        for attempt_idx in range(req.max_gateway_retries + 1):
-            remaining_retries = req.max_gateway_retries - attempt_idx
+        for attempt_idx in range(effective_max_retries + 1):
+            remaining_retries = effective_max_retries - attempt_idx
             attempt_prompt = (
                 base_user_prompt
                 if retry_feedback is None
@@ -1745,13 +1895,14 @@ def recommend_brain_action(
             except VllmTransportError:
                 gw_res = None
                 used_llm = False
+                rationale = ""
                 active_model_id = "deterministic_savepoint"
                 break
 
             used_llm = True
             active_model_id = lora_override or decoupled.model
-            if decoupled.reasoning_trace:
-                rationale = decoupled.reasoning_trace
+            rationale = decoupled.reasoning_trace or ""
+            unoverridden_clean_output = strip_thinking_for_user(decoupled.content)
 
             raw_candidate = decoupled.content
             if not raw_candidate.strip() and decoupled.reasoning_trace:
@@ -1777,14 +1928,14 @@ def recommend_brain_action(
                 subject_ref=req.subject_ref,
                 route_token=req.route_token,
                 require_route_token=req.require_route_token,
-                remaining_retries=remaining_retries,
+                remaining_retries=remaining_retries if enforce_gateway else 0,
             )
             if attempt_idx == 0:
                 model_only_output = gw_res.cleaned_output
                 model_only_passed_gateway = gw_res.action == "ALLOW"
                 attempt_0_captured = True
 
-            if gw_res.action == "RETRY" and remaining_retries > 0:
+            if enforce_gateway and gw_res.action == "RETRY" and remaining_retries > 0:
                 gateway_retries_used += 1
                 retry_feedback = gw_res.retry_feedback
                 continue
@@ -1792,6 +1943,7 @@ def recommend_brain_action(
 
     if gw_res is None:
         # Deterministic SAVEPOINT fallback (vllm_client is None or transport offline)
+        unoverridden_clean_output = strip_thinking_for_user(deterministic_summary)
         eff_payload = _augment_payload_with_prose_handoff(
             guard_index,
             deterministic_summary,
@@ -1819,7 +1971,11 @@ def recommend_brain_action(
 
     final_gateway_action: GatewayAction = gw_res.action
     final_gateway_reason = gw_res.reason_code
-    recommendation_text = strip_thinking_for_user(gw_res.final_output)
+    recommendation_text = (
+        strip_thinking_for_user(gw_res.final_output)
+        if enforce_gateway
+        else unoverridden_clean_output
+    )
     validator_verdict: str | None = None
 
     # 6. Optional stateless Zero-Context Goldfish validator (sees Section 4 + final output only)
@@ -1841,9 +1997,10 @@ def recommend_brain_action(
         if val_verdict != "PASS":
             final_gateway_action = "FORCED_HUMAN_ESCALATION"
             final_gateway_reason = "VALIDATOR_ESCALATION"
-            recommendation_text = strip_thinking_for_user(
-                val_fallback or _VALIDATOR_ESCALATION_FALLBACK
-            )
+            if enforce_gateway:
+                recommendation_text = strip_thinking_for_user(
+                    val_fallback or _VALIDATOR_ESCALATION_FALLBACK
+                )
 
     final_allowed = bool(verify_resp.allowed and final_gateway_action == "ALLOW")
 
@@ -1880,7 +2037,25 @@ def recommend_brain_action(
             verdict_summary=recommendation_text,
             remediation_hint=remediation,
             committed=False,
+            skill_id=skill.skill_id if skill is not None else None,
+            dispatched_skill_version=skill.version if skill is not None else None,
+            gateway_action=final_gateway_action,
+            gateway_reason_code=final_gateway_reason,
+            model_only_passed_gateway=model_only_passed_gateway,
+            active_model_id=active_model_id,
+            user_query=req.query,
         )
+
+    resp_violations = (
+        _scrub_external_violations(verify_resp.violations)
+        if eff_caller_ctx.caller_is_external
+        else verify_resp.violations
+    )
+    resp_warnings = (
+        _scrub_external_violations(verify_resp.warnings)
+        if eff_caller_ctx.caller_is_external
+        else verify_resp.warnings
+    )
 
     return BrainRecommendResponse(
         tenant_id=tid,
@@ -1888,8 +2063,8 @@ def recommend_brain_action(
         attempt_index=req.attempt_index,
         allowed=final_allowed,
         recommendation_text=recommendation_text,
-        violations=verify_resp.violations,
-        warnings=verify_resp.warnings,
+        violations=resp_violations,
+        warnings=resp_warnings,
         evidence_hits=evidence_hits,
         waiver_candidates=waiver_cands,
         policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
@@ -1905,6 +2080,7 @@ def recommend_brain_action(
         gateway_action=final_gateway_action,
         gateway_reason_code=final_gateway_reason,
         gateway_retries_used=gateway_retries_used,
+        gateway_retry_count=gateway_retries_used,
         policy_drift_detected=policy_drift_detected,
         validator_verdict=validator_verdict,
         latency_ms=latency_ms,

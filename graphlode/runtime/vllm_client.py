@@ -39,7 +39,12 @@ _EXPLICIT_PIPE_CLOSER_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _REASONING_TAG_RE = re.compile(
-    r"(?P<pipe_close><\s*(?:\|\s*/|/\s*\|)\s*thought\b[^<>]*>?)"
+    r"(?P<channel_close><\s*(?:(?:\|\s*/|/\s*\|)\s*channel\b[^<>]*>?|channel\s*\|\s*>?))"
+    r"|(?P<channel_open><\s*\|\s*channel\s*>\s*thought\b)"
+    r"|(?P<eot_close><\s*/?\s*\|?\s*end_of_thought\b[^<>]*>?)"
+    r"|(?P<sot_slash_close><\s*(?:\|\s*/|/\s*\|?)\s*start_of_thought\b[^<>]*>?)"
+    r"|(?P<sot_open><\s*\|?\s*start_of_thought\b(?:\s*\|\s*>|[^<>]*>|))"
+    r"|(?P<pipe_close><\s*(?:\|\s*/|/\s*\|)\s*thought\b[^<>]*>?)"
     r"|(?P<asym_close><\s*thought\s*\|\s*>?)"
     r"|(?P<slash_close><\s*/\s*(?P<slash_name>thought|think)\b[^<>]*>?)"
     r"|(?P<pipe_open><\s*\|\s*thought\b(?:\s*\|\s*>|[^<>]*>|))"
@@ -557,8 +562,8 @@ def _split_thinking_pass(text: str) -> tuple[str, list[str]]:
     for match in _REASONING_TAG_RE.finditer(text):
         seg = text[cursor : match.start()]
         raw_tag = match.group(0)
-        is_complete_tag = raw_tag.endswith(">")
         kind = match.lastgroup
+        is_complete_tag = (kind == "channel_open") or raw_tag.endswith(">")
 
         close_family: str | None = None
         open_family: str | None = None
@@ -566,8 +571,16 @@ def _split_thinking_pass(text: str) -> tuple[str, list[str]]:
 
         if kind in ("pipe_close", "asym_close"):
             close_family = "pipe_thought"
+        elif kind == "channel_close":
+            close_family = "channel_thought"
+        elif kind in ("eot_close", "sot_slash_close"):
+            close_family = "start_of_thought"
         elif kind == "slash_close":
             close_family = match.group("slash_name").lower()
+        elif kind == "channel_open":
+            open_family = "channel_thought"
+        elif kind == "sot_open":
+            open_family = "start_of_thought"
         elif kind == "pipe_open":
             if (
                 is_complete_tag

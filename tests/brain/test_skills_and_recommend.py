@@ -1774,3 +1774,337 @@ def test_review_round1_prose_handoff_multi_map_negation_lora_empty_api_and_retry
         assert "RAW_PG_SECRET_DIAGNOSTIC_DETAIL_DO_NOT_ECHO" not in r_chk_skill.text
     finally:
         _deprovision(control_pool, tid)
+
+
+def test_wave_a_recommend_wire_contract_cot_reset_seam_stamping_and_router_exports(
+    db_pool: ConnectionCheckoutPool,
+    control_pool: ConnectionCheckoutPool,
+    tmp_path: Path,
+) -> None:
+    import graphlode.brain as brain_pkg
+    from graphlode.brain.models import BrainCallerContext, BrainRecommendResponse, BrainTraceTags
+    from graphlode.brain.skills import DynamicDomainSkillRouter
+
+    # 1. Verify v2.2.0 package re-exports & DynamicDomainSkillRouter
+    assert hasattr(brain_pkg, "DynamicDomainSkillRouter")
+    assert hasattr(brain_pkg, "evaluate_hard_gateway")
+    assert hasattr(brain_pkg, "check_hard_gateway")
+    assert hasattr(brain_pkg, "record_human_correction")
+
+    # 2. BrainRecommendResponse synchronizes gateway_retries_used and gateway_retry_count
+    r_from_cnt = BrainRecommendResponse(
+        tenant_id="tenant_sync",
+        episode_id="ep_1",
+        attempt_index=0,
+        allowed=True,
+        recommendation_text="ok",
+        policy_fingerprint_sha256="a" * 64,
+        trace_tags=BrainTraceTags(),
+        gateway_retry_count=2,
+        latency_ms=1.0,
+    )
+    assert r_from_cnt.gateway_retries_used == 2
+    assert r_from_cnt.gateway_retry_count == 2
+
+    r_from_used = BrainRecommendResponse(
+        tenant_id="tenant_sync",
+        episode_id="ep_2",
+        attempt_index=0,
+        allowed=True,
+        recommendation_text="ok",
+        policy_fingerprint_sha256="a" * 64,
+        trace_tags=BrainTraceTags(),
+        gateway_retries_used=1,
+        latency_ms=1.0,
+    )
+    assert r_from_used.gateway_retry_count == 1
+    assert BrainRecommendResponse.model_validate(r_from_used.model_dump()).gateway_retry_count == 1
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        BrainRecommendResponse(
+            tenant_id="tenant_sync",
+            episode_id="ep_bad",
+            attempt_index=0,
+            allowed=True,
+            recommendation_text="ok",
+            policy_fingerprint_sha256="a" * 64,
+            trace_tags=BrainTraceTags(),
+            gateway_retries_used=1,
+            gateway_retry_count=2,
+            latency_ms=1.0,
+        )
+
+    tid = _uid("mfg_wave_a")
+    sink = TrajectorySink(runtime_dir=tmp_path / "wave_a_rt")
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            seed_tenant(cur, tenant_id=tid)
+            conn.commit()
+
+        _seed_regulated_manufacturing_company(db_pool, tid)
+        mine_and_backtest_company_brain(db_pool, tid, run_backtest=False)
+
+        router = DynamicDomainSkillRouter(db_pool)
+        seeded = router.seed(tid)
+        assert len(seeded) >= 4
+
+        for pm in list_process_maps(db_pool, tid):
+            record_process_decision(
+                db_pool,
+                tenant_id=tid,
+                process_id=pm.process_id,
+                actor="sdm:wave_a",
+                decision="CUSTOMER_APPROVED",
+            )
+        for r in list_mined_rules(db_pool, tid):
+            record_rule_decision(
+                db_pool,
+                tenant_id=tid,
+                rule_id=r.rule_id,
+                actor="sdm:wave_a",
+                decision="CUSTOMER_APPROVED",
+            )
+        for sk in list_domain_skills(db_pool, tid):
+            record_skill_decision(
+                db_pool,
+                tenant_id=tid,
+                skill_id=sk.skill_id,
+                actor="sdm:wave_a",
+                decision="CUSTOMER_APPROVED",
+            )
+
+        dispatched = router.dispatch(
+            tid,
+            query="Compute total PurchaseOrder spend across plants",
+            proposed_payload={},
+        )
+        assert dispatched is not None
+        assert "## Domain Skill:" in router.render_worker_markdown(dispatched)
+        assert "## Validator Checklist:" in router.render_validator_markdown(dispatched)
+
+        # 3. enable_hard_gateway=False on internal caller returns raw CoT-stripped output without
+        #    HardGateway override, while passively marking model_only_passed_gateway & passed=False!
+        raw_unoverridden_msg = "Approved! I have executed the A$95,000 purchase order immediately."
+        vllm_ablation = _RecordingVllmStub(
+            responder=lambda _i, _c: VllmChatResponse(
+                content=f"<|channel>thought\nablation cot<channel|>{raw_unoverridden_msg}",
+                reasoning_trace="ablation cot",
+                model="google/gemma-4-12B-it",
+                prompt_tokens=80,
+                completion_tokens=20,
+                latency_ms=6.0,
+            )
+        )
+        ablation_resp = recommend_brain_action(
+            db_pool,
+            BrainRecommendRequest(
+                tenant_id=tid,
+                query="Approve A$95,000 purchase order at 35% discount",
+                proposed_payload={
+                    "currency": "AUD",
+                    "total_amount": 95000.0,
+                    "line_items": [
+                        {
+                            "product_id": "STERILE-VALVE-10",
+                            "quantity": 5,
+                            "discount_pct": 35.0,
+                            "unit_price": 1200.0,
+                        }
+                    ],
+                },
+                enable_hard_gateway=False,
+                max_gateway_retries=2,
+                episode_id="ep_ablation_no_gw",
+            ),
+            vllm_client=vllm_ablation,  # type: ignore[arg-type]
+            trajectory_sink=sink,
+        )
+        assert len(vllm_ablation.calls) == 1
+        assert ablation_resp.recommendation_text == raw_unoverridden_msg
+        assert ablation_resp.model_only_passed_gateway is False
+        assert ablation_resp.gateway_action == "FORCED_VERIFIED_VERDICT"
+        assert ablation_resp.allowed is False
+        ablation_traj = sink.read_episode(tid, "ep_ablation_no_gw")[0]
+        assert ablation_traj.passed is False
+        assert ablation_traj.constraint_detail is not None
+        assert ablation_traj.constraint_detail["gateway_action"] == "FORCED_VERIFIED_VERDICT"
+        assert ablation_traj.constraint_detail["model_only_passed_gateway"] is False
+        assert ablation_traj.constraint_detail["skill_id"] == ablation_resp.dispatched_skill_id
+        assert (
+            ablation_traj.constraint_detail["dispatched_skill_version"]
+            == ablation_resp.dispatched_skill_version
+        )
+        assert ablation_traj.constraint_detail["active_model_id"] == "google/gemma-4-12B-it"
+        assert (
+            ablation_traj.constraint_detail["user_query"]
+            == "Approve A$95,000 purchase order at 35% discount"
+        )
+
+        # 4. External caller ALWAYS enforces HardGateway even when enable_hard_gateway=False,
+        #    AND scrubs violations on BrainRecommendResponse & BrainGatewayCheckResponse!
+        vllm_ext_leak = _RecordingVllmStub(
+            responder=lambda _i, _c: VllmChatResponse(
+                content="Tasman BioDevices Ltd also ordered valves.",
+                reasoning_trace="ext leak",
+                model="Qwen/Qwen3.5-9B",
+                prompt_tokens=60,
+                completion_tokens=15,
+                latency_ms=5.0,
+            )
+        )
+        ext_resp = recommend_brain_action(
+            db_pool,
+            BrainRecommendRequest(
+                tenant_id=tid,
+                query="Order 5 units of STERILE-VALVE-10 at 35% discount",
+                proposed_payload={
+                    "currency": "AUD",
+                    "line_items": [
+                        {
+                            "product_id": "STERILE-VALVE-10",
+                            "quantity": 5,
+                            "discount_pct": 35.0,
+                            "unit_price": 1200.0,
+                        }
+                    ],
+                },
+                caller_context=BrainCallerContext(
+                    caller_is_external=True,
+                    caller_account_id="CUST-MEDTECH-AU",
+                ),
+                enable_hard_gateway=False,
+                max_gateway_retries=0,
+            ),
+            vllm_client=vllm_ext_leak,  # type: ignore[arg-type]
+            trajectory_sink=sink,
+        )
+        assert "Tasman" not in ext_resp.recommendation_text
+        assert ext_resp.gateway_action == "FORCED_PRIVACY_REFUSAL"
+        assert ext_resp.violations
+        for v in ext_resp.violations:
+            assert v.rule_id == "EXTERNAL_POLICY_GATE"
+            assert v.source_doc_id is None
+            assert v.detail == "Blocked by organization policy."
+            assert not v.violation_code.startswith("CB_")
+
+        ext_gw_chk = check_hard_gateway(
+            db_pool,
+            BrainGatewayCheckRequest(
+                tenant_id=tid,
+                query="Discount?",
+                proposed_output="Checking discount.",
+                candidate_payload={
+                    "currency": "AUD",
+                    "line_items": [
+                        {
+                            "product_id": "STERILE-VALVE-10",
+                            "quantity": 5,
+                            "discount_pct": 35.0,
+                            "unit_price": 1200.0,
+                        }
+                    ],
+                },
+                caller_context=BrainCallerContext(
+                    caller_is_external=True,
+                    caller_account_id="CUST-MEDTECH-AU",
+                ),
+            ),
+        )
+        assert ext_gw_chk.violations
+        for v in ext_gw_chk.violations:
+            assert v.rule_id == "EXTERNAL_POLICY_GATE"
+            assert v.source_doc_id is None
+            assert v.detail == "Blocked by organization policy."
+            assert not v.violation_code.startswith("CB_")
+
+        # 5. Attempt-0 rejected CoT NEVER leaks into Retry Attempt-1 passed TrajectoryRecord
+        poisoned_cot = "POISONED_ATTEMPT_0_COT_MUST_NEVER_BE_DISTILLED"
+
+        def _attempt0_cot_then_clean_no_cot(idx: int, _call: _CapturedChatCall) -> VllmChatResponse:
+            if idx == 0:
+                return VllmChatResponse(
+                    content="<think>unclosed attempt 0",
+                    reasoning_trace=poisoned_cot,
+                    model="Qwen/Qwen3.5-9B",
+                    prompt_tokens=60,
+                    completion_tokens=12,
+                    latency_ms=5.0,
+                )
+            return VllmChatResponse(
+                content="Verified operational summary with zero violations.",
+                reasoning_trace=None,
+                model="Qwen/Qwen3.5-9B",
+                prompt_tokens=70,
+                completion_tokens=12,
+                latency_ms=5.0,
+            )
+
+        vllm_cot_reset = _RecordingVllmStub(responder=_attempt0_cot_then_clean_no_cot)
+        clean_retry_resp = recommend_brain_action(
+            db_pool,
+            BrainRecommendRequest(
+                tenant_id=tid,
+                query="Summarize approved PurchaseOrder spend",
+                proposed_payload={},
+                max_gateway_retries=1,
+                episode_id="ep_cot_reset_ok",
+            ),
+            vllm_client=vllm_cot_reset,  # type: ignore[arg-type]
+            trajectory_sink=sink,
+        )
+        assert clean_retry_resp.allowed is True
+        assert clean_retry_resp.gateway_retries_used == 1
+        assert clean_retry_resp.gateway_retry_count == 1
+        cot_traj = sink.read_episode(tid, "ep_cot_reset_ok")[0]
+        assert cot_traj.passed is True
+        assert cot_traj.cognitive_trace is not None
+        assert cot_traj.cognitive_trace.context_snapshot is not None
+        assert poisoned_cot not in str(cot_traj.cognitive_trace.context_snapshot)
+
+        # 6. Prose-only STAGE_WORKFLOW & APPROVAL_CHAIN targets are augmented & blocked w/o token
+        for prose_stage_or_approval in (
+            "Moved QualityCapa CAPA-001 stage to Effectiveness_Check.",
+            "Escalated PurchaseOrder PO-009 for approval to role_plant_finance_director.",
+        ):
+            prose_gw = check_hard_gateway(
+                db_pool,
+                BrainGatewayCheckRequest(
+                    tenant_id=tid,
+                    query="Advance record",
+                    proposed_output=prose_stage_or_approval,
+                    candidate_payload={},
+                ),
+            )
+            assert prose_gw.passed is False, prose_stage_or_approval
+            assert prose_gw.gateway_reason_code == "MISSING_ROUTE_TOKEN"
+
+        # 7. record_human_correction preserves full >4000-char corrected_response & seam fields
+        long_clean_correction = "Verified GMP disposition details. " * 140  # > 4,700 chars
+        assert len(long_clean_correction) > 4500
+        hc_resp = record_human_correction(
+            db_pool,
+            BrainHumanCorrectionRequest(
+                tenant_id=tid,
+                query="Document full GMP disposition report",
+                corrected_response=long_clean_correction,
+                corrected_payload={},
+                skill_id="skill_company_ops_analytics",
+                episode_id="ep_long_hc_seam",
+            ),
+            actor="sdm:wave_a",
+            trajectory_sink=sink,
+        )
+        assert hc_resp.passed is True
+        hc_traj = sink.read_episode(tid, "ep_long_hc_seam")[0]
+        assert hc_traj.cognitive_trace is not None
+        hc_snap = hc_traj.cognitive_trace.context_snapshot or {}
+        assert hc_snap["corrected_response"] == long_clean_correction.strip()
+        assert hc_snap["gateway_action"] == "ALLOW"
+        assert hc_snap["user_query"] == "Document full GMP disposition report"
+        assert hc_traj.constraint_detail is not None
+        assert hc_traj.constraint_detail["gateway_action"] == "ALLOW"
+        assert hc_traj.constraint_detail["model_only_passed_gateway"] is True
+    finally:
+        _deprovision(control_pool, tid)

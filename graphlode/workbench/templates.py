@@ -845,12 +845,14 @@ _BRAIN_TEMPLATE = _JINJA_ENV.from_string(
             </div>
           </div>
           {% if item.skill.status == 'CUSTOMER_APPROVED' %}
-          <p class="muted">Approved skill versions are immutable (GL010); return to Draft or stage v+1 Draft to change Autonomy Tier or LoRA Adapter.</p>
+          <p class="muted">Approved skill versions are immutable (GL010); stage v+1 Draft to change Autonomy Tier, LoRA Adapter, or SOP sections.</p>
           {% endif %}
           <div class="toolbar">
-            <button type="button" class="btn btn-primary" data-action="brain-skill-decision-btn" data-decision="CUSTOMER_APPROVED">Approve Skill</button>
-            <button type="button" class="btn btn-danger" data-action="brain-skill-decision-btn" data-decision="CUSTOMER_REJECTED">Reject Skill</button>
+            <button type="button" class="btn btn-primary" data-action="brain-skill-decision-btn" data-decision="CUSTOMER_APPROVED"{% if item.skill.status != 'DRAFT' %} disabled{% endif %}>Approve Skill</button>
+            <button type="button" class="btn btn-danger" data-action="brain-skill-decision-btn" data-decision="CUSTOMER_REJECTED"{% if item.skill.status == 'SUPERSEDED' %} disabled{% endif %}>Reject Skill</button>
+            {% if item.skill.status not in ('CUSTOMER_APPROVED', 'SUPERSEDED') %}
             <button type="button" class="btn" data-action="brain-skill-decision-btn" data-decision="DRAFT">Return to Draft</button>
+            {% endif %}
           </div>
         </form>
         {% else %}

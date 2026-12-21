@@ -672,6 +672,10 @@ LANGUAGE plpgsql
 VOLATILE
 SET search_path = pg_catalog, graphlode, graphlode_brain
 AS $$
+DECLARE
+    v_expected_parent_sha CHAR(64);
+    v_latest_prior_sha    CHAR(64);
+    v_genesis_sha         CHAR(64) := pg_catalog.repeat('0', 64)::CHAR(64);
 BEGIN
     IF TG_OP = 'INSERT' THEN
         IF NEW.status IN ('CUSTOMER_APPROVED', 'SUPERSEDED') THEN
@@ -689,12 +693,26 @@ BEGIN
         NEW.approved_by := NULL;
         NEW.approved_at := NULL;
     ELSIF TG_OP = 'UPDATE' THEN
-        IF OLD.status IN ('CUSTOMER_APPROVED', 'SUPERSEDED')
+        IF OLD.status = 'SUPERSEDED' THEN
+            PERFORM graphlode.raise_gl_error(
+                'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                pg_catalog.jsonb_build_object(
+                    'error_code', 'GL010',
+                    'skill_id', OLD.skill_id,
+                    'version', OLD.version,
+                    'reason', 'immutable_superseded_skill_version',
+                    'remediation_hint', 'SUPERSEDED domain_skills versions are permanently immutable; stage version + 1 as DRAFT.'
+                )
+            );
+        END IF;
+
+        IF (OLD.status = 'CUSTOMER_APPROVED' OR OLD.approved_at IS NOT NULL)
            AND (
                NEW.skill_id IS DISTINCT FROM OLD.skill_id
                OR NEW.version IS DISTINCT FROM OLD.version
                OR NEW.parent_sha256 IS DISTINCT FROM OLD.parent_sha256
                OR NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256
+               OR NEW.policy_fingerprint_sha256 IS DISTINCT FROM OLD.policy_fingerprint_sha256
                OR NEW.is_external_safe IS DISTINCT FROM OLD.is_external_safe
                OR NEW.autonomy_tier IS DISTINCT FROM OLD.autonomy_tier
                OR NEW.lora_adapter_id IS DISTINCT FROM OLD.lora_adapter_id
@@ -713,12 +731,27 @@ BEGIN
                     'skill_id', OLD.skill_id,
                     'version', OLD.version,
                     'reason', 'immutable_approved_skill_version',
-                    'remediation_hint', 'Approved or superseded domain_skills versions are immutable; stage version + 1 as DRAFT.'
+                    'remediation_hint', 'Approved domain_skills versions are immutable; stage version + 1 as DRAFT.'
                 )
             );
         END IF;
 
-        IF OLD.status IN ('CUSTOMER_REJECTED', 'SUPERSEDED')
+        IF (OLD.status = 'CUSTOMER_APPROVED' OR OLD.approved_at IS NOT NULL)
+           AND NEW.status = 'DRAFT'
+        THEN
+            PERFORM graphlode.raise_gl_error(
+                'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                pg_catalog.jsonb_build_object(
+                    'error_code', 'GL010',
+                    'skill_id', OLD.skill_id,
+                    'version', OLD.version,
+                    'reason', 'approved_skill_draft_reset_forbidden',
+                    'remediation_hint', 'Approved skill versions cannot be reset to DRAFT in place; stage version + 1 as DRAFT or set CUSTOMER_REJECTED to deactivate.'
+                )
+            );
+        END IF;
+
+        IF OLD.status = 'CUSTOMER_REJECTED'
            AND NEW.status = 'CUSTOMER_APPROVED'
         THEN
             PERFORM graphlode.raise_gl_error(
@@ -734,7 +767,7 @@ BEGIN
         END IF;
 
         IF NEW.status = 'SUPERSEDED'
-           AND OLD.status NOT IN ('CUSTOMER_APPROVED', 'SUPERSEDED')
+           AND OLD.status <> 'CUSTOMER_APPROVED'
         THEN
             PERFORM graphlode.raise_gl_error(
                 'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
@@ -748,10 +781,7 @@ BEGIN
             );
         END IF;
 
-        IF OLD.status = 'CUSTOMER_APPROVED' AND NEW.status IN ('CUSTOMER_APPROVED', 'SUPERSEDED') THEN
-            NEW.approved_by := OLD.approved_by;
-            NEW.approved_at := OLD.approved_at;
-        ELSIF OLD.status = 'SUPERSEDED' AND NEW.status = 'SUPERSEDED' THEN
+        IF OLD.status = 'CUSTOMER_APPROVED' OR OLD.approved_at IS NOT NULL THEN
             NEW.approved_by := OLD.approved_by;
             NEW.approved_at := OLD.approved_at;
         ELSIF NEW.status = 'CUSTOMER_APPROVED' THEN
@@ -772,6 +802,82 @@ BEGIN
         ELSE
             NEW.approved_by := NULL;
             NEW.approved_at := NULL;
+        END IF;
+    END IF;
+
+    -- DB-verified parent_sha256 lineage check on INSERT and DRAFT updates (GL010)
+    IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND NEW.status = 'DRAFT') THEN
+        SELECT ds.content_sha256
+          INTO v_expected_parent_sha
+          FROM graphlode_brain.domain_skills ds
+         WHERE ds.tenant_id = NEW.tenant_id
+           AND ds.skill_id = NEW.skill_id
+           AND ds.status = 'CUSTOMER_APPROVED'
+           AND ds.version <> NEW.version
+         ORDER BY ds.version DESC
+         LIMIT 1;
+
+        IF v_expected_parent_sha IS NOT NULL THEN
+            IF NEW.parent_sha256 <> v_expected_parent_sha THEN
+                PERFORM graphlode.raise_gl_error(
+                    'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                    pg_catalog.jsonb_build_object(
+                        'error_code', 'GL010',
+                        'skill_id', NEW.skill_id,
+                        'version', NEW.version,
+                        'expected_parent_sha256', v_expected_parent_sha,
+                        'actual_parent_sha256', NEW.parent_sha256,
+                        'reason', 'invalid_parent_sha256',
+                        'remediation_hint', 'Draft parent_sha256 must equal the active CUSTOMER_APPROVED version content_sha256.'
+                    )
+                );
+            END IF;
+        ELSE
+            SELECT ds.content_sha256
+              INTO v_latest_prior_sha
+              FROM graphlode_brain.domain_skills ds
+             WHERE ds.tenant_id = NEW.tenant_id
+               AND ds.skill_id = NEW.skill_id
+               AND ds.version < NEW.version
+             ORDER BY ds.version DESC
+             LIMIT 1;
+
+            IF v_latest_prior_sha IS NULL THEN
+                IF NEW.parent_sha256 <> v_genesis_sha THEN
+                    PERFORM graphlode.raise_gl_error(
+                        'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                        pg_catalog.jsonb_build_object(
+                            'error_code', 'GL010',
+                            'skill_id', NEW.skill_id,
+                            'version', NEW.version,
+                            'expected_parent_sha256', v_genesis_sha,
+                            'actual_parent_sha256', NEW.parent_sha256,
+                            'reason', 'invalid_parent_sha256',
+                            'remediation_hint', 'Initial skill version without prior history must use 64-zero genesis parent_sha256.'
+                        )
+                    );
+                END IF;
+            ELSIF NOT EXISTS (
+                SELECT 1
+                  FROM graphlode_brain.domain_skills ds
+                 WHERE ds.tenant_id = NEW.tenant_id
+                   AND ds.skill_id = NEW.skill_id
+                   AND ds.version < NEW.version
+                   AND ds.content_sha256 = NEW.parent_sha256
+            ) THEN
+                PERFORM graphlode.raise_gl_error(
+                    'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                    pg_catalog.jsonb_build_object(
+                        'error_code', 'GL010',
+                        'skill_id', NEW.skill_id,
+                        'version', NEW.version,
+                        'expected_parent_sha256', v_latest_prior_sha,
+                        'actual_parent_sha256', NEW.parent_sha256,
+                        'reason', 'invalid_parent_sha256',
+                        'remediation_hint', 'Draft parent_sha256 must match a prior skill version content_sha256.'
+                    )
+                );
+            END IF;
         END IF;
     END IF;
 

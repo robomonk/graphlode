@@ -1165,8 +1165,131 @@ def dispatch_domain_skill(
     return best_skill
 
 
+class DynamicDomainSkillRouter:
+    """Thin façade delegating open-domain whole-company skill seeding, dispatch & rendering."""
+
+    def __init__(self, pool: ConnectionCheckoutPool | None = None) -> None:
+        self._pool = pool
+
+    def _resolve_pool(self, pool: ConnectionCheckoutPool | None) -> ConnectionCheckoutPool:
+        eff = pool if pool is not None else self._pool
+        if eff is None:
+            raise ValueError("ConnectionCheckoutPool must be provided at init or call time")
+        return eff
+
+    def seed(
+        self,
+        tenant_id: str,
+        *,
+        pool: ConnectionCheckoutPool | None = None,
+        actor: str = "system_miner",
+        access_scopes: Sequence[str] = ("org:default",),
+    ) -> list[DomainSkillRecord]:
+        return seed_company_domain_skills(
+            self._resolve_pool(pool),
+            tenant_id,
+            actor=actor,
+            access_scopes=access_scopes,
+        )
+
+    def seed_company_domain_skills(
+        self,
+        tenant_id: str,
+        *,
+        pool: ConnectionCheckoutPool | None = None,
+        actor: str = "system_miner",
+        access_scopes: Sequence[str] = ("org:default",),
+    ) -> list[DomainSkillRecord]:
+        return self.seed(
+            tenant_id,
+            pool=pool,
+            actor=actor,
+            access_scopes=access_scopes,
+        )
+
+    def dispatch(
+        self,
+        tenant_id: str,
+        *,
+        query: str,
+        proposed_payload: Mapping[str, Any] | None = None,
+        caller_is_external: bool = False,
+        route_kind: str | None = None,
+        process_id: str | None = None,
+        skill_id: str | None = None,
+        include_draft: bool = False,
+        access_scopes: Sequence[str] = ("org:default",),
+        pool: ConnectionCheckoutPool | None = None,
+    ) -> DomainSkillRecord | None:
+        resolved_pool = self._resolve_pool(pool)
+        if skill_id is not None:
+            return resolve_explicit_domain_skill(
+                resolved_pool,
+                tenant_id,
+                skill_id=skill_id,
+                caller_is_external=caller_is_external,
+                include_draft=include_draft,
+                access_scopes=access_scopes,
+            )
+        return dispatch_domain_skill(
+            resolved_pool,
+            tenant_id,
+            query=query,
+            proposed_payload=proposed_payload or {},
+            caller_is_external=caller_is_external,
+            route_kind=route_kind,
+            process_id=process_id,
+            include_draft=include_draft,
+            access_scopes=access_scopes,
+        )
+
+    def dispatch_domain_skill(
+        self,
+        tenant_id: str,
+        *,
+        query: str,
+        proposed_payload: Mapping[str, Any] | None = None,
+        caller_is_external: bool = False,
+        route_kind: str | None = None,
+        process_id: str | None = None,
+        skill_id: str | None = None,
+        include_draft: bool = False,
+        access_scopes: Sequence[str] = ("org:default",),
+        pool: ConnectionCheckoutPool | None = None,
+    ) -> DomainSkillRecord | None:
+        return self.dispatch(
+            tenant_id,
+            query=query,
+            proposed_payload=proposed_payload,
+            caller_is_external=caller_is_external,
+            route_kind=route_kind,
+            process_id=process_id,
+            skill_id=skill_id,
+            include_draft=include_draft,
+            access_scopes=access_scopes,
+            pool=pool,
+        )
+
+    @staticmethod
+    def render_worker_markdown(skill: DomainSkillRecord) -> str:
+        return render_worker_skill_markdown(skill)
+
+    @staticmethod
+    def render_worker_skill_markdown(skill: DomainSkillRecord) -> str:
+        return render_worker_skill_markdown(skill)
+
+    @staticmethod
+    def render_validator_markdown(skill: DomainSkillRecord) -> str:
+        return render_validator_skill_markdown(skill)
+
+    @staticmethod
+    def render_validator_skill_markdown(skill: DomainSkillRecord) -> str:
+        return render_validator_skill_markdown(skill)
+
+
 __all__ = [
     "MAX_ACTIVE_DOMAIN_SKILLS",
+    "DynamicDomainSkillRouter",
     "dispatch_domain_skill",
     "render_validator_skill_markdown",
     "render_worker_skill_markdown",
