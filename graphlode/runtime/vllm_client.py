@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from graphlode.adapters.embeddings import EmbeddingTransportError
 from graphlode.adapters.odoo_rpc import (
@@ -31,7 +31,25 @@ from graphlode.adapters.odoo_rpc import (
 from graphlode.db.tx import read_env_or_file
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", flags=re.DOTALL | re.IGNORECASE)
-_THINK_TAG_RE = re.compile(r"<\s*(/)?\s*think(?:\b[^>]*)?>?", flags=re.IGNORECASE)
+_EXPLICIT_PIPE_CLOSER_RE = re.compile(
+    r"<\s*(?:"
+    r"(?:\|\s*/|/\s*\|)\s*thought\b[^>]*(?:>|$)"
+    r"|thought\s*\|\s*(?:>|$)"
+    r")",
+    flags=re.IGNORECASE,
+)
+_REASONING_TAG_RE = re.compile(
+    r"(?P<pipe_close><\s*(?:\|\s*/|/\s*\|)\s*thought\b[^>]*(?:>|$))"
+    r"|(?P<asym_close><\s*thought\s*\|\s*(?:>|$))"
+    r"|(?P<slash_close><\s*/\s*(?P<slash_name>thought|think)\b[^>]*(?:>|$))"
+    r"|(?P<pipe_open><\s*\|\s*thought\b(?:\s*\|\s*>|[^>]*>|(?=\s|\||$)))"
+    r"|(?P<tag_open><\s*(?P<open_name>thought|think)\b(?:[^>]*>|(?=\s|\||$)))",
+    flags=re.IGNORECASE,
+)
+_MODEL_OVERRIDE_RE = re.compile(r"^[a-zA-Z0-9_./:-]{1,128}\Z")
+_QWEN35_FAMILY_RE = re.compile(r"qwen[-_.]?3[._]5(?![0-9])", flags=re.IGNORECASE)
+_GEMMA4_FAMILY_RE = re.compile(r"gemma[-_.]?4(?![0-9])", flags=re.IGNORECASE)
+_QWEN3_FAMILY_RE = re.compile(r"qwen[-_.]?3(?![0-9]|\.[0-9])", flags=re.IGNORECASE)
 _MAX_SUN_PATH_BYTES = 108
 _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=4,
@@ -441,6 +459,66 @@ class _VllmHttpTransport:
         return decoded
 
 
+VllmModelFamily = Literal["qwen3_5", "gemma4", "qwen3", "generic"]
+
+
+@dataclass(frozen=True)
+class VllmModelProfile:
+    """Canonical vLLM serving profile for sovereign open-weight model families."""
+
+    family: VllmModelFamily
+    model_id: str
+    tool_call_parser: str
+    reasoning_parser: str
+    extra_cli_flags: tuple[str, ...]
+    recommended_dtype: str
+
+
+def resolve_vllm_model_profile(model_id: str) -> VllmModelProfile:
+    """Resolve vLLM parser, flag, and dtype defaults for Qwen 3.5, Gemma 4, and Qwen 3 models."""
+    cleaned = model_id.strip()
+    if not cleaned:
+        raise ValueError("model_id must be a non-empty string")
+    lowered = cleaned.lower()
+    recommended_dtype = "fp8" if "fp8" in lowered else "bfloat16"
+
+    if _QWEN35_FAMILY_RE.search(lowered) is not None:
+        return VllmModelProfile(
+            family="qwen3_5",
+            model_id=cleaned,
+            tool_call_parser="qwen3_coder",
+            reasoning_parser="qwen3",
+            extra_cli_flags=("--language-model-only", "--enable-prefix-caching"),
+            recommended_dtype=recommended_dtype,
+        )
+    if _GEMMA4_FAMILY_RE.search(lowered) is not None:
+        return VllmModelProfile(
+            family="gemma4",
+            model_id=cleaned,
+            tool_call_parser="gemma4",
+            reasoning_parser="gemma4",
+            extra_cli_flags=("--language-model-only", "--enable-prefix-caching"),
+            recommended_dtype=recommended_dtype,
+        )
+    if _QWEN3_FAMILY_RE.search(lowered) is not None:
+        return VllmModelProfile(
+            family="qwen3",
+            model_id=cleaned,
+            tool_call_parser="hermes",
+            reasoning_parser="qwen3",
+            extra_cli_flags=("--enable-prefix-caching",),
+            recommended_dtype=recommended_dtype,
+        )
+    return VllmModelProfile(
+        family="generic",
+        model_id=cleaned,
+        tool_call_parser="hermes",
+        reasoning_parser="",
+        extra_cli_flags=("--enable-prefix-caching",),
+        recommended_dtype=recommended_dtype,
+    )
+
+
 @dataclass(frozen=True)
 class VllmChatResponse:
     """Decoupled user-facing output & private reasoning trace (ESC-09, Bhambri et al. ACL 2026)."""
@@ -454,12 +532,12 @@ class VllmChatResponse:
 
 
 def has_thinking_leak(text: str) -> bool:
-    """Return True if any `<think>` / `</think>` tag or truncated fragment appears in text."""
-    return bool(text) and (_THINK_TAG_RE.search(text) is not None)
+    """Return True if `<think>`, `<thought>`, or Gemma 4 `<|thought|>`/`<thought|>` leaks."""
+    return bool(text) and (_REASONING_TAG_RE.search(text) is not None)
 
 
 def _sanitize_json_thinking_leaves(value: Any) -> Any:
-    """Recursively strip `<think>` leaks from JSON string values (defeats \\u003cthink\\u003e)."""
+    """Recursively strip reasoning leaks from JSON string values (defeats \\u003cthink\\u003e)."""
     if isinstance(value, str):
         return strip_thinking_for_user(value) if has_thinking_leak(value) else value
     if isinstance(value, list):
@@ -469,77 +547,120 @@ def _sanitize_json_thinking_leaves(value: Any) -> Any:
     return value
 
 
+def _split_thinking_pass(text: str) -> tuple[str, list[str]]:
+    out_parts: list[str] = []
+    thought_buf: list[str] = []
+    extracted_thoughts: list[str] = []
+    open_stack: list[str] = []
+    cursor = 0
+
+    for match in _REASONING_TAG_RE.finditer(text):
+        seg = text[cursor : match.start()]
+        raw_tag = match.group(0)
+        is_complete_tag = raw_tag.endswith(">")
+        kind = match.lastgroup
+
+        close_family: str | None = None
+        open_family: str | None = None
+        is_pipe_open = False
+
+        if kind in ("pipe_close", "asym_close"):
+            close_family = "pipe_thought"
+        elif kind == "slash_close":
+            close_family = match.group("slash_name").lower()
+        elif kind == "pipe_open":
+            if (
+                is_complete_tag
+                and "pipe_thought" in open_stack
+                and _EXPLICIT_PIPE_CLOSER_RE.search(text, match.end()) is None
+            ):
+                close_family = "pipe_thought"
+            else:
+                open_family = "pipe_thought"
+                is_pipe_open = True
+        else:
+            open_family = match.group("open_name").lower()
+
+        if open_family is not None:
+            if not open_stack:
+                if seg:
+                    out_parts.append(seg)
+            elif seg:
+                thought_buf.append(seg)
+
+            if not is_complete_tag:
+                rem = text[match.end() :]
+                if is_pipe_open and rem.startswith("|"):
+                    rem = rem[1:]
+                tail = rem.strip()
+                if tail:
+                    thought_buf.append(tail)
+                open_stack.append(open_family)
+                cursor = len(text)
+                break
+            open_stack.append(open_family)
+        else:
+            assert close_family is not None
+            if open_stack:
+                if seg:
+                    thought_buf.append(seg)
+                if close_family in open_stack:
+                    last_idx = len(open_stack) - 1 - open_stack[::-1].index(close_family)
+                    del open_stack[last_idx:]
+                    if not open_stack:
+                        joined = "".join(thought_buf).strip()
+                        if joined:
+                            extracted_thoughts.append(joined)
+                        thought_buf.clear()
+            else:
+                prior = ("".join(out_parts) + seg).strip()
+                if prior:
+                    extracted_thoughts.append(prior)
+                out_parts.clear()
+
+        cursor = match.end()
+
+    tail_seg = text[cursor:]
+    if open_stack:
+        if tail_seg:
+            thought_buf.append(tail_seg)
+        joined_tail = "".join(thought_buf).strip()
+        if joined_tail:
+            extracted_thoughts.append(joined_tail)
+    elif tail_seg:
+        out_parts.append(tail_seg)
+
+    return "".join(out_parts).strip(), extracted_thoughts
+
+
 def split_thinking_and_output(
     raw_text: str,
     *,
     reasoning_content: str | None = None,
 ) -> tuple[str, str]:
-    """Single-pass depth-tracking fail-closed splitter for private model reasoning (ESC-09).
+    """Fail-closed multi-family splitter for private model reasoning (ESC-09).
 
     Handles:
     1. Separate vLLM/OpenAI `reasoning_content` field (kept strictly in private trace).
-    2. Complete and arbitrarily nested `<think>...</think>` blocks (including truncated nested).
-    3. Unmatched leading `</think>` when the chat template injects `<think>` in the prompt.
-    4. Truncated unclosed `<think>...` or partial `<think` fragments (stripped to EOF fail-closed).
-    5. Multiple malformed/attributed tags (`</think x>`, `<think y>`), never leaking trailing CoT.
+    2. Complete, multiple, and nested `<think>...</think>`, `<thought>...</thought>`,
+       Gemma 4 asymmetric `<|thought|>...<thought|>`, `<|thought|>...<|/thought|>`,
+       and symmetric `<|thought|>...<|thought|>` blocks (case-insensitive).
+    3. Orphan closing delimiters (`</think>`, `</thought>`, `<thought|>`, `<|/thought|>`),
+       stripping everything prior to the final orphan close into the private trace.
+    4. Unclosed opening delimiters (`<think>`, `<thought>`, `<|thought|>`) or partial
+       truncated fragments, stripping from the opener to EOF fail-closed.
+    5. Tag-splicing payloads (`<|tho<think>x</think>ught|>...`), re-scanning until clean.
     """
     thoughts: list[str] = []
     if isinstance(reasoning_content, str) and reasoning_content.strip():
         thoughts.append(reasoning_content.strip())
 
-    text = raw_text or ""
-    out_parts: list[str] = []
-    thought_buf: list[str] = []
-    depth = 0
-    cursor = 0
+    clean, extracted = _split_thinking_pass(raw_text or "")
+    thoughts.extend(extracted)
+    while clean and _REASONING_TAG_RE.search(clean) is not None:
+        clean, more_extracted = _split_thinking_pass(clean)
+        thoughts.extend(more_extracted)
 
-    for match in _THINK_TAG_RE.finditer(text):
-        seg = text[cursor : match.start()]
-        is_close = match.group(1) == "/"
-        is_complete_tag = match.group(0).endswith(">")
-
-        if not is_close:
-            if depth == 0:
-                if seg:
-                    out_parts.append(seg)
-            elif seg:
-                thought_buf.append(seg)
-            if not is_complete_tag:
-                tail = text[match.end() :].strip()
-                if tail:
-                    thought_buf.append(tail)
-                depth = max(depth, 1)
-                cursor = len(text)
-                break
-            depth += 1
-        else:
-            if depth > 0:
-                if seg:
-                    thought_buf.append(seg)
-                depth -= 1
-                if depth == 0:
-                    joined = "".join(thought_buf).strip()
-                    if joined:
-                        thoughts.append(joined)
-                    thought_buf.clear()
-            else:
-                prior = ("".join(out_parts) + seg).strip()
-                if prior:
-                    thoughts.append(prior)
-                out_parts.clear()
-        cursor = match.end()
-
-    tail_seg = text[cursor:]
-    if depth > 0:
-        if tail_seg:
-            thought_buf.append(tail_seg)
-        joined_tail = "".join(thought_buf).strip()
-        if joined_tail:
-            thoughts.append(joined_tail)
-    elif tail_seg:
-        out_parts.append(tail_seg)
-
-    clean = "".join(out_parts).strip()
     return clean, "\n\n".join(thoughts).strip()
 
 
@@ -548,7 +669,7 @@ def strip_thinking_for_user(
     *,
     reasoning_content: str | None = None,
 ) -> str:
-    """Fail-closed helper stripping private `<think>` / `reasoning_content` before user output."""
+    """Fail-closed helper stripping private reasoning tags & `reasoning_content` for user output."""
     clean, _ = split_thinking_and_output(raw_text, reasoning_content=reasoning_content)
     return clean
 
@@ -589,6 +710,15 @@ class VllmInferenceClient:
             return raw_rc.strip()
         return None
 
+    def _resolve_target_model(self, model_override: str | None) -> str:
+        if model_override is None:
+            return self.config.chat_model
+        if _MODEL_OVERRIDE_RE.fullmatch(model_override) is None:
+            raise ValueError(
+                f"Invalid model_override {model_override!r}; must match ^[a-zA-Z0-9_./:-]{{1,128}}$"
+            )
+        return model_override
+
     def chat_text(
         self,
         *,
@@ -598,12 +728,14 @@ class VllmInferenceClient:
         temperature: float = 0.0,
         timeout_sec: float | None = None,
         enable_thinking: bool = True,
+        model_override: str | None = None,
     ) -> VllmChatResponse:
         """Call /v1/chat/completions and return thinking-stripped user text + private trace."""
         self._thread_local.last_reasoning_trace = None
+        target_model = self._resolve_target_model(model_override)
         eff_timeout = timeout_sec if timeout_sec is not None else self.config.chat_timeout_sec
         payload: dict[str, Any] = {
-            "model": self.config.chat_model,
+            "model": target_model,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "messages": [
@@ -659,7 +791,7 @@ class VllmInferenceClient:
         return VllmChatResponse(
             content=clean_text,
             reasoning_trace=private_trace or None,
-            model=str(envelope.get("model") or self.config.chat_model),
+            model=str(envelope.get("model") or target_model),
             prompt_tokens=prompt_toks,
             completion_tokens=completion_toks,
             latency_ms=latency_ms,
@@ -673,11 +805,13 @@ class VllmInferenceClient:
         max_tokens: int = 1024,
         timeout_sec: float | None = None,
         enable_thinking: bool | None = None,
+        model_override: str | None = None,
     ) -> dict[str, Any]:
         self._thread_local.last_reasoning_trace = None
+        target_model = self._resolve_target_model(model_override)
         eff_timeout = timeout_sec if timeout_sec is not None else self.config.chat_timeout_sec
         payload: dict[str, Any] = {
-            "model": self.config.chat_model,
+            "model": target_model,
             "temperature": 0.0,
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
