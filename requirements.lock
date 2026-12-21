@@ -1,4 +1,4 @@
-# Hash-pinned runtime requirements for Graphlode v0.2.1 (7 top-level + 13 transitive = 20 total).
+# Hash-pinned runtime requirements for Graphlode v2.2.0 (7 top-level + 13 transitive = 20 total).
 # Installed in docker/app/Dockerfile via: pip install --require-hashes --no-deps -r requirements.lock
 
 annotated-doc==0.0.7 \

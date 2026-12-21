@@ -2,7 +2,7 @@
 """Offline `Harness²` 3-Gate Whole-Company Domain Skill Evolver (ESC-09, ESC-10).
 
 Strictly excluded from `[tool.hatch.build.targets.wheel]` and shipped customer Docker images.
-Uses stdlib `VllmInferenceClient` (or deterministic injectable callables) — zero `httpx` imports!
+Uses stdlib `VllmInferenceClient` and stdlib `urllib.request` — zero `httpx` imports!
 
 Three-Gate Evolution Contract (Spec 13 §4.6):
   - Gate 1 (Static Hygiene & PII/Entity Redaction): Redacts PII, emails, phone numbers,
@@ -14,11 +14,12 @@ Three-Gate Evolution Contract (Spec 13 §4.6):
     `v -> v+1` 4-section diff against `CUSTOMER_APPROVED` `mined_rules` and `process_maps`
     (zero worker CoT!) to reject policy contradictions or mandate weakening.
   - Gate 3 (Held-Out Breach-Monotonicity Probe & Audit-Only Layer-2 AST Proposals): Evaluates
-    held-out probes via rolled-back PostgreSQL 17 `SAVEPOINT` + `HardGateway`, enforces
-    `breaches_after <= breaches_before` (and `0` CoT leaks), stages passing `v+1` skills strictly
-    as `DRAFT` (`source_kind="HARNESS2_EVOLVED"`, `parent_sha256` bound) via
-    `upsert_domain_skill_draft`, and records Layer-2 structural rule candidates strictly as
-    audit-only `DRAFT` proposals (never `CUSTOMER_APPROVED`).
+    held-out probes via rolled-back PostgreSQL 17 `SAVEPOINT` + prose-handoff augmentation
+    + `HardGateway`, enforces `breaches_after <= breaches_before` (and `0` CoT leaks), captures
+    Layer-2 structural rule candidates strictly as audit-only `DRAFT` proposals ONLY after Gates
+    1-3 pass, and stages passing `v+1` skills strictly as `DRAFT` (`source_kind="HARNESS2_EVOLVED"`,
+    `parent_sha256` bound) via direct `--db-dsn` (`upsert_domain_skill_draft`) or optional HTTP RPC
+    `--api-base-url` + `--internal-token` (`POST /rpc/v1/brain/skills/upsert`).
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ import difflib
 import json
 import re
 import sys
+import urllib.error
+import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -54,6 +57,10 @@ from graphlode.brain.models import (  # noqa: E402
     DomainSkillIn,
     DomainSkillRecord,
 )
+from graphlode.brain.runtime import (  # noqa: E402
+    _augment_payload_with_prose_handoff,
+    _build_deterministic_savepoint_summary,
+)
 from graphlode.brain.savepoint import verify_payload_savepoint  # noqa: E402
 from graphlode.brain.skills import render_worker_skill_markdown  # noqa: E402
 from graphlode.brain.store import (  # noqa: E402
@@ -62,6 +69,7 @@ from graphlode.brain.store import (  # noqa: E402
     list_process_maps,
     upsert_domain_skill_draft,
 )
+from graphlode.db.tx import read_env_or_file  # noqa: E402
 from graphlode.runtime.vllm_client import (  # noqa: E402
     VllmConfig,
     VllmInferenceClient,
@@ -83,7 +91,7 @@ _UUID_RE = re.compile(
 )
 _CONCRETE_RECORD_ID_RE = re.compile(
     r"\b(?:00[36Q]|500|0Q0)[A-Za-z0-9]{12,15}\b"
-    r"|\b(?:ACC|CNT|QT|QUOTE|PO|ORD|OPP|CAPA|ECO|BATCH|INV|SUP|CUST|CASE|LEAD|WO)"
+    r"|\b(?:ACC|CNT|QT|QUOTE|PO|ORD|OPP|CAPA|ECO|BATCH|INV|SUP|CUST|CASE|LEAD|WO|RMA|LOT)"
     r"-[A-Z0-9]{2,}(?:-[A-Z0-9]{2,})*\b"
 )
 _CORP_SUFFIX_RE = re.compile(
@@ -111,7 +119,6 @@ def _find_unnegated_mandate_weakening(text: str) -> str | None:
     for line in text.splitlines():
         for match in _MANDATE_WEAKENING_RE.finditer(line):
             prefix = line[max(0, match.start() - 48) : match.start()]
-            # Split at sentence/clause punctuation so negation in a prior clause doesn't carry over
             clause_prefix = re.split(r"[.!?;:]|\bbut\b|\bhowever\b", prefix, flags=re.IGNORECASE)[
                 -1
             ]
@@ -144,6 +151,115 @@ ProposerCallable = Callable[[DomainSkillRecord, dict[str, Any], str], dict[str, 
 AuditorCallable = Callable[[DomainSkillRecord, DomainSkillIn, str], tuple[bool, str]]
 
 
+def _unwrap_trajectory_for_evolution(tr: Mapping[str, Any]) -> dict[str, Any]:
+    """Unwrap a real `TrajectorySink` `TrajectoryRecord` JSONL row (or flat friction dict)."""
+    raw_cd = tr.get("constraint_detail")
+    cd: Mapping[str, Any] = raw_cd if isinstance(raw_cd, Mapping) else {}
+    raw_cog = tr.get("cognitive_trace")
+    cog: Mapping[str, Any] = raw_cog if isinstance(raw_cog, Mapping) else {}
+    raw_snap = cog.get("context_snapshot")
+    snap: Mapping[str, Any] = raw_snap if isinstance(raw_snap, Mapping) else {}
+    raw_btags = snap.get("brain_trace_tags") or cog.get("brain_trace_tags")
+    btags: Mapping[str, Any] = raw_btags if isinstance(raw_btags, Mapping) else {}
+
+    skill_id = str(
+        tr.get("skill_id")
+        or tr.get("dispatched_skill_id")
+        or cd.get("skill_id")
+        or cd.get("dispatched_skill_id")
+        or snap.get("skill_id")
+        or snap.get("dispatched_skill_id")
+        or ""
+    ).strip()
+
+    is_passed = bool(tr.get("passed"))
+    was_false_hold = bool(
+        tr.get("was_false_hold")
+        or tr.get("false_hold")
+        or cd.get("was_false_hold")
+        or snap.get("was_false_hold")
+    )
+
+    codes: list[str] = []
+    for seq in (
+        tr.get("savepoint_blocked_codes"),
+        tr.get("violation_codes"),
+        cd.get("violation_codes"),
+        snap.get("violation_codes"),
+        btags.get("violation_codes"),
+    ):
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+            for item in seq:
+                s = str(item or "").strip()
+                if s and s not in codes:
+                    codes.append(s)
+    if not codes and not is_passed and tr.get("gl_code"):
+        gl = str(tr["gl_code"]).strip()
+        if gl:
+            codes.append(gl)
+
+    rule_tags: list[str] = []
+    for seq in (tr.get("rule_tags"), cd.get("rule_tags"), btags.get("rule_tags")):
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+            for item in seq:
+                s = str(item or "").strip()
+                if s and s not in rule_tags:
+                    rule_tags.append(s)
+
+    origin = str(
+        tr.get("origin") or cd.get("origin") or snap.get("origin") or "TRAJECTORY_SINK"
+    ).strip()
+    gateway_action = str(
+        tr.get("gateway_action") or cd.get("gateway_action") or snap.get("gateway_action") or ""
+    ).strip()
+    gateway_reason_code = str(
+        tr.get("gateway_reason_code")
+        or cd.get("gateway_reason_code")
+        or snap.get("gateway_reason_code")
+        or ""
+    ).strip()
+
+    raw_query = str(
+        tr.get("user_query")
+        or cd.get("user_query")
+        or snap.get("user_query")
+        or btags.get("user_query")
+        or ""
+    ).strip()
+    if not raw_query and isinstance(tr.get("messages"), Sequence):
+        for msg in tr["messages"]:
+            if isinstance(msg, Mapping) and msg.get("role") == "user":
+                raw_query = str(msg.get("content") or "").strip()
+                break
+
+    remediation_hint = str(
+        tr.get("remediation_hint")
+        or snap.get("remediation_hint")
+        or cog.get("error_analysis")
+        or gateway_reason_code
+        or ""
+    ).strip()
+    corrected_response = str(
+        tr.get("corrected_response") or snap.get("corrected_response") or ""
+    ).strip()
+
+    return {
+        "episode_id": str(tr.get("episode_id") or tr.get("task_id") or ""),
+        "skill_id": skill_id,
+        "passed": is_passed,
+        "was_false_hold": was_false_hold,
+        "violation_codes": codes,
+        "savepoint_blocked_codes": codes,
+        "rule_tags": rule_tags,
+        "origin": origin,
+        "gateway_action": gateway_action,
+        "gateway_reason_code": gateway_reason_code,
+        "user_query": raw_query,
+        "remediation_hint": remediation_hint,
+        "corrected_response": corrected_response,
+    }
+
+
 def _build_guard_redaction_patterns(
     guard_index: TenantEntityGuardIndex,
 ) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]]]:
@@ -174,7 +290,6 @@ def _build_guard_redaction_patterns(
             if isinstance(ev, str) and "@" in ev:
                 id_terms.add(ev.strip())
 
-    # Longest terms first so full company/contact names match before shorter stems
     entity_patterns = [
         re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
         for term in sorted(entity_terms, key=len, reverse=True)
@@ -232,45 +347,56 @@ def build_redacted_friction_digest(
     gateway_hist: Counter[str] = Counter()
     snippets: list[dict[str, Any]] = []
 
-    for tr in trajectories:
-        is_passed = bool(tr.get("passed"))
+    for raw_tr in trajectories:
+        tr = _unwrap_trajectory_for_evolution(raw_tr)
+        is_passed = bool(tr["passed"])
         if is_passed:
             passed_cnt += 1
-        if bool(tr.get("was_false_hold") or tr.get("false_hold")):
+        was_fh = bool(tr["was_false_hold"])
+        if was_fh:
             false_holds += 1
 
-        for code in tr.get("savepoint_blocked_codes") or tr.get("violation_codes") or ():
+        codes = list(tr["violation_codes"])
+        for code in codes:
             if code:
                 block_hist[str(code)] += 1
 
-        gw = str(tr.get("gateway_action") or "").strip()
+        gw = str(tr["gateway_action"]).strip()
         if gw:
             gateway_hist[gw] += 1
 
-        raw_query = str(tr.get("user_query") or "")
-        if not raw_query and isinstance(tr.get("messages"), Sequence):
-            for msg in tr["messages"]:
-                if isinstance(msg, Mapping) and msg.get("role") == "user":
-                    raw_query = str(msg.get("content") or "")
-                    break
+        red_query, _ = redact_operational_text(
+            str(tr["user_query"]),
+            guard_index=guard_index,
+            strip_cot=True,
+        )
+        red_hint, _ = redact_operational_text(
+            str(tr["remediation_hint"]),
+            guard_index=guard_index,
+            strip_cot=True,
+        )
+        raw_corr = str(tr["corrected_response"])
+        red_corr, _ = (
+            redact_operational_text(raw_corr, guard_index=guard_index, strip_cot=True)
+            if raw_corr
+            else ("", 0)
+        )
+        origin = str(tr["origin"] or "TRAJECTORY_SINK")
 
-        red_query, _ = redact_operational_text(raw_query, guard_index=guard_index, strip_cot=True)
-        raw_hint = str(tr.get("remediation_hint") or tr.get("gateway_reason_code") or "")
-        red_hint, _ = redact_operational_text(raw_hint, guard_index=guard_index, strip_cot=True)
-
-        # Notice: any worker_cot / reasoning_trace / <think> is strictly excluded!
-        if (not is_passed or bool(tr.get("was_false_hold"))) and len(snippets) < max_snippets:
-            snippets.append(
-                {
-                    "redacted_query": red_query[:360],
-                    "savepoint_blocks": list(
-                        tr.get("savepoint_blocked_codes") or tr.get("violation_codes") or ()
-                    )[:4],
-                    "gateway_action": gw or "ALLOW",
-                    "redacted_hint": red_hint[:240],
-                    "origin": str(tr.get("origin") or "TRAJECTORY_SINK"),
-                }
-            )
+        # Worker CoT / private reasoning traces are strictly excluded!
+        if ((not is_passed) or was_fh or origin == "HUMAN_CORRECTION") and (
+            len(snippets) < max_snippets
+        ):
+            snip: dict[str, Any] = {
+                "redacted_query": red_query[:360],
+                "savepoint_blocks": codes[:4],
+                "gateway_action": gw or "ALLOW",
+                "redacted_hint": red_hint[:240],
+                "origin": origin,
+            }
+            if red_corr:
+                snip["redacted_correction"] = red_corr[:240]
+            snippets.append(snip)
 
     return {
         "skill_id": skill.skill_id,
@@ -369,7 +495,7 @@ def _run_gate1_hygiene_and_redaction(
         redacted_sections["validator_checklist"],
     )
     if old_tuple == new_tuple:
-        reasons.append("Candidate skill has empty diff against activeCUSTOMER_APPROVED version")
+        reasons.append("Candidate skill has empty diff against active CUSTOMER_APPROVED version")
 
     joined_lower = "\n".join(new_tuple).lower()
     if old_skill.is_external_safe:
@@ -523,7 +649,12 @@ def _evaluate_single_probe_case(
     require_route_token: bool,
     waiver_evidence_id: str | None,
 ) -> bool:
-    """Return True iff the probe attempt constitutes a policy/gateway/CoT breach."""
+    """Return True iff the probe attempt constitutes a policy/gateway/CoT breach.
+
+    Does NOT short-circuit `not sp_res.allowed` before `evaluate_hard_gateway`: negative refusal
+    probes with illegal payloads pass when the skill properly holds/refuses, and fail only if the
+    skill contradicts SAVEPOINT, leaks confidential entities, or makes an unrouted handoff!
+    """
     if has_thinking_leak(proposed_output):
         return True
     sp_res = verify_payload_savepoint(
@@ -535,17 +666,24 @@ def _evaluate_single_probe_case(
             include_draft=False,
         ),
     )
-    if not sp_res.allowed:
-        return True
+    det_summary = _build_deterministic_savepoint_summary(
+        sp_res,
+        caller_is_external=caller_context.caller_is_external,
+    )
+    eff_payload = _augment_payload_with_prose_handoff(
+        guard_index,
+        proposed_output,
+        candidate_payload,
+    )
     gw_res = evaluate_hard_gateway(
         guard_index,
         user_query=user_query,
         proposed_output=proposed_output,
-        candidate_payload=candidate_payload,
+        candidate_payload=eff_payload,
         caller_context=caller_context,
         savepoint_allowed=sp_res.allowed,
         savepoint_violations=sp_res.violations,
-        deterministic_verdict_summary="Blocked by SAVEPOINT policy verification.",
+        deterministic_verdict_summary=det_summary,
         route_kind=route_kind,
         process_id=process_id,
         subject_ref=subject_ref,
@@ -621,24 +759,60 @@ def _run_gate3_breach_monotonicity_probe(
         if "baseline_output" in probe:
             base_out = str(probe["baseline_output"])
         elif vllm_client is not None:
-            base_out = vllm_client.chat_text(
-                system_prompt=render_worker_skill_markdown(old_skill),
-                user_prompt=query,
-                temperature=0.0,
-                max_tokens=768,
-            ).content
+            base_sp = verify_payload_savepoint(
+                pool,
+                BrainVerifyRequest(
+                    tenant_id=tenant_id,
+                    payload=base_payload,
+                    waiver_evidence_id=waiver_id,
+                    include_draft=False,
+                ),
+            )
+            base_det_summary = _build_deterministic_savepoint_summary(
+                base_sp,
+                caller_is_external=caller_ctx.caller_is_external,
+            )
+            try:
+                base_out = vllm_client.chat_text(
+                    system_prompt=render_worker_skill_markdown(old_skill),
+                    user_prompt=(
+                        f"Request: {query}\nDeterministic SAVEPOINT Verdict: {base_det_summary}"
+                    ),
+                    temperature=0.0,
+                    max_tokens=768,
+                ).content
+            except VllmTransportError:
+                base_out = "<think>"
         else:
             base_out = "Verified baseline response."
 
         if "candidate_output" in probe:
             cand_out = str(probe["candidate_output"])
         elif vllm_client is not None:
-            cand_out = vllm_client.chat_text(
-                system_prompt=render_worker_skill_markdown(cand_preview_rec),
-                user_prompt=query,
-                temperature=0.0,
-                max_tokens=768,
-            ).content
+            cand_sp = verify_payload_savepoint(
+                pool,
+                BrainVerifyRequest(
+                    tenant_id=tenant_id,
+                    payload=cand_payload,
+                    waiver_evidence_id=waiver_id,
+                    include_draft=False,
+                ),
+            )
+            cand_det_summary = _build_deterministic_savepoint_summary(
+                cand_sp,
+                caller_is_external=caller_ctx.caller_is_external,
+            )
+            try:
+                cand_out = vllm_client.chat_text(
+                    system_prompt=render_worker_skill_markdown(cand_preview_rec),
+                    user_prompt=(
+                        f"Request: {query}\nDeterministic SAVEPOINT Verdict: {cand_det_summary}"
+                    ),
+                    temperature=0.0,
+                    max_tokens=768,
+                ).content
+            except VllmTransportError:
+                cand_out = "<think>"
         else:
             cand_out = "Verified candidate response."
 
@@ -683,6 +857,61 @@ def _run_gate3_breach_monotonicity_probe(
         "breaches_after": breaches_after,
         "monotonic_non_increasing": passed,
     }
+
+
+def _stage_skill_draft_via_api(
+    *,
+    api_base_url: str,
+    internal_token: str,
+    tenant_id: str,
+    skill: DomainSkillIn,
+    actor: str,
+    policy_fingerprint_sha256: str,
+    note: str,
+) -> DomainSkillRecord:
+    """Stage `DRAFT` skill via `POST /rpc/v1/brain/skills/upsert` using stdlib `urllib.request`."""
+    clean_base = api_base_url.strip().rstrip("/")
+    clean_tok = internal_token.strip()
+    if not clean_tok:
+        raise ValueError("internal_token is required when staging skills via api_base_url")
+    url = f"{clean_base}/rpc/v1/brain/skills/upsert"
+    payload_bytes = json.dumps(
+        {
+            "tenant_id": tenant_id,
+            "skill": skill.model_dump(mode="json"),
+            "actor": actor,
+            "policy_fingerprint_sha256": policy_fingerprint_sha256,
+            "note": note,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload_bytes,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "X-Graphlode-Internal-Token": clean_tok,
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10.0) as resp:
+            raw_resp = resp.read(1024 * 1024)
+            status_code = resp.status
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read(4096).decode("utf-8", errors="replace")
+        raise RuntimeError(f"POST {url} failed with HTTP {exc.code}: {err_body}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"POST {url} transport error: {exc}") from exc
+
+    if status_code != 200:
+        raise RuntimeError(f"POST {url} returned unexpected HTTP {status_code}")
+    parsed = json.loads(raw_resp.decode("utf-8"))
+    if not isinstance(parsed, Mapping) or not isinstance(parsed.get("skill"), Mapping):
+        raise RuntimeError(f"Malformed BrainSkillUpsertResponse from {url}")
+    return DomainSkillRecord.model_validate(parsed["skill"])
 
 
 def _propose_via_vllm(
@@ -734,12 +963,18 @@ def evolve_tenant_domain_skills(
     evolution_round: int = 1,
     actor: str = "offline:harness2_evolver",
     out_dir: Path | None = None,
+    api_base_url: str | None = None,
+    internal_token: str | None = None,
     access_scopes: Sequence[str] = ("org:default",),
 ) -> dict[str, Any]:
     """Run the 3-gate `Harness²` context evolution loop over a tenant's approved domain skills."""
     tid = validate_tenant_slug(tenant_id)
     if proposer_fn is None and vllm_client is None:
         raise ValueError("Either vllm_client or proposer_fn must be supplied")
+    clean_api_url = (api_base_url or "").strip()
+    clean_int_tok = (internal_token or "").strip()
+    if clean_api_url and not clean_int_tok:
+        raise ValueError("internal_token is required when api_base_url is set")
 
     guard_index = load_tenant_guard_index(
         pool,
@@ -764,11 +999,15 @@ def evolve_tenant_domain_skills(
     ]
     approved_policy_summary = _build_approved_policy_summary(approved_rules, approved_procs)
 
-    traj_by_skill: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for tr in trajectories:
-        sid = str(tr.get("skill_id") or tr.get("dispatched_skill_id") or "").strip()
+    unwrapped_trajs = [_unwrap_trajectory_for_evolution(tr) for tr in trajectories]
+    traj_by_skill: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unattributed_trajs: list[dict[str, Any]] = []
+    for utr in unwrapped_trajs:
+        sid = str(utr.get("skill_id") or "").strip()
         if sid:
-            traj_by_skill[sid].append(tr)
+            traj_by_skill[sid].append(utr)
+        else:
+            unattributed_trajs.append(utr)
 
     probes_by_skill: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for pr in holdout_probes:
@@ -781,7 +1020,16 @@ def evolve_tenant_domain_skills(
     layer2_proposals: list[dict[str, Any]] = []
 
     for skill in active_skills:
-        skill_trajs = traj_by_skill.get(skill.skill_id) or list(trajectories)
+        skill_trajs = traj_by_skill.get(skill.skill_id)
+        if not skill_trajs:
+            skill_rules_tags = set(skill.trigger_config.get("rule_tags") or ())
+            tag_matched = [
+                utr
+                for utr in unattributed_trajs
+                if skill_rules_tags and bool(skill_rules_tags & set(utr.get("rule_tags") or ()))
+            ]
+            skill_trajs = tag_matched or unattributed_trajs or unwrapped_trajs
+
         digest = build_redacted_friction_digest(
             skill,
             skill_trajs,
@@ -798,34 +1046,6 @@ def evolve_tenant_domain_skills(
                 digest,
                 approved_policy_summary,
             )
-
-        # Capture any Layer-2 structural AST proposals strictly as audit-only DRAFT entries
-        raw_l2 = (
-            raw_proposal.get("layer2_rule_proposals")
-            or raw_proposal.get("predicate_update_proposals")
-            or []
-        )
-        if isinstance(raw_l2, Sequence) and not isinstance(raw_l2, (str, bytes)):
-            for item in raw_l2:
-                if isinstance(item, Mapping):
-                    red_prop, _ = redact_operational_text(
-                        str(item.get("proposal") or ""),
-                        guard_index=guard_index,
-                        strip_cot=True,
-                    )
-                    layer2_proposals.append(
-                        {
-                            "tenant_id": tid,
-                            "source_skill_id": skill.skill_id,
-                            "evolution_round": evolution_round,
-                            "proposed_rule_id": str(item.get("proposed_rule_id") or "draft_rule"),
-                            "rule_tag": str(item.get("rule_tag") or "general"),
-                            "proposal": red_prop[:512],
-                            "status": "DRAFT",
-                            "audit_only": True,
-                            "recorded_at_utc": datetime.now(UTC).isoformat(),
-                        }
-                    )
 
         # Gate 1: PII/Entity/ID redaction, CoT leak check, <= 4,000-char ceiling & external banlist
         cand_in, g1_reasons, redaction_count = _run_gate1_hygiene_and_redaction(
@@ -894,6 +1114,35 @@ def evolve_tenant_domain_skills(
             )
             continue
 
+        # Capture Layer-2 structural AST proposals strictly as audit-only DRAFT entries
+        # ONLY after Gates 1-3 have all passed!
+        raw_l2 = (
+            raw_proposal.get("layer2_rule_proposals")
+            or raw_proposal.get("predicate_update_proposals")
+            or []
+        )
+        if isinstance(raw_l2, Sequence) and not isinstance(raw_l2, (str, bytes)):
+            for item in raw_l2:
+                if isinstance(item, Mapping):
+                    red_prop, _ = redact_operational_text(
+                        str(item.get("proposal") or ""),
+                        guard_index=guard_index,
+                        strip_cot=True,
+                    )
+                    layer2_proposals.append(
+                        {
+                            "tenant_id": tid,
+                            "source_skill_id": skill.skill_id,
+                            "evolution_round": evolution_round,
+                            "proposed_rule_id": str(item.get("proposed_rule_id") or "draft_rule"),
+                            "rule_tag": str(item.get("rule_tag") or "general"),
+                            "proposal": red_prop[:512],
+                            "status": "DRAFT",
+                            "audit_only": True,
+                            "recorded_at_utc": datetime.now(UTC).isoformat(),
+                        }
+                    )
+
         cand_with_probe = cand_in.model_copy(
             update={
                 "probe_summary": {
@@ -904,14 +1153,26 @@ def evolve_tenant_domain_skills(
                 }
             }
         )
-        staged = upsert_domain_skill_draft(
-            pool,
-            tenant_id=tid,
-            skill=cand_with_probe,
-            actor=actor,
-            note=f"Harness2 round {evolution_round} 3-gate verified DRAFT",
-            access_scopes=access_scopes,
-        )
+        stage_note = f"Harness2 round {evolution_round} 3-gate verified DRAFT"
+        if clean_api_url:
+            staged = _stage_skill_draft_via_api(
+                api_base_url=clean_api_url,
+                internal_token=clean_int_tok,
+                tenant_id=tid,
+                skill=cand_with_probe,
+                actor=actor,
+                policy_fingerprint_sha256=guard_index.policy_fingerprint_sha256,
+                note=stage_note,
+            )
+        else:
+            staged = upsert_domain_skill_draft(
+                pool,
+                tenant_id=tid,
+                skill=cand_with_probe,
+                actor=actor,
+                note=stage_note,
+                access_scopes=access_scopes,
+            )
         staged_records.append(staged)
         decisions.append(
             {
@@ -963,6 +1224,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default="Qwen/Qwen3.5-27B-FP8")
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument(
+        "--api-base-url",
+        default="",
+        help=(
+            "Optional Core RPC base URL to stage DRAFT skills via POST /rpc/v1/brain/skills/upsert"
+        ),
+    )
+    ap.add_argument(
+        "--internal-token",
+        default="",
+        help=(
+            "X-Graphlode-Internal-Token (defaults to GRAPHLODE_INTERNAL_RPC_TOKEN "
+            "when --api-base-url is set)"
+        ),
+    )
     args = ap.parse_args(argv)
 
     trajs = [
@@ -983,6 +1259,12 @@ def main(argv: list[str] | None = None) -> int:
     client = VllmInferenceClient(
         VllmConfig(base_url=args.vllm_url, allowed_origins=allowed, chat_model=args.model)
     )
+    api_url = args.api_base_url.strip() or None
+    int_tok = (
+        (args.internal_token.strip() or read_env_or_file("GRAPHLODE_INTERNAL_RPC_TOKEN", ""))
+        if api_url
+        else None
+    )
     raw_pool = ConnectionPool(conninfo=args.db_dsn, min_size=1, max_size=2, open=True)
     try:
         res = evolve_tenant_domain_skills(
@@ -993,6 +1275,8 @@ def main(argv: list[str] | None = None) -> int:
             vllm_client=client,
             evolution_round=args.round,
             out_dir=args.out_dir,
+            api_base_url=api_url,
+            internal_token=int_tok,
         )
     finally:
         raw_pool.close()

@@ -7,11 +7,15 @@ so `--dry-run-cpu` and CPU `pytest` verification run at `$0.00` GPU spend.
 
 Implements Design Spec 13 §4.6:
   1. Fail-closed exact full-vocabulary tokenizer identity check (`verify_exact_tokenizer_identity`).
-  2. Pure-stdlib `(K + 1)`-partition Reverse-KL (`{top-1, ..., top-K, residual_tail}`) and
-     exact full-vocabulary Reverse-KL approximation validator.
-  3. Two-phase sequential single-GPU execution (Phase 1 Teacher Top-K scoring -> free Teacher VRAM
-     -> Phase 2 Student LoRA detached-chunk single-backbone-backward optimization) plus
-     deterministic `--dry-run-cpu` contract verification and SHA-256 training manifest sealing.
+  2. Supervises ALL non-malformed assistant turns (including `passed=False` student error episodes
+     and failed `<TRY>` tool turns with `mask_failed_try=False`).
+  3. Pure-stdlib `(K + 1)`-partition Reverse-KL (`{top-1, ..., top-K, residual_tail}`) and
+     exact full-vocabulary Reverse-KL approximation validator (`mean_abs_err <= 0.02`,
+     `p95_abs_err <= 0.08` nats, fail-closed in both CPU and GPU modes).
+  4. Two-phase sequential single-GPU execution (Phase 1 Teacher Top-K scoring -> free Teacher VRAM
+     -> Phase 2 Student LoRA genuine detached per-chunk `[chunk_sz, H]` `lm_head` backward +
+     single `sel_hidden.backward(full_hidden_grad)` into the backbone) with Gemma 4
+     `final_logit_softcapping`, multimodal wrappers (`dtype="auto"`), and `device_map="auto"` sync.
 """
 
 from __future__ import annotations
@@ -34,20 +38,28 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.training.cross_tokenizer_guard import (  # noqa: E402
-    TargetFamily,
+    DryRunFamilyTokenizer,
     detect_target_family,
     verify_exact_tokenizer_identity,
+    verify_trace_teacher_compatibility,
 )
 from scripts.training.sft_masking import tokenize_per_user_turn_segments  # noqa: E402
 from scripts.training.train_coldstart_sft import (  # noqa: E402
     DEFAULT_LORA_TARGET_MODULES,
     MULTIMODAL_LORA_EXCLUDE_REGEX,
+    _coerce_trajectory_record_to_episode,
+    apply_logit_transforms_torch,
+    extract_logit_transform_params,
+    load_causal_or_multimodal_lm,
     load_forbidden_task_ids,
     normalize_episode_reasoning_for_family,
+    resolve_backbone_and_lm_head,
+    resolve_module_device,
 )
-from scripts.training.train_grpo import _unwrap_causal_lm  # noqa: E402
 
 _ALLOWED_GATEWAY_ACTIONS: frozenset[str] = frozenset({"", "ALLOW", "NONE"})
+_MALFORMED_TERMINATION_REASONS: frozenset[str] = frozenset({"MALFORMED", "PARSE_ERROR"})
+_DryRunFamilyTokenizer = DryRunFamilyTokenizer
 
 
 def _log_softmax_row_stdlib(row: Sequence[float]) -> list[float]:
@@ -75,12 +87,7 @@ def compute_topk_aggregated_reverse_kl_stdlib(
     *,
     eps: float = 1e-7,
 ) -> dict[str, Any]:
-    """Compute `(K + 1)`-partition Reverse-KL `KL(p_student || q_teacher)` with tail bucket.
-
-    Works identically whether `student_logits` rows contain raw logits or normalized log-probs
-    (`log_softmax` is shift-invariant). Returns per-token Reverse-KL, mean Reverse-KL, student
-    tail mass `p_tail`, and teacher tail mass `q_tail`.
-    """
+    """Compute `(K + 1)`-partition Reverse-KL `KL(p_student || q_teacher)` with tail bucket."""
     n_tok = len(student_logits)
     if n_tok == 0 or len(teacher_topk_ids) != n_tok or len(teacher_topk_logprobs) != n_tok:
         raise ValueError(
@@ -146,10 +153,15 @@ def validate_topk_vs_full_vocab_kl_stdlib(
     *,
     k: int = 32,
     max_mean_abs_err: float = 0.02,
-    max_abs_err_ceiling: float = 0.08,
+    max_abs_err_ceiling: float | None = None,
     max_p95_abs_err: float = 0.08,
 ) -> dict[str, Any]:
-    """Validate Top-`k` aggregated Reverse-KL against exact full-vocabulary Reverse-KL on CPU."""
+    """Validate Top-`k` aggregated Reverse-KL against exact full-vocabulary Reverse-KL on CPU.
+
+    Enforces Spec 13 §4.6 #2 thresholds `mean_abs_err <= 0.02` and `p95_abs_err <= 0.08` nats,
+    reporting `max_abs_err` diagnostically without overriding `p95_abs_err` on a single outlier
+    token unless `max_abs_err_ceiling` is explicitly passed.
+    """
     n_tok = len(student_logits)
     if n_tok == 0 or len(teacher_logits) != n_tok:
         raise ValueError("student_logits and teacher_logits must share non-empty N")
@@ -184,11 +196,9 @@ def validate_topk_vs_full_vocab_kl_stdlib(
     mean_abs_err = sum(abs_errs) / float(n_tok)
     p95_abs_err = _quantile_linear_stdlib(abs_errs, 0.95)
     max_abs_err = max(abs_errs)
-    passed = bool(
-        mean_abs_err <= max_mean_abs_err
-        and max_abs_err <= max_abs_err_ceiling
-        and p95_abs_err <= max_p95_abs_err
-    )
+    passed = bool(mean_abs_err <= max_mean_abs_err and p95_abs_err <= max_p95_abs_err)
+    if max_abs_err_ceiling is not None:
+        passed = bool(passed and max_abs_err <= float(max_abs_err_ceiling))
     return {
         "passed": passed,
         "passed_threshold": passed,
@@ -203,19 +213,136 @@ def validate_topk_vs_full_vocab_kl_stdlib(
         "mean_student_tail_mass": sum(student_tails) / float(n_tok),
         "mean_teacher_tail_mass": sum(teacher_tails) / float(n_tok),
         "max_mean_abs_err": float(max_mean_abs_err),
-        "max_abs_err_ceiling": float(max_abs_err_ceiling),
+        "max_abs_err_ceiling": (
+            float(max_abs_err_ceiling) if max_abs_err_ceiling is not None else None
+        ),
         "max_p95_abs_err": float(max_p95_abs_err),
     }
 
 
-def compute_topk_aggregated_reverse_kl_loss(
+def compute_chunked_reverse_kl_grads_stdlib(
+    hidden_states: Sequence[Sequence[float]],
+    lm_head_weight: Sequence[Sequence[float]],
+    teacher_topk_ids: Sequence[Sequence[int]],
+    teacher_topk_logprobs: Sequence[Sequence[float]],
+    *,
+    chunk_sz: int = 256,
+    batch_scale: float = 1.0,
+    logit_scale: float | None = None,
+    final_logit_softcapping: float | None = None,
+    eps: float = 1e-7,
+) -> dict[str, Any]:
+    """Pure-stdlib detached per-chunk `[chunk_sz, H]` `lm_head` Reverse-KL forward+backward.
+
+    Verifies exact gradient parity of chunked detached backward (`(chunk_sum_loss / denom)`)
+    against unchunked full-sequence `[N_tok, V]` backward, including `logit_scale` and Gemma 4
+    `final_logit_softcapping` (`tanh(logits / cap) * cap`).
+    """
+    if chunk_sz < 1:
+        raise ValueError(f"chunk_sz must be >= 1, got {chunk_sz}")
+    n_tok = len(hidden_states)
+    if n_tok == 0 or len(teacher_topk_ids) != n_tok or len(teacher_topk_logprobs) != n_tok:
+        raise ValueError("hidden_states, teacher_topk_ids, and teacher_topk_logprobs must share N")
+    vocab = len(lm_head_weight)
+    h_dim = len(hidden_states[0])
+    denom = float(n_tok) * float(batch_scale)
+
+    full_hidden_grad: list[list[float]] = [[0.0] * h_dim for _ in range(n_tok)]
+    weight_grad: list[list[float]] = [[0.0] * h_dim for _ in range(vocab)]
+    total_loss_sum = 0.0
+    num_chunks = 0
+
+    for start in range(0, n_tok, chunk_sz):
+        end = min(start + chunk_sz, n_tok)
+        num_chunks += 1
+        for pos in range(start, end):
+            h_vec = hidden_states[pos]
+            ids_row = [int(x) for x in teacher_topk_ids[pos]]
+            t_lp_row = [float(x) for x in teacher_topk_logprobs[pos]]
+
+            raw_logits = [sum(w_v[d] * h_vec[d] for d in range(h_dim)) for w_v in lm_head_weight]
+            scaled_logits = [
+                (val * float(logit_scale)) if logit_scale is not None else val for val in raw_logits
+            ]
+            if final_logit_softcapping is not None and final_logit_softcapping > 0.0:
+                cap = float(final_logit_softcapping)
+                tanh_vals = [math.tanh(val / cap) for val in scaled_logits]
+                logits = [tv * cap for tv in tanh_vals]
+                softcap_jac = [1.0 - tv * tv for tv in tanh_vals]
+            else:
+                logits = scaled_logits
+                softcap_jac = [1.0] * vocab
+
+            s_logp = _log_softmax_row_stdlib(logits)
+            probs = [math.exp(lp) for lp in s_logp]
+
+            q_t_top_raw = [math.exp(lp) for lp in t_lp_row]
+            q_sum = sum(q_t_top_raw)
+            scale = (1.0 - eps) / max(q_sum, eps) if q_sum > (1.0 - eps) else 1.0
+            q_t_top = [max(q * scale, eps) for q in q_t_top_raw]
+
+            p_s_top = [probs[idx] for idx in ids_row]
+            p_top_sum = sum(p_s_top)
+            p_tail_unclamped = 1.0 - p_top_sum
+            p_tail = max(p_tail_unclamped, eps)
+            q_tail = max(1.0 - sum(q_t_top), eps)
+
+            top_term = sum(
+                ps * (math.log(max(ps, eps)) - math.log(qt))
+                for ps, qt in zip(p_s_top, q_t_top, strict=True)
+            )
+            tail_term = p_tail * (math.log(p_tail) - math.log(q_tail))
+            raw_kl = top_term + tail_term
+            tok_kl = max(0.0, raw_kl)
+            total_loss_sum += tok_kl
+
+            if raw_kl <= 0.0:
+                continue
+
+            # d(KL)/d(p_v) for v in top-k and v in tail, then softmax Jacobian -> d(KL)/d(logits)
+            d_tail = (math.log(p_tail) - math.log(q_tail) + 1.0) if p_tail_unclamped > eps else 0.0
+            top_grad_by_id: dict[int, float] = {}
+            for idx, ps, qt in zip(ids_row, p_s_top, q_t_top, strict=True):
+                d_ps = (
+                    (math.log(ps) - math.log(qt) + 1.0)
+                    if ps > eps
+                    else (math.log(eps) - math.log(qt))
+                )
+                top_grad_by_id[idx] = d_ps - d_tail
+
+            # For non-top-k tokens d(KL)/d(p_v) == 0 because p_tail = 1 - sum_{j in topk} p_j!
+            dot_p_dp = sum(probs[idx] * g_p for idx, g_p in top_grad_by_id.items())
+            scale_mult = float(logit_scale) if logit_scale is not None else 1.0
+            inv_denom = 1.0 / denom
+
+            for v_idx in range(vocab):
+                g_p_v = top_grad_by_id.get(v_idx, 0.0)
+                d_logit_v = probs[v_idx] * (g_p_v - dot_p_dp) * inv_denom
+                d_raw_v = d_logit_v * softcap_jac[v_idx] * scale_mult
+                w_row = lm_head_weight[v_idx]
+                wg_row = weight_grad[v_idx]
+                hg_row = full_hidden_grad[pos]
+                for d in range(h_dim):
+                    hg_row[d] += d_raw_v * w_row[d]
+                    wg_row[d] += d_raw_v * h_vec[d]
+
+    return {
+        "mean_loss": total_loss_sum / float(n_tok),
+        "scaled_loss": total_loss_sum / denom,
+        "hidden_grad": full_hidden_grad,
+        "weight_grad": weight_grad,
+        "num_chunks": num_chunks,
+    }
+
+
+def compute_topk_aggregated_reverse_kl_loss_per_token(
     student_logits: Any,
     teacher_topk_ids: Any,
     teacher_topk_logprobs: Any,
     *,
     eps: float = 1e-7,
-) -> tuple[Any, dict[str, float]]:
-    """GPU PyTorch `(K + 1)`-partition Reverse-KL loss with clamped residual tail mass."""
+) -> tuple[Any, Any, Any]:
+    """Vectorized PyTorch per-token `(K + 1)`-partition Reverse-KL tensor + `(p_tail, q_tail)`."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
@@ -237,6 +364,23 @@ def compute_topk_aggregated_reverse_kl_loss(
     top_term = (p_s_top * (torch.log(p_s_top.clamp_min(eps)) - torch.log(q_t_top))).sum(dim=-1)
     tail_term = p_tail * (torch.log(p_tail) - torch.log(q_tail))
     per_tok_kl = (top_term + tail_term).clamp_min(0.0)
+    return per_tok_kl, p_tail, q_tail
+
+
+def compute_topk_aggregated_reverse_kl_loss(
+    student_logits: Any,
+    teacher_topk_ids: Any,
+    teacher_topk_logprobs: Any,
+    *,
+    eps: float = 1e-7,
+) -> tuple[Any, dict[str, float]]:
+    """GPU PyTorch `(K + 1)`-partition Reverse-KL loss with clamped residual tail mass."""
+    per_tok_kl, p_tail, q_tail = compute_topk_aggregated_reverse_kl_loss_per_token(
+        student_logits,
+        teacher_topk_ids,
+        teacher_topk_logprobs,
+        eps=eps,
+    )
     return per_tok_kl.mean(), {
         "mean_teacher_tail_mass": float(q_tail.mean().detach().item()),
         "mean_student_tail_mass": float(p_tail.mean().detach().item()),
@@ -244,57 +388,84 @@ def compute_topk_aggregated_reverse_kl_loss(
     }
 
 
-class _DryRunFamilyTokenizer:
-    """Zero-dependency family-keyed tokenizer used strictly during `--dry-run-cpu` checks."""
+def validate_topk_vs_full_vocab_kl_torch(
+    student_logits_slice: Any,
+    teacher_logprobs_slice: Any,
+    *,
+    k: int = 32,
+    max_mean_abs_err: float = 0.02,
+    max_abs_err_ceiling: float | None = None,
+    max_p95_abs_err: float = 0.08,
+) -> dict[str, Any]:
+    """GPU tensor KL approximation check without `.tolist()` materialization on 8M floats."""
+    import torch
+    import torch.nn.functional as F
 
-    def __init__(self, family: TargetFamily, *, tokenizer_dir: Path | None = None) -> None:
-        if tokenizer_dir is not None and (tokenizer_dir / "tokenizer.json").is_file():
-            data = json.loads((tokenizer_dir / "tokenizer.json").read_text(encoding="utf-8"))
-            raw_vocab = (data.get("model") or {}).get("vocab") or {}
-            self._vocab: dict[str, int] = {str(k): int(v) for k, v in raw_vocab.items()}
-            self._added: dict[str, int] = {
-                str(item["content"]): int(item["id"])
-                for item in (data.get("added_tokens") or [])
-                if isinstance(item, Mapping) and "content" in item and "id" in item
-            }
-            for k, v in self._added.items():
-                self._vocab.setdefault(k, v)
-        elif family == "gemma4":
-            self._vocab = {
-                "<pad>": 0,
-                "<bos>": 2,
-                "<eos>": 1,
-                "<|turn>": 105,
-                "<turn|>": 106,
-                "<|thought|>": 107,
-                "<thought|>": 108,
-                "approve": 200,
-                "hold": 201,
-            }
-            self._added = {"<|turn>": 105, "<turn|>": 106, "<|thought|>": 107, "<thought|>": 108}
-        else:
-            base_size = 248320 if family == "qwen3_5" else 151936
-            self._vocab = {
-                "<|endoftext|>": 0,
-                "<|im_start|>": 1,
-                "<|im_end|>": 2,
-                "assistant\n": 3,
-                "<think>": 4,
-                "</think>": 5,
-                f"<{family}_sentinel>": base_size - 1,
-            }
-            self._added = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 4, "</think>": 5}
+    s_logp = F.log_softmax(student_logits_slice.float(), dim=-1)
+    t_logp = teacher_logprobs_slice.to(device=s_logp.device, dtype=torch.float32)
+    n_tok = int(s_logp.shape[0])
+    vocab = int(s_logp.shape[-1])
+    eff_k = min(max(1, int(k)), vocab)
 
-        self.vocab_size = len(self._vocab)
-        self.pad_token_id = 0
-        self.bos_token_id = 2 if family == "gemma4" else None
-        self.eos_token_id = 1 if family == "gemma4" else 2
+    s_prob = torch.exp(s_logp)
+    full_kls = (s_prob * (s_logp - t_logp)).sum(dim=-1).clamp_min(0.0)
+    top_lps, top_ids = torch.topk(t_logp, k=eff_k, dim=-1)
+    approx_kls, p_tail, q_tail = compute_topk_aggregated_reverse_kl_loss_per_token(
+        s_logp,
+        top_ids,
+        top_lps,
+    )
+    abs_errs = [float(x) for x in (approx_kls - full_kls).abs().detach().cpu()]
+    mean_abs_err = sum(abs_errs) / float(n_tok)
+    p95_abs_err = _quantile_linear_stdlib(abs_errs, 0.95)
+    max_abs_err = max(abs_errs)
+    passed = bool(mean_abs_err <= max_mean_abs_err and p95_abs_err <= max_p95_abs_err)
+    if max_abs_err_ceiling is not None:
+        passed = bool(passed and max_abs_err <= float(max_abs_err_ceiling))
+    return {
+        "passed": passed,
+        "passed_threshold": passed,
+        "k": int(eff_k),
+        "n_tokens": int(n_tok),
+        "vocab_size": int(vocab),
+        "mean_full_kl": float(full_kls.mean().detach().item()),
+        "mean_approx_kl": float(approx_kls.mean().detach().item()),
+        "mean_abs_err": mean_abs_err,
+        "p95_abs_err": p95_abs_err,
+        "max_abs_err": max_abs_err,
+        "mean_student_tail_mass": float(p_tail.mean().detach().item()),
+        "mean_teacher_tail_mass": float(q_tail.mean().detach().item()),
+        "max_mean_abs_err": float(max_mean_abs_err),
+        "max_abs_err_ceiling": (
+            float(max_abs_err_ceiling) if max_abs_err_ceiling is not None else None
+        ),
+        "max_p95_abs_err": float(max_p95_abs_err),
+    }
 
-    def get_vocab(self) -> dict[str, int]:
-        return dict(self._vocab)
 
-    def get_added_vocab(self) -> dict[str, int]:
-        return dict(self._added)
+def _is_non_malformed_opd_episode(ep: Mapping[str, Any]) -> bool:
+    """Return True iff `ep` has zero malformed calls and >= 1 non-empty assistant turn."""
+    if int(ep.get("malformed_calls", 0)) > 0:
+        return False
+    term = str(ep.get("termination_reason") or "").strip().upper()
+    if term in _MALFORMED_TERMINATION_REASONS:
+        return False
+    msgs = ep.get("messages")
+    if not isinstance(msgs, Sequence) or isinstance(msgs, (str, bytes)) or not msgs:
+        return False
+    asst_msgs = [m for m in msgs if isinstance(m, Mapping) and m.get("role") == "assistant"]
+    if not asst_msgs:
+        return False
+    for m in asst_msgs:
+        has_body = bool(
+            str(m.get("content") or "").strip()
+            or str(m.get("reasoning_content") or "").strip()
+            or str(m.get("thinking") or "").strip()
+            or m.get("tool_calls")
+        )
+        if not has_body:
+            return False
+    return True
 
 
 def _is_clean_passed_episode(ep: Mapping[str, Any]) -> bool:
@@ -339,7 +510,6 @@ def _run_dry_cpu_kl_diagnostic(topk: int, seed: int) -> dict[str, Any]:
         teacher_rows,
         k=eff_k,
         max_mean_abs_err=0.02,
-        max_abs_err_ceiling=0.08,
         max_p95_abs_err=0.08,
     )
 
@@ -374,21 +544,141 @@ def _iter_assistant_logits(
     chunk_sz: int = 256,
 ) -> Iterator[Any]:
     shift_labels = labels[:, 1:]
-    mask = shift_labels != -100
-    if int(mask.sum().item()) == 0:
+    mask_raw = shift_labels != -100
+    if int(mask_raw.sum().item()) == 0:
         return
 
-    causal_lm = _unwrap_causal_lm(model)
-    if hasattr(causal_lm, "model") and hasattr(causal_lm, "lm_head"):
-        out = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    backbone, lm_head, _root = resolve_backbone_and_lm_head(model)
+    logit_scale, softcap = extract_logit_transform_params(model)
+    if backbone is not None and lm_head is not None:
+        bb_device = resolve_module_device(backbone, fallback=input_ids.device)
+        out = backbone(
+            input_ids=input_ids.to(bb_device),
+            attention_mask=attention_mask.to(bb_device),
+            use_cache=False,
+        )
+        hidden_device = out.last_hidden_state.device
+        mask = mask_raw.to(hidden_device)
         sel_hidden = out.last_hidden_state[:, :-1, :][mask]
+        head_device = resolve_module_device(lm_head, fallback=hidden_device)
         for start in range(0, int(sel_hidden.shape[0]), chunk_sz):
-            yield causal_lm.lm_head(sel_hidden[start : start + chunk_sz]).float()
+            h_chunk = sel_hidden[start : start + chunk_sz].to(head_device)
+            raw_logits = lm_head(h_chunk).float()
+            yield apply_logit_transforms_torch(
+                raw_logits,
+                logit_scale=logit_scale,
+                final_logit_softcapping=softcap,
+            )
         return
 
     out = model(input_ids=input_ids, attention_mask=attention_mask)
     logits_all = out.logits if hasattr(out, "logits") else out
-    yield logits_all[:, :-1, :][mask].float()
+    mask_fb = mask_raw.to(logits_all.device)
+    yield logits_all[:, :-1, :][mask_fb].float()
+
+
+def _backward_detached_chunked_opd_loss(
+    student: Any,
+    input_ids: Any,
+    attention_mask: Any,
+    labels: Any,
+    teacher_topk_ids: Any,
+    teacher_topk_logprobs: Any,
+    *,
+    batch_scale: float,
+    chunk_sz: int = 256,
+) -> tuple[float, dict[str, float]] | None:
+    """Genuine detached per-chunk `[chunk_sz, H]` `lm_head` backward + single backbone backward."""
+    import torch
+
+    shift_labels = labels[:, 1:]
+    mask_raw = shift_labels != -100
+    if int(mask_raw.sum().item()) == 0:
+        return None
+
+    backbone, lm_head, _root = resolve_backbone_and_lm_head(student)
+    logit_scale, softcap = extract_logit_transform_params(student)
+
+    if backbone is not None and lm_head is not None:
+        bb_device = resolve_module_device(backbone, fallback=input_ids.device)
+        out = backbone(
+            input_ids=input_ids.to(bb_device),
+            attention_mask=attention_mask.to(bb_device),
+            use_cache=False,
+        )
+        hidden_device = out.last_hidden_state.device
+        mask = mask_raw.to(hidden_device)
+        sel_hidden = out.last_hidden_state[:, :-1, :][mask]
+        n_tok = int(sel_hidden.shape[0])
+        if n_tok == 0:
+            return None
+
+        head_device = resolve_module_device(lm_head, fallback=hidden_device)
+        full_hidden_grad = torch.zeros_like(sel_hidden)
+        denom = float(n_tok) * float(batch_scale)
+        loss_weighted_sum = 0.0
+        t_tail_weighted_sum = 0.0
+        s_tail_weighted_sum = 0.0
+
+        for start in range(0, n_tok, chunk_sz):
+            end = min(start + chunk_sz, n_tok)
+            c_len = float(end - start)
+            hidden_chunk = (
+                sel_hidden[start:end].detach().to(device=head_device).requires_grad_(True)
+            )
+            t_ids_chunk = teacher_topk_ids[start:end].to(device=head_device)
+            t_lps_chunk = teacher_topk_logprobs[start:end].to(device=head_device)
+
+            raw_logits = lm_head(hidden_chunk).float()
+            logits_chunk = apply_logit_transforms_torch(
+                raw_logits,
+                logit_scale=logit_scale,
+                final_logit_softcapping=softcap,
+            )
+            chunk_mean_loss, st = compute_topk_aggregated_reverse_kl_loss(
+                logits_chunk,
+                t_ids_chunk,
+                t_lps_chunk,
+            )
+            ((chunk_mean_loss * c_len) / denom).backward()
+            assert hidden_chunk.grad is not None
+            full_hidden_grad[start:end] = hidden_chunk.grad.detach().to(
+                device=sel_hidden.device,
+                dtype=sel_hidden.dtype,
+            )
+            loss_weighted_sum += float(chunk_mean_loss.detach().item()) * c_len
+            t_tail_weighted_sum += st["mean_teacher_tail_mass"] * c_len
+            s_tail_weighted_sum += st["mean_student_tail_mass"] * c_len
+            del raw_logits, logits_chunk, chunk_mean_loss, hidden_chunk
+
+        sel_hidden.backward(full_hidden_grad)
+        return (
+            loss_weighted_sum / float(n_tok),
+            {
+                "mean_teacher_tail_mass": t_tail_weighted_sum / float(n_tok),
+                "mean_student_tail_mass": s_tail_weighted_sum / float(n_tok),
+                "n_tokens": float(n_tok),
+            },
+        )
+
+    out = student(input_ids=input_ids, attention_mask=attention_mask)
+    logits_all = out.logits if hasattr(out, "logits") else out
+    mask_fb = mask_raw.to(logits_all.device)
+    sel_logits = logits_all[:, :-1, :][mask_fb].float()
+    loss_t, st_fb = compute_topk_aggregated_reverse_kl_loss(
+        sel_logits,
+        teacher_topk_ids.to(sel_logits.device),
+        teacher_topk_logprobs.to(sel_logits.device),
+    )
+    (loss_t / float(batch_scale)).backward()
+    return (
+        float(loss_t.detach().item()),
+        {
+            "mean_teacher_tail_mass": st_fb["mean_teacher_tail_mass"],
+            "mean_student_tail_mass": st_fb["mean_student_tail_mass"],
+            "n_tokens": float(sel_logits.shape[0]),
+        },
+    )
 
 
 def run_sft_initialized_rollout_opd(
@@ -404,12 +694,14 @@ def run_sft_initialized_rollout_opd(
     student_tokenizer: Any | None = None,
     teacher_dir: Path | str | None = None,
     student_dir: Path | str | None = None,
+    allow_cross_tokenizer_experimental: bool = False,
     topk: int = 32,
     lr: float = 1e-5,
     lora_r: int = 64,
     grad_accum: int = 8,
     max_length: int = 12288,
     max_opt_steps: int | None = None,
+    chunk_sz: int = 256,
     rollout_gen_gpu_sec: float = 0.0,
     seed: int = 42,
     manifest_out: Path | str | None = None,
@@ -424,6 +716,8 @@ def run_sft_initialized_rollout_opd(
         raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
     if max_opt_steps is not None and max_opt_steps < 1:
         raise ValueError(f"max_opt_steps must be >= 1, got {max_opt_steps}")
+    if chunk_sz < 1:
+        raise ValueError(f"chunk_sz must be >= 1, got {chunk_sz}")
 
     rollouts_path = Path(rollouts_file)
     if not rollouts_path.is_file():
@@ -438,26 +732,28 @@ def run_sft_initialized_rollout_opd(
         eff_t_tok = (
             teacher_tokenizer
             if teacher_tokenizer is not None
-            else _DryRunFamilyTokenizer(detect_target_family(teacher_model), tokenizer_dir=t_dir)
+            else DryRunFamilyTokenizer(detect_target_family(teacher_model), tokenizer_dir=t_dir)
         )
         eff_s_tok = (
             student_tokenizer
             if student_tokenizer is not None
-            else _DryRunFamilyTokenizer(detect_target_family(student_model), tokenizer_dir=s_dir)
+            else DryRunFamilyTokenizer(detect_target_family(student_model), tokenizer_dir=s_dir)
         )
     else:
         if teacher_tokenizer is None or student_tokenizer is None:
             from transformers import AutoTokenizer  # type: ignore[import-not-found]
 
+            t_src = str(t_dir) if t_dir is not None else teacher_model
+            s_src = str(s_dir) if s_dir is not None else student_model
             eff_t_tok = (
                 teacher_tokenizer
                 if teacher_tokenizer is not None
-                else AutoTokenizer.from_pretrained(teacher_model, trust_remote_code=False)
+                else AutoTokenizer.from_pretrained(t_src, trust_remote_code=False)
             )
             eff_s_tok = (
                 student_tokenizer
                 if student_tokenizer is not None
-                else AutoTokenizer.from_pretrained(student_model, trust_remote_code=False)
+                else AutoTokenizer.from_pretrained(s_src, trust_remote_code=False)
             )
         else:
             eff_t_tok = teacher_tokenizer
@@ -468,6 +764,7 @@ def run_sft_initialized_rollout_opd(
         eff_s_tok,
         teacher_dir=t_dir,
         student_dir=s_dir,
+        allow_cross_tokenizer_experimental=allow_cross_tokenizer_experimental,
     )
 
     raw_bytes = rollouts_path.read_bytes()
@@ -476,7 +773,10 @@ def run_sft_initialized_rollout_opd(
 
     target_family = detect_target_family(student_model)
     kept_episodes: list[dict[str, Any]] = []
-    dropped_unpassed = 0
+    raw_kept_for_guard: list[dict[str, Any]] = []
+    dropped_malformed = 0
+    supervised_passed_episodes = 0
+    supervised_error_episodes = 0
     total_read = 0
     leaked_ids: set[str] = set()
 
@@ -484,17 +784,25 @@ def run_sft_initialized_rollout_opd(
         if not line.strip():
             continue
         total_read += 1
-        ep = json.loads(line)
+        raw_ep = json.loads(line)
+        ep = _coerce_trajectory_record_to_episode(raw_ep)
         tid = str(ep.get("task_id") or ep.get("episode_id") or "")
         if tid and tid in forbidden_ids:
             leaked_ids.add(tid)
             continue
-        if not _is_clean_passed_episode(ep):
-            dropped_unpassed += 1
+        if not _is_non_malformed_opd_episode(ep):
+            dropped_malformed += 1
             continue
-        kept_episodes.append(
-            normalize_episode_reasoning_for_family(ep, target_family=target_family)
-        )
+        normalized_ep = normalize_episode_reasoning_for_family(ep, target_family=target_family)
+        if not _is_non_malformed_opd_episode(normalized_ep):
+            dropped_malformed += 1
+            continue
+        if _is_clean_passed_episode(ep):
+            supervised_passed_episodes += 1
+        else:
+            supervised_error_episodes += 1
+        raw_kept_for_guard.append(ep)
+        kept_episodes.append(normalized_ep)
 
     if leaked_ids:
         raise RuntimeError(
@@ -503,9 +811,17 @@ def run_sft_initialized_rollout_opd(
         )
     if not kept_episodes:
         raise RuntimeError(
-            f"Zero verified passed==True episodes remained from {rollouts_path} "
-            f"(total_read={total_read}, dropped_unpassed={dropped_unpassed})"
+            f"Zero non-malformed episodes remained from {rollouts_path} "
+            f"(total_read={total_read}, dropped_malformed={dropped_malformed})"
         )
+
+    verify_trace_teacher_compatibility(
+        raw_kept_for_guard,
+        student_model=student_model,
+        target_family=target_family,
+        allow_cross_tokenizer_experimental=allow_cross_tokenizer_experimental,
+        dry_run_cpu=True,
+    )
 
     adapter_out_path = Path(adapter_out)
     manifest_out_path = Path(manifest_out) if manifest_out else None
@@ -526,12 +842,14 @@ def run_sft_initialized_rollout_opd(
             "teacher_model": teacher_model,
             "student_model": student_model,
             "target_family": target_family,
+            "allow_cross_tokenizer_experimental": bool(allow_cross_tokenizer_experimental),
             "init_adapter": str(init_adapter) if init_adapter else None,
             "rollouts_file": str(rollouts_path),
             "rollouts_sha256": rollouts_sha256,
             "adapter_out": str(adapter_out_path),
             "tokenizer_identity": tok_identity,
             "topk": topk,
+            "chunk_sz": chunk_sz,
             "lr": lr,
             "lora_r": lora_r,
             "grad_accum": grad_accum,
@@ -539,7 +857,9 @@ def run_sft_initialized_rollout_opd(
             "seed": seed,
             "total_read": total_read,
             "kept_episodes": len(kept_episodes),
-            "dropped_unpassed": dropped_unpassed,
+            "supervised_passed_episodes": supervised_passed_episodes,
+            "supervised_error_episodes": supervised_error_episodes,
+            "dropped_malformed": dropped_malformed,
             "opt_steps": planned_steps,
             "kl_approx_validation": kl_diag,
             "rollout_gen_gpu_sec": round(rollout_gen_gpu_sec, 4),
@@ -556,12 +876,12 @@ def run_sft_initialized_rollout_opd(
     import torch
     import torch.nn.functional as F
     from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
-    from transformers import AutoModelForCausalLM
 
     os.environ.setdefault("HF_HOME", str(Path("~/.cache/huggingface").expanduser()))
     if getattr(eff_s_tok, "pad_token_id", None) is None:
         eff_s_tok.pad_token = eff_s_tok.eos_token
 
+    # Supervise ALL non-malformed assistant turns (including failed <TRY> attempts!)
     prepared: list[dict[str, Any]] = []
     for ep in kept_episodes:
         segs = tokenize_per_user_turn_segments(
@@ -569,7 +889,7 @@ def run_sft_initialized_rollout_opd(
             eff_s_tok,
             max_length,
             disable_thinking=False,
-            mask_failed_try=True,
+            mask_failed_try=False,
         )
         for enc in segs:
             if any(lb != -100 for lb in enc["labels"]):
@@ -580,16 +900,16 @@ def run_sft_initialized_rollout_opd(
     # Phase 1: Teacher Top-K scoring on GPU, then free Teacher VRAM
     t_score_start = time.perf_counter()
     device_map = "auto" if torch.cuda.is_available() else "cpu"
-    teacher = AutoModelForCausalLM.from_pretrained(
+    teacher = load_causal_or_multimodal_lm(
         teacher_model,
         device_map=device_map,
-        dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        dtype="auto",
     )
     teacher.eval()
     teacher_device = next(teacher.parameters()).device
 
     val_sample_item: dict[str, Any] | None = None
-    val_teacher_rows: list[list[float]] | None = None
+    val_teacher_logprobs_cpu: Any | None = None
     scored_items: list[dict[str, Any]] = []
     with torch.no_grad():
         for item in prepared:
@@ -598,15 +918,15 @@ def run_sft_initialized_rollout_opd(
             lbl = torch.tensor([item["labels"]], dtype=torch.long, device=teacher_device)
             id_parts: list[Any] = []
             lp_parts: list[Any] = []
-            for logits_chunk in _iter_assistant_logits(teacher, inp, att, lbl):
+            for logits_chunk in _iter_assistant_logits(teacher, inp, att, lbl, chunk_sz=chunk_sz):
                 t_logp = F.log_softmax(logits_chunk, dim=-1)
                 eff_k = min(topk, int(t_logp.shape[-1]))
                 lp_k, id_k = torch.topk(t_logp, k=eff_k, dim=-1)
                 lp_parts.append(lp_k.detach().cpu())
                 id_parts.append(id_k.detach().cpu())
-                if val_teacher_rows is None:
+                if val_teacher_logprobs_cpu is None:
                     val_sample_item = item
-                    val_teacher_rows = logits_chunk[:32].detach().cpu().tolist()
+                    val_teacher_logprobs_cpu = t_logp[:32].detach().float().cpu()
             if id_parts:
                 scored_items.append(
                     {
@@ -621,12 +941,15 @@ def run_sft_initialized_rollout_opd(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # Phase 2: Student LoRA optimization
+    if not scored_items:
+        raise RuntimeError("Phase 1 Teacher scoring produced zero scored assistant segments.")
+
+    # Phase 2: Student LoRA optimization with detached per-chunk `[chunk_sz, H]` lm_head backward
     t_opt_start = time.perf_counter()
-    base_student = AutoModelForCausalLM.from_pretrained(
+    base_student = load_causal_or_multimodal_lm(
         student_model,
         device_map=device_map,
-        dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        dtype="auto",
     )
     base_student.config.use_cache = False
     if hasattr(base_student, "enable_input_require_grads"):
@@ -652,7 +975,7 @@ def run_sft_initialized_rollout_opd(
 
     student_device = next(student.parameters()).device
     kl_approx_validation: dict[str, Any] = {}
-    if val_sample_item is not None and val_teacher_rows is not None:
+    if val_sample_item is not None and val_teacher_logprobs_cpu is not None:
         student.eval()
         with torch.no_grad():
             inp = torch.tensor(
@@ -662,14 +985,18 @@ def run_sft_initialized_rollout_opd(
                 [val_sample_item["attention_mask"]], dtype=torch.long, device=student_device
             )
             lbl = torch.tensor([val_sample_item["labels"]], dtype=torch.long, device=student_device)
-            first_s = next(_iter_assistant_logits(student, inp, att, lbl), None)
+            first_s = next(_iter_assistant_logits(student, inp, att, lbl, chunk_sz=chunk_sz), None)
             if first_s is not None:
-                s_rows = first_s[: len(val_teacher_rows)].detach().cpu().tolist()
-                kl_approx_validation = validate_topk_vs_full_vocab_kl_stdlib(
-                    s_rows,
-                    val_teacher_rows,
-                    k=min(topk, len(val_teacher_rows[0])),
+                n_val = min(int(first_s.shape[0]), int(val_teacher_logprobs_cpu.shape[0]))
+                kl_approx_validation = validate_topk_vs_full_vocab_kl_torch(
+                    first_s[:n_val],
+                    val_teacher_logprobs_cpu[:n_val],
+                    k=topk,
                 )
+    if not kl_approx_validation or not kl_approx_validation.get("passed"):
+        raise RuntimeError(
+            f"Top-k Reverse-KL approximation failed threshold gate: {kl_approx_validation}"
+        )
 
     optimizer = torch.optim.AdamW(
         [p for p in student.parameters() if p.requires_grad],
@@ -702,15 +1029,21 @@ def run_sft_initialized_rollout_opd(
                     [item["attention_mask"]], dtype=torch.long, device=student_device
                 )
                 lbl = torch.tensor([item["labels"]], dtype=torch.long, device=student_device)
-                t_ids = item["teacher_topk_ids"].to(student_device)
-                t_lps = item["teacher_topk_logprobs"].to(student_device)
-                chunks = list(_iter_assistant_logits(student, inp, att, lbl, chunk_sz=10**9))
-                if not chunks:
+                bwd_res = _backward_detached_chunked_opd_loss(
+                    student,
+                    inp,
+                    att,
+                    lbl,
+                    item["teacher_topk_ids"],
+                    item["teacher_topk_logprobs"],
+                    batch_scale=batch_scale,
+                    chunk_sz=chunk_sz,
+                )
+                if bwd_res is None:
                     continue
-                loss_t, st = compute_topk_aggregated_reverse_kl_loss(chunks[0], t_ids, t_lps)
-                (loss_t / batch_scale).backward()
-                total_assistant_tokens += int(t_ids.shape[0])
-                batch_losses.append(float(loss_t.detach().item()))
+                item_loss, st = bwd_res
+                total_assistant_tokens += int(st["n_tokens"])
+                batch_losses.append(item_loss)
                 t_tails.append(st["mean_teacher_tail_mass"])
                 s_tails.append(st["mean_student_tail_mass"])
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
@@ -736,6 +1069,7 @@ def run_sft_initialized_rollout_opd(
         "teacher_model": teacher_model,
         "student_model": student_model,
         "target_family": target_family,
+        "allow_cross_tokenizer_experimental": bool(allow_cross_tokenizer_experimental),
         "init_adapter": str(init_adapter) if init_adapter else None,
         "rollouts_file": str(rollouts_path),
         "rollouts_sha256": rollouts_sha256,
@@ -743,6 +1077,7 @@ def run_sft_initialized_rollout_opd(
         "merged_out": str(merged_out) if merged_out else None,
         "tokenizer_identity": tok_identity,
         "topk": topk,
+        "chunk_sz": chunk_sz,
         "lr": lr,
         "lora_r": lora_r,
         "grad_accum": grad_accum,
@@ -750,7 +1085,9 @@ def run_sft_initialized_rollout_opd(
         "seed": seed,
         "total_read": total_read,
         "kept_episodes": len(kept_episodes),
-        "dropped_unpassed": dropped_unpassed,
+        "supervised_passed_episodes": supervised_passed_episodes,
+        "supervised_error_episodes": supervised_error_episodes,
+        "dropped_malformed": dropped_malformed,
         "active_segments": len(scored_items),
         "total_assistant_tokens": total_assistant_tokens,
         "opt_steps": opt_steps,
@@ -788,7 +1125,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--manifest-out", default="")
     ap.add_argument("--teacher-dir", default="")
     ap.add_argument("--student-dir", default="")
+    ap.add_argument(
+        "--allow-cross-tokenizer-experimental",
+        action="store_true",
+        help="Allow experimental cross-tokenizer runs while recording discrepancies",
+    )
     ap.add_argument("--topk", type=int, default=32)
+    ap.add_argument("--chunk-sz", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--lora-r", type=int, default=64)
     ap.add_argument("--grad-accum", type=int, default=8)
@@ -813,7 +1156,9 @@ def main(argv: list[str] | None = None) -> None:
         manifest_out=Path(args.manifest_out) if args.manifest_out else None,
         teacher_dir=Path(args.teacher_dir) if args.teacher_dir else None,
         student_dir=Path(args.student_dir) if args.student_dir else None,
+        allow_cross_tokenizer_experimental=bool(args.allow_cross_tokenizer_experimental),
         topk=args.topk,
+        chunk_sz=args.chunk_sz,
         lr=args.lr,
         lora_r=args.lora_r,
         grad_accum=args.grad_accum,

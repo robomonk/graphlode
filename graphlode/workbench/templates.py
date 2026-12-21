@@ -1519,7 +1519,7 @@ def render_brain_page(
     operator_actor: str | None = None,
     operator_role: str = "SDM_ADMIN",
 ) -> str:
-    """Render Screen D: v2.0.0 Sovereign Company Brain Customer Validation Workbench."""
+    """Render Screen D: v2.2.0 Sovereign Company Brain Customer Validation Workbench."""
     is_admin = operator_role == "SDM_ADMIN"
     p50_label = (
         f"{state.kpis.savepoint_p50_ms:.2f} ms"

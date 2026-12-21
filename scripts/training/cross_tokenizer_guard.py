@@ -6,14 +6,20 @@ Zero GPU (`torch`, `transformers`, `peft`) or `httpx` imports at module load tim
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from graphlode.runtime.vllm_client import split_thinking_and_output
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from graphlode.runtime.vllm_client import split_thinking_and_output  # noqa: E402
 
 TargetFamily = Literal["qwen3_5", "gemma4", "qwen3"]
 VALID_TARGET_FAMILIES: frozenset[str] = frozenset({"qwen3_5", "gemma4", "qwen3"})
@@ -63,6 +69,28 @@ _TOOL_RESPONSE_WRAP_RE = re.compile(
     r"|<tool_response>\s*(.*?)\s*</tool_response>",
     re.DOTALL | re.IGNORECASE,
 )
+_NON_MODEL_ORIGINS: frozenset[str] = frozenset(
+    {
+        "",
+        "trajectory_sink",
+        "human_operator",
+        "deterministic_savepoint",
+        "unknown",
+        "none",
+    }
+)
+_OTHER_KNOWN_FAMILIES: tuple[str, ...] = (
+    "llama",
+    "mistral",
+    "mixtral",
+    "deepseek",
+    "qwen2",
+    "claude",
+    "gpt-",
+    "phi-",
+    "command-r",
+    "yi-",
+)
 
 
 class CrossTokenizerMismatchError(ValueError):
@@ -77,6 +105,76 @@ def detect_target_family(model_name: str) -> TargetFamily:
     if "qwen3.5" in low or "qwen3_5" in low or "qwen-3.5" in low:
         return "qwen3_5"
     return "qwen3"
+
+
+def detect_explicit_model_family(model_name: str) -> str | None:
+    """Detect explicit LLM family from trace metadata, returning `None` for non-model origins."""
+    low = model_name.strip().lower()
+    if low in _NON_MODEL_ORIGINS:
+        return None
+    if "gemma" in low:
+        return "gemma4"
+    if "qwen3.5" in low or "qwen3_5" in low or "qwen-3.5" in low:
+        return "qwen3_5"
+    if "qwen3" in low or "qwen_3" in low or "qwen-3" in low:
+        return "qwen3"
+    for other in _OTHER_KNOWN_FAMILIES:
+        if other in low:
+            return f"other:{other}"
+    return None
+
+
+class DryRunFamilyTokenizer:
+    """Zero-dependency family-keyed tokenizer used strictly during `--dry-run-cpu` checks."""
+
+    def __init__(self, family: TargetFamily, *, tokenizer_dir: Path | None = None) -> None:
+        if tokenizer_dir is not None and (tokenizer_dir / "tokenizer.json").is_file():
+            data = json.loads((tokenizer_dir / "tokenizer.json").read_text(encoding="utf-8"))
+            raw_vocab = (data.get("model") or {}).get("vocab") or {}
+            self._vocab: dict[str, int] = {str(k): int(v) for k, v in raw_vocab.items()}
+            self._added: dict[str, int] = {
+                str(item["content"]): int(item["id"])
+                for item in (data.get("added_tokens") or [])
+                if isinstance(item, Mapping) and "content" in item and "id" in item
+            }
+            for k, v in self._added.items():
+                self._vocab.setdefault(k, v)
+        elif family == "gemma4":
+            self._vocab = {
+                "<pad>": 0,
+                "<bos>": 2,
+                "<eos>": 1,
+                "<|turn>": 105,
+                "<turn|>": 106,
+                "<|thought|>": 107,
+                "<thought|>": 108,
+                "approve": 200,
+                "hold": 201,
+            }
+            self._added = {"<|turn>": 105, "<turn|>": 106, "<|thought|>": 107, "<thought|>": 108}
+        else:
+            base_size = 248320 if family == "qwen3_5" else 151936
+            self._vocab = {
+                "<|endoftext|>": 0,
+                "<|im_start|>": 1,
+                "<|im_end|>": 2,
+                "assistant\n": 3,
+                "<think>": 4,
+                "</think>": 5,
+                f"<{family}_sentinel>": base_size - 1,
+            }
+            self._added = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 4, "</think>": 5}
+
+        self.vocab_size = len(self._vocab)
+        self.pad_token_id = 0
+        self.bos_token_id = 2 if family == "gemma4" else None
+        self.eos_token_id = 1 if family == "gemma4" else 2
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
+
+    def get_added_vocab(self) -> dict[str, int]:
+        return dict(self._added)
 
 
 def _sha256_file(path: Path) -> str:
@@ -226,6 +324,7 @@ def verify_exact_tokenizer_identity(
     return {
         "exact_vocab_match": exact_match,
         "opd_eligible": exact_match,
+        "allow_cross_tokenizer_experimental": bool(allow_cross_tokenizer_experimental),
         "teacher_vocab_size": t_vocab_size,
         "student_vocab_size": s_vocab_size,
         "mismatched_tokens_count": len(mismatched_tokens),
@@ -237,6 +336,95 @@ def verify_exact_tokenizer_identity(
         "student_tokenizer_config_sha256": student_cfg_sha,
         "discrepancies": discrepancies,
     }
+
+
+def verify_trace_teacher_compatibility(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    student_model: str,
+    target_family: TargetFamily,
+    teacher_model: str | None = None,
+    teacher_dir: Path | None = None,
+    student_dir: Path | None = None,
+    teacher_tokenizer: Any | None = None,
+    student_tokenizer: Any | None = None,
+    allow_cross_tokenizer_experimental: bool = False,
+    dry_run_cpu: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce pre-flight family & tokenizer parity across CLI teacher args and trace metadata."""
+    tok_report: dict[str, Any] | None = None
+    clean_t_model = (teacher_model or "").strip()
+
+    if teacher_tokenizer is not None and student_tokenizer is not None:
+        tok_report = verify_exact_tokenizer_identity(
+            teacher_tokenizer,
+            student_tokenizer,
+            teacher_dir=teacher_dir,
+            student_dir=student_dir,
+            allow_cross_tokenizer_experimental=allow_cross_tokenizer_experimental,
+        )
+    elif clean_t_model or teacher_dir is not None:
+        t_fam = detect_target_family(clean_t_model) if clean_t_model else target_family
+        if dry_run_cpu:
+            eff_t = (
+                teacher_tokenizer
+                if teacher_tokenizer is not None
+                else DryRunFamilyTokenizer(t_fam, tokenizer_dir=teacher_dir)
+            )
+            eff_s = (
+                student_tokenizer
+                if student_tokenizer is not None
+                else DryRunFamilyTokenizer(target_family, tokenizer_dir=student_dir)
+            )
+        else:
+            from transformers import AutoTokenizer  # type: ignore[import-not-found]
+
+            t_src = str(teacher_dir) if teacher_dir is not None else clean_t_model
+            s_src = str(student_dir) if student_dir is not None else student_model
+            eff_t = (
+                teacher_tokenizer
+                if teacher_tokenizer is not None
+                else AutoTokenizer.from_pretrained(t_src, trust_remote_code=False)
+            )
+            eff_s = (
+                student_tokenizer
+                if student_tokenizer is not None
+                else AutoTokenizer.from_pretrained(s_src, trust_remote_code=False)
+            )
+        tok_report = verify_exact_tokenizer_identity(
+            eff_t,
+            eff_s,
+            teacher_dir=teacher_dir,
+            student_dir=student_dir,
+            allow_cross_tokenizer_experimental=allow_cross_tokenizer_experimental,
+        )
+
+    if not allow_cross_tokenizer_experimental:
+        for ep in episodes:
+            harvest_cfg = ep.get("offline_harvest_config")
+            harvest_teacher = (
+                str(harvest_cfg.get("teacher_model") or "")
+                if isinstance(harvest_cfg, Mapping)
+                else ""
+            )
+            for field_label, raw_model in (
+                ("teacher_model", str(ep.get("teacher_model") or "")),
+                ("offline_harvest_config.teacher_model", harvest_teacher),
+                ("model", str(ep.get("model") or "")),
+            ):
+                if not raw_model.strip():
+                    continue
+                attr_fam = detect_explicit_model_family(raw_model)
+                if attr_fam is not None and attr_fam != target_family:
+                    tid = str(ep.get("task_id") or ep.get("episode_id") or "<unknown>")
+                    raise CrossTokenizerMismatchError(
+                        f"Cross-family teacher trace rejected fail-closed on task {tid!r}: "
+                        f"{field_label}={raw_model!r} (family={attr_fam!r}) mismatches student "
+                        f"{student_model!r} (family={target_family!r}). Pass "
+                        "--allow-cross-tokenizer-experimental to override."
+                    )
+
+    return tok_report
 
 
 def _coerce_scalar_value(raw: str) -> Any:
@@ -256,19 +444,24 @@ def _coerce_scalar_value(raw: str) -> Any:
     return val
 
 
-def _canonical_json_args(raw_args: Any) -> str:
+def deserialize_tool_arguments_dict(raw_args: Any) -> dict[str, Any]:
+    """Normalize `tool_calls[].function.arguments` into a JSON-safe `dict` for HF templates."""
+    if isinstance(raw_args, Mapping):
+        return dict(json.loads(json.dumps(dict(raw_args), sort_keys=True, default=str)))
     if isinstance(raw_args, str):
         stripped = raw_args.strip()
         if not stripped:
-            return "{}"
+            return {}
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError:
-            return json.dumps({"raw": stripped}, sort_keys=True, ensure_ascii=False)
-        return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+            return {"raw": stripped}
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+        return {"value": parsed}
     if raw_args is None:
-        return "{}"
-    return json.dumps(raw_args, sort_keys=True, ensure_ascii=False, default=str)
+        return {}
+    return {"value": json.loads(json.dumps(raw_args, default=str))}
 
 
 def _normalize_tool_call_entry(
@@ -291,7 +484,7 @@ def _normalize_tool_call_entry(
         "type": "function",
         "function": {
             "name": fn_name,
-            "arguments": _canonical_json_args(raw_args),
+            "arguments": deserialize_tool_arguments_dict(raw_args),
         },
     }
 
@@ -313,7 +506,7 @@ def _parse_tool_call_payload(blob: str, *, default_id: str) -> dict[str, Any] | 
             "type": "function",
             "function": {
                 "name": fn_name,
-                "arguments": _canonical_json_args(args),
+                "arguments": deserialize_tool_arguments_dict(args),
             },
         }
 
@@ -330,7 +523,7 @@ def _parse_tool_call_payload(blob: str, *, default_id: str) -> dict[str, Any] | 
             "type": "function",
             "function": {
                 "name": fn_name,
-                "arguments": _canonical_json_args(parsed_gemma),
+                "arguments": deserialize_tool_arguments_dict(parsed_gemma),
             },
         }
 
@@ -349,6 +542,17 @@ def _strip_control_tokens(text: str, *, assistant: bool = False) -> str:
     if assistant:
         cleaned = _ASSISTANT_STRAY_TAG_RE.sub("", cleaned)
     return cleaned.strip()
+
+
+def _append_unique_thought(parts: list[str], candidate: str) -> None:
+    cleaned = candidate.strip()
+    if not cleaned:
+        return
+    norm_cand = re.sub(r"\s+", " ", cleaned)
+    for existing in parts:
+        if re.sub(r"\s+", " ", existing) == norm_cand:
+            return
+    parts.append(cleaned)
 
 
 def render_canonical_episode_for_student(
@@ -398,27 +602,20 @@ def render_canonical_episode_for_student(
             canonical.append(out_other)
             continue
 
-        # 1. Extract alternate channel thoughts + core vllm_client multi-family thoughts
-        alt_thoughts: list[str] = []
+        # 1. Extract and deduplicate thoughts across inline tags and reasoning_content/thinking
+        thought_parts: list[str] = []
         for alt_m in _CHANNEL_OR_ALT_THOUGHT_RE.finditer(raw_content):
             body = next((g for g in alt_m.groups() if g is not None), "")
-            cleaned_alt = _strip_control_tokens(body, assistant=True)
-            if cleaned_alt:
-                alt_thoughts.append(cleaned_alt)
+            _append_unique_thought(thought_parts, _strip_control_tokens(body, assistant=True))
         pre_cleaned = _CHANNEL_OR_ALT_THOUGHT_RE.sub("", raw_content)
-        extra_rc_parts: list[str] = list(alt_thoughts)
         for field_name in ("reasoning_content", "thinking", "reasoning"):
             extra = raw_msg.get(field_name)
             if isinstance(extra, str):
-                cleaned_extra = _strip_control_tokens(extra, assistant=True)
-                if cleaned_extra and cleaned_extra not in extra_rc_parts:
-                    extra_rc_parts.append(cleaned_extra)
+                _append_unique_thought(thought_parts, _strip_control_tokens(extra, assistant=True))
 
-        non_thought, extracted_trace = split_thinking_and_output(
-            pre_cleaned,
-            reasoning_content="\n\n".join(extra_rc_parts) if extra_rc_parts else None,
-        )
-        reasoning = _strip_control_tokens(extracted_trace, assistant=True)
+        non_thought, inline_trace = split_thinking_and_output(pre_cleaned)
+        _append_unique_thought(thought_parts, _strip_control_tokens(inline_trace, assistant=True))
+        reasoning = "\n\n".join(thought_parts).strip()
 
         # 2. Extract native tool_calls first, then fallback markup outside thoughts
         normalized_calls: list[dict[str, Any]] = []
@@ -429,7 +626,10 @@ def render_canonical_episode_for_student(
                 if isinstance(tc, Mapping):
                     norm = _normalize_tool_call_entry(tc, default_id=f"call_{msg_idx}_{k}")
                     if norm is not None:
-                        sig = (norm["function"]["name"], norm["function"]["arguments"])
+                        sig = (
+                            norm["function"]["name"],
+                            json.dumps(norm["function"]["arguments"], sort_keys=True),
+                        )
                         seen_signatures.add(sig)
                         normalized_calls.append(norm)
 
@@ -443,7 +643,10 @@ def render_canonical_episode_for_student(
                 default_id=f"call_{msg_idx}_{len(normalized_calls)}",
             )
             if parsed is not None:
-                sig = (parsed["function"]["name"], parsed["function"]["arguments"])
+                sig = (
+                    parsed["function"]["name"],
+                    json.dumps(parsed["function"]["arguments"], sort_keys=True),
+                )
                 if sig not in seen_signatures:
                     seen_signatures.add(sig)
                     normalized_calls.append(parsed)
@@ -453,8 +656,9 @@ def render_canonical_episode_for_student(
 
         out_asst: dict[str, Any] = {"role": "assistant"}
         if target_family in {"qwen3_5", "qwen3"}:
+            # Emit inline <think>...</think> WITHOUT setting reasoning_content simultaneously,
+            # preventing HF Qwen3/Qwen3.5 Jinja templates from emitting duplicate <think> blocks!
             if reasoning:
-                out_asst["reasoning_content"] = reasoning
                 out_asst["content"] = (
                     f"<think>\n{reasoning}\n</think>\n{visible_content}"
                     if visible_content
@@ -466,7 +670,6 @@ def render_canonical_episode_for_student(
             out_asst["content"] = visible_content
             if reasoning:
                 out_asst["thinking"] = reasoning
-                out_asst["reasoning_content"] = reasoning
 
         if normalized_calls:
             out_asst["tool_calls"] = normalized_calls
@@ -475,11 +678,58 @@ def render_canonical_episode_for_student(
     return canonical
 
 
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Graphlode Offline Exact Cross-Tokenizer Identity Guard (ESC-10)"
+    )
+    ap.add_argument("--teacher-model", required=True)
+    ap.add_argument("--student-model", required=True)
+    ap.add_argument("--teacher-dir", default="")
+    ap.add_argument("--student-dir", default="")
+    ap.add_argument(
+        "--allow-cross-tokenizer-experimental",
+        action="store_true",
+        help="Allow experimental cross-tokenizer runs while recording discrepancies",
+    )
+    ap.add_argument("--dry-run-cpu", action="store_true")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any]:
+    args = build_arg_parser().parse_args(argv)
+    t_dir = Path(args.teacher_dir) if args.teacher_dir else None
+    s_dir = Path(args.student_dir) if args.student_dir else None
+    s_fam = detect_target_family(args.student_model)
+    report = verify_trace_teacher_compatibility(
+        (),
+        student_model=args.student_model,
+        target_family=s_fam,
+        teacher_model=args.teacher_model,
+        teacher_dir=t_dir,
+        student_dir=s_dir,
+        allow_cross_tokenizer_experimental=bool(args.allow_cross_tokenizer_experimental),
+        dry_run_cpu=bool(args.dry_run_cpu),
+    )
+    assert report is not None
+    print(json.dumps(report, indent=2), flush=True)
+    return report
+
+
 __all__ = [
-    " VALID_TARGET_FAMILIES".strip(),
+    "VALID_TARGET_FAMILIES",
     "CrossTokenizerMismatchError",
+    "DryRunFamilyTokenizer",
     "TargetFamily",
+    "build_arg_parser",
+    "deserialize_tool_arguments_dict",
+    "detect_explicit_model_family",
     "detect_target_family",
+    "main",
     "render_canonical_episode_for_student",
     "verify_exact_tokenizer_identity",
+    "verify_trace_teacher_compatibility",
 ]
+
+
+if __name__ == "__main__":
+    main()

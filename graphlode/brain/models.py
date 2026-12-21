@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 contracts for Graphlode v2.0.0 Sovereign Company Brain (`graphlode_brain`)."""
+"""Strict Pydantic v2 contracts for Graphlode v2.2.0 Sovereign Company Brain (`graphlode_brain`)."""
 
 from __future__ import annotations
 

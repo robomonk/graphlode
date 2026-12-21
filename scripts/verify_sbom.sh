@@ -302,16 +302,16 @@ for svc in sandbox-vlan worker-vlan; do
         exit 1
     fi
 done
-# Verify schema_migrations >= 15, schema_functions >= 7, and graphlode_brain FORCE RLS inside private-vlan DB
+# Verify schema_migrations >= 16, schema_functions >= 7, and graphlode_brain FORCE RLS (>= 8 tables) inside private-vlan DB
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
     sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM graphlode.schema_migrations;"' \
-    | awk '{ if ($1+0 < 15) exit 1; }'
+    | awk '{ if ($1+0 < 16) exit 1; }'
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
     sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM graphlode_ops.schema_functions;"' \
     | awk '{ if ($1+0 < 7) exit 1; }'
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T db-vlan \
     sh -c 'PGPASSWORD="${POSTGRES_PASSWORD}" psql -w -h /var/run/postgresql -U graphlode_migrator -d graphlode -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '\''graphlode_brain'\'' AND c.relkind = '\''r'\'' AND c.relrowsecurity AND c.relforcerowsecurity;"' \
-    | awk '{ if ($1+0 < 7) exit 1; }'
+    | awk '{ if ($1+0 < 8) exit 1; }'
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T sandbox-vlan \
     python -c '
 import os, urllib.error, urllib.request
@@ -340,6 +340,6 @@ for url, method, headers, expected in (
 '
 docker compose --env-file "${EPHEMERAL_ENV}" --profile private-vlan exec -T sandbox-vlan \
     graphlode-api --check-health --url http://127.0.0.1:8000/rpc/v1/sandbox/health
-echo "  OK: private-vlan verified under Internal==true, 0 host ports, worker-vlan isolation, ReadonlyRootfs==true, CapDrop==['ALL'], schema_migrations>=15, schema_functions>=7, graphlode_brain FORCE RLS, sidecar token isolation, 404 /docs, 401 unauth, and authenticated HTTP health."
+echo "  OK: private-vlan verified under Internal==true, 0 host ports, worker-vlan isolation, ReadonlyRootfs==true, CapDrop==['ALL'], schema_migrations>=16, schema_functions>=7, graphlode_brain FORCE RLS>=8, sidecar token isolation, 404 /docs, 401 unauth, and authenticated HTTP health."
 
 echo "ALL SBOM, TOOLCHAIN, CVE, SECRET, FAIL-CLOSED AUTH, AND NETWORK PROFILE GATES PASSED."

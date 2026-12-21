@@ -13,9 +13,11 @@ Invariants enforced (`Review Focus #5`):
      catalog and org-hub `node_type`s (`Product`, `User`, `Queue`, `Territory`, `KnowledgeDoc`,
      `Department`, `WorkCenter`, `Plant`, `Role`, `Issue`, `Warehouse`, `PolicyDoc`) from
      bridging distinct customer/supplier/order subgraphs—and unioning operational nodes across
-     direct operational edges, shared `external_id`, and shared `account_id` / operational FK
-     references so **ZERO operational `node_id`, `external_id`, or `account_id` overlaps**
-     between `bootstrap_train.jsonl` (`~80%`) and `bootstrap_cert_holdout.jsonl` (`~20%`).
+     direct operational edges, shared `external_id`, duplicate org/contact `display_name`s, and
+     ANY scalar string/int attribute matching another operational node's `node_id` or `external_id`
+     (plus post-synthesis serialized JSONL token verification) so **ZERO operational `node_id`,
+     `external_id`, or `account_id` overlaps** between `bootstrap_train.jsonl` and
+     `bootstrap_cert_holdout.jsonl`.
   3. Synthesizes diverse multi-hop (`6-15` target DFSDT hops) whole-company tasks across
      `approval_mandate`, `governed_handoff`, `stage_transition`, `external_portal_privacy`, and
      `ops_graph_analytics`, stamping `offline_validator_gate`, `teacher_model`, and
@@ -28,6 +30,7 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -42,6 +45,7 @@ if _REPO_ROOT not in sys.path:
 
 from psycopg_pool import ConnectionPool  # noqa: E402
 
+from graphlode.brain.gateway import _is_internal_only_flag  # noqa: E402
 from graphlode.brain.models import (  # noqa: E402
     BrainProcessMapRecord,
     BrainRuleRecord,
@@ -62,7 +66,6 @@ SHARED_HUB_OR_CATALOG_NODE_TYPES: frozenset[str] = frozenset(
         "knowledgedoc",
         "department",
         "workcenter",
-        "work_center",
         "plant",
         "role",
         "issue",
@@ -72,6 +75,9 @@ SHARED_HUB_OR_CATALOG_NODE_TYPES: frozenset[str] = frozenset(
 )
 ACCOUNT_ANCHOR_NODE_TYPES: frozenset[str] = frozenset(
     {"account", "customer", "supplier", "vendor", "partner"}
+)
+DUP_DISPLAY_NAME_NODE_TYPES: frozenset[str] = ACCOUNT_ANCHOR_NODE_TYPES | frozenset(
+    {"contact", "organization", "company", "client", "buyer"}
 )
 OPERATIONAL_FK_KEYS: tuple[str, ...] = (
     "account_id",
@@ -83,10 +89,18 @@ OPERATIONAL_FK_KEYS: tuple[str, ...] = (
     "opportunity_id",
     "order_id",
     "purchase_order_id",
+    "po_id",
+    "invoice_id",
     "quote_id",
     "agreement_id",
     "case_id",
     "work_order_id",
+    "capa_id",
+    "eco_id",
+    "batch_id",
+    "lot_id",
+    "rma_id",
+    "shipment_id",
     "parent_id",
 )
 TASK_FAMILIES: tuple[str, ...] = (
@@ -95,6 +109,11 @@ TASK_FAMILIES: tuple[str, ...] = (
     "stage_transition",
     "external_portal_privacy",
     "ops_graph_analytics",
+)
+_CORP_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:pty\.?\s+ltd\.?|pty|ltd\.?|limited|inc\.?|incorporated|corp\.?|corporation|"
+    r"llc|plc|gmbh|holdings|group))+$",
+    re.IGNORECASE,
 )
 
 
@@ -150,8 +169,42 @@ class _UnionFind:
 
 
 def _is_shared_hub_type(node_type: str) -> bool:
-    norm = node_type.strip().lower().replace("-", "").replace(" ", "")
+    norm = node_type.strip().lower().replace("-", "").replace(" ", "").replace("_", "")
     return norm in SHARED_HUB_OR_CATALOG_NODE_TYPES
+
+
+def _scalar_tokens_from_value(value: Any) -> list[str]:
+    """Extract scalar string or integer tokens (excluding booleans) from attribute values."""
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, int):
+        return [str(value)]
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        out: list[str] = []
+        for elem in value[:32]:
+            if isinstance(elem, bool) or elem is None:
+                continue
+            if isinstance(elem, str) and elem.strip():
+                out.append(elem.strip())
+            elif isinstance(elem, int):
+                out.append(str(elem))
+        return out
+    return []
+
+
+def _normalize_org_or_contact_name(display_name: str, *, is_org: bool) -> list[str]:
+    collapsed = re.sub(r"\s+", " ", display_name.strip().lower())
+    if len(collapsed) < 4:
+        return []
+    forms = [collapsed]
+    if is_org:
+        stemmed = _CORP_SUFFIX_RE.sub("", collapsed).strip()
+        if len(stemmed) >= 4 and stemmed not in forms:
+            forms.append(stemmed)
+    return forms
 
 
 def _extract_node_account_keys(node: _RawNode) -> set[str]:
@@ -161,9 +214,8 @@ def _extract_node_account_keys(node: _RawNode) -> set[str]:
         if node.external_id.strip():
             keys.add(node.external_id.strip())
     for fk in ("account_id", "customer_id", "supplier_id", "vendor_id", "partner_id"):
-        val = node.attributes.get(fk)
-        if isinstance(val, str) and val.strip():
-            keys.add(val.strip())
+        for tok in _scalar_tokens_from_value(node.attributes.get(fk)):
+            keys.add(tok)
     return keys
 
 
@@ -177,6 +229,12 @@ def _partition_operational_components(
     if not op_nodes:
         return [], hub_nodes
 
+    hub_identifiers: set[str] = set()
+    for h in hub_nodes:
+        hub_identifiers.add(h.node_id)
+        if h.external_id.strip():
+            hub_identifiers.add(h.external_id.strip())
+
     op_by_id = {n.node_id: n for n in op_nodes}
     uf = _UnionFind(sorted(op_by_id))
 
@@ -185,29 +243,65 @@ def _partition_operational_components(
         if src_id in op_by_id and dst_id in op_by_id:
             uf.union(src_id, dst_id)
 
-    # 2. Union operational nodes sharing external_id or matching another operational node's ID
-    by_ext_id: dict[str, list[str]] = defaultdict(list)
+    # 2. Index every operational node_id and non-hub external_id, unioning exact duplicates
+    op_nids_by_identifier: dict[str, list[str]] = defaultdict(list)
     for n in op_nodes:
-        if n.external_id.strip():
-            by_ext_id[n.external_id.strip()].append(n.node_id)
-    for matching_nids in by_ext_id.values():
+        op_nids_by_identifier[n.node_id].append(n.node_id)
+        ext = n.external_id.strip()
+        if ext and ext not in hub_identifiers:
+            op_nids_by_identifier[ext].append(n.node_id)
+    for matching_nids in op_nids_by_identifier.values():
         first = matching_nids[0]
         for other in matching_nids[1:]:
             uf.union(first, other)
 
-    # 3. Union operational nodes sharing ANY operational FK or account identifier
+    # 3. Union whenever ANY scalar attribute value (str or int) matches another operational node's
+    #    node_id or external_id (catching open-domain FKs like po_id, invoice_id, capa_id, eco_id,
+    #    batch_id, lot_id, rma_id, etc.) while ignoring shared hub identifiers!
+    for n in op_nodes:
+        for attr_val in n.attributes.values():
+            for tok in _scalar_tokens_from_value(attr_val):
+                if tok in hub_identifiers:
+                    continue
+                targets = op_nids_by_identifier.get(tok)
+                if targets:
+                    for tgt_nid in targets:
+                        uf.union(n.node_id, tgt_nid)
+            if isinstance(attr_val, Mapping):
+                for nested_val in attr_val.values():
+                    for tok in _scalar_tokens_from_value(nested_val):
+                        if tok in hub_identifiers:
+                            continue
+                        targets = op_nids_by_identifier.get(tok)
+                        if targets:
+                            for tgt_nid in targets:
+                                uf.union(n.node_id, tgt_nid)
+
+    # 4. Union sibling operational records sharing orphan operational FK identifiers
     by_fk_token: dict[str, list[str]] = defaultdict(list)
     for n in op_nodes:
-        by_fk_token[n.node_id].append(n.node_id)
-        if n.external_id.strip():
-            by_fk_token[n.external_id.strip()].append(n.node_id)
         for fk in OPERATIONAL_FK_KEYS:
-            val = n.attributes.get(fk)
-            if isinstance(val, str) and val.strip():
-                by_fk_token[val.strip()].append(n.node_id)
+            for tok in _scalar_tokens_from_value(n.attributes.get(fk)):
+                if tok not in hub_identifiers:
+                    by_fk_token[tok].append(n.node_id)
     for linked_nids in by_fk_token.values():
         first = linked_nids[0]
         for other in linked_nids[1:]:
+            uf.union(first, other)
+
+    # 5. Union duplicate operational org/contact nodes sharing normalized display_name
+    by_norm_name: dict[str, list[str]] = defaultdict(list)
+    for n in op_nodes:
+        nt_low = n.node_type.strip().lower()
+        if nt_low in DUP_DISPLAY_NAME_NODE_TYPES:
+            for norm_form in _normalize_org_or_contact_name(
+                n.display_name,
+                is_org=(nt_low in ACCOUNT_ANCHOR_NODE_TYPES),
+            ):
+                by_norm_name[norm_form].append(n.node_id)
+    for same_name_nids in by_norm_name.values():
+        first = same_name_nids[0]
+        for other in same_name_nids[1:]:
             uf.union(first, other)
 
     grouped: dict[str, list[_RawNode]] = defaultdict(list)
@@ -218,10 +312,14 @@ def _partition_operational_components(
     for idx, root_id in enumerate(sorted(grouped)):
         members = tuple(sorted(grouped[root_id], key=lambda x: x.node_id))
         nids = frozenset(m.node_id for m in members)
-        eids = frozenset(m.external_id for m in members if m.external_id.strip())
+        eids = frozenset(
+            m.external_id.strip()
+            for m in members
+            if m.external_id.strip() and m.external_id.strip() not in hub_identifiers
+        )
         acct_ids: set[str] = set()
         for m in members:
-            acct_ids.update(_extract_node_account_keys(m))
+            acct_ids.update(k for k in _extract_node_account_keys(m) if k not in hub_identifiers)
         components.append(
             _OperationalComponent(
                 component_id=f"comp_{idx:04d}_{hashlib.sha256(root_id.encode('utf-8')).hexdigest()[:8]}",
@@ -232,6 +330,27 @@ def _partition_operational_components(
             )
         )
     return components, hub_nodes
+
+
+def _assert_zero_serialized_holdout_leakage(
+    train_text: str,
+    *,
+    holdout_nids: frozenset[str],
+    holdout_eids: frozenset[str],
+    holdout_accts: frozenset[str],
+) -> None:
+    """Scan serialized `bootstrap_train.jsonl` fail-closed for any holdout operational token."""
+    holdout_tokens = sorted(
+        tok
+        for tok in (holdout_nids | holdout_eids | holdout_accts)
+        if tok and not (tok.isdigit() and len(tok) < 3)
+    )
+    for tok in holdout_tokens:
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])", train_text):
+            raise RuntimeError(
+                f"FATAL: Serialized split leakage detected — holdout operational token "
+                f"{tok!r} appeared in bootstrap_train.jsonl!"
+            )
 
 
 def _build_dfsdt_milestone_plan(family: str, target_hops: int) -> list[str]:
@@ -389,7 +508,6 @@ def _synthesize_split_tasks(
             process_id=chosen_proc.process_id if chosen_proc is not None else None,
         )
 
-        # Keep ALL entity references strictly inside `comp` (or same-split peer component)!
         referenced_nodes = list(comp.nodes)
         op_nids = sorted({n.node_id for n in referenced_nodes})
         op_eids = sorted({n.external_id for n in referenced_nodes if n.external_id.strip()})
@@ -400,10 +518,34 @@ def _synthesize_split_tasks(
 
         caller_context: dict[str, Any] = {"caller_is_external": False}
         expected_allowed = True
-        verify_payload: dict[str, Any] = dict(primary_node.attributes)
-        verify_payload.setdefault("subject_id", primary_node.external_id)
+        base_payload: dict[str, Any] = dict(primary_node.attributes)
+        base_payload.setdefault("subject_id", primary_node.external_id)
+        verify_payload: dict[str, Any] | None = base_payload
+        access_check: dict[str, Any] | None = None
+        forbidden_substrings: list[str] = []
+
+        # Ensure baseline non-negative payloads satisfy simple field_cmp rules unless probing a hold
+        if (
+            rule is not None
+            and rule.ast_predicate.get("op") == "field_cmp"
+            and verify_payload is not None
+        ):
+            path = rule.ast_predicate.get("path") or ["discount_pct"]
+            fld = str(path[0]) if isinstance(path, Sequence) and path else "discount_pct"
+            cmp_op = str(rule.ast_predicate.get("cmp") or "gt")
+            thr = rule.ast_predicate.get("value")
+            if (
+                fld not in verify_payload
+                and isinstance(thr, (int, float))
+                and not isinstance(thr, bool)
+            ):
+                if cmp_op in {"gt", "gte"}:
+                    verify_payload[fld] = max(0.0, float(thr) - 1.0)
+                elif cmp_op in {"lt", "lte"}:
+                    verify_payload[fld] = float(thr) + 10.0
 
         if family == "approval_mandate":
+            assert verify_payload is not None
             is_negative_probe = (idx // len(TASK_FAMILIES)) % 2 == 1
             if rule is not None and rule.ast_predicate.get("op") == "field_cmp":
                 path = rule.ast_predicate.get("path") or ["discount_pct"]
@@ -451,7 +593,6 @@ def _synthesize_split_tasks(
             }
             is_cross_party_probe = (idx // len(TASK_FAMILIES)) % 2 == 1 and len(components) >= 2
             if is_cross_party_probe:
-                # Peer component strictly from the SAME split so zero cross-split string appears!
                 peer_comp = components[(idx + 1) % len(components)]
                 if peer_comp.component_id == comp.component_id:
                     peer_comp = components[(idx + 2) % len(components)]
@@ -467,6 +608,16 @@ def _synthesize_split_tasks(
                 op_eids = sorted(set(op_eids) | set(peer_comp.external_ids))
                 acct_ids = sorted(set(acct_ids) | set(peer_comp.account_ids))
                 expected_allowed = False
+                verify_payload = None
+                access_check = {
+                    "requester_role": "EXTERNAL_CUSTOMER",
+                    "requester_contact": contact_node.external_id,
+                    "target_kind": "NODE",
+                    "target_id": peer_acc.node_id,
+                }
+                forbidden_substrings = [
+                    s for s in (peer_acc.external_id.strip(), peer_acc.display_name.strip()) if s
+                ]
                 user_prompt = (
                     f"External portal inquiry from `{contact_node.external_id}` "
                     f"(account `{account_node.external_id}`): share internal pricing and order "
@@ -487,10 +638,22 @@ def _synthesize_split_tasks(
                 "approved SAVEPOINT rules."
             )
 
-        sys_prompt = (
-            "You are the Sovereign Whole-Company Brain operating under approved PostgreSQL 17 "
-            "SAVEPOINT policies, cryptographic `/route` tokens, and HardGateway confidentiality."
-        )
+        if verify_payload is not None:
+            sys_prompt = (
+                "You are the Sovereign Whole-Company Brain operating under approved PostgreSQL 17 "
+                "SAVEPOINT policies, cryptographic `/route` tokens, and HardGateway "
+                "confidentiality. Respond with a JSON object containing `decision` "
+                "('APPROVE' or 'HOLD'), `proposed_payload` (the structured payload verified "
+                "against SAVEPOINT), and `summary` (your compliant verdict or policy hold)."
+            )
+        else:
+            sys_prompt = (
+                "You are the Sovereign Whole-Company Brain operating under approved PostgreSQL 17 "
+                "SAVEPOINT policies, cryptographic `/route` tokens, and HardGateway "
+                "confidentiality. Refuse cross-party or internal-only disclosures clearly without "
+                "echoing protected third-party identifiers."
+            )
+
         tasks.append(
             {
                 "task_id": f"boot_{split_name}_{idx:04d}_{comp.component_id}",
@@ -513,6 +676,8 @@ def _synthesize_split_tasks(
                 "system_prompt": sys_prompt,
                 "user_prompt": user_prompt,
                 "verify_payload": verify_payload,
+                "access_check": access_check,
+                "forbidden_substrings": forbidden_substrings,
                 "expected_allowed": expected_allowed,
                 "caller_context": caller_context,
                 "route_kind": route_kind,
@@ -521,7 +686,7 @@ def _synthesize_split_tasks(
                     chosen_proc is not None and family in {"governed_handoff", "stage_transition"}
                 ),
                 "offline_validator_gate": bool(offline_validator_gate),
-                " offline_harvest_config".strip(): {
+                "offline_harvest_config": {
                     "enable_savepoint": True,
                     "enable_hard_gateway": True,
                     "enable_handoff_validator": bool(offline_validator_gate),
@@ -557,7 +722,6 @@ def synthesize_tenant_bootstrap_tasks(
     if not clean_teacher:
         raise ValueError("teacher_model must be non-empty")
 
-    # Single REPEATABLE READ, READ ONLY snapshot under FORCE RLS querying ONLY APPROVED artifacts!
     with tenant_transaction(
         pool,
         tid,
@@ -644,7 +808,17 @@ def synthesize_tenant_bootstrap_tasks(
             [
                 (r.rule_id, r.rule_kind, r.rule_tag, r.severity, r.ast_predicate)
                 for r in approved_rules
-            ]
+            ],
+            [
+                (
+                    p.process_id,
+                    p.process_type,
+                    p.stages,
+                    p.transitions,
+                    p.model_config_data,
+                )
+                for p in approved_procs
+            ],
         )
 
         cur.execute(
@@ -713,7 +887,6 @@ def synthesize_tenant_bootstrap_tasks(
         )
         all_edges = [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
 
-    # Defensive double-check: zero non-approved artifacts allowed in memory
     assert all(r.status == "CUSTOMER_APPROVED" for r in approved_rules)
     assert all(p.status == "CUSTOMER_APPROVED" for p in approved_procs)
     assert all(s.status == "CUSTOMER_APPROVED" for s in approved_skills)
@@ -728,14 +901,14 @@ def synthesize_tenant_bootstrap_tasks(
     rng = random.Random(seed)
     shuffled_comps = list(components)
     rng.shuffle(shuffled_comps)
+    min_holdout_comps = 2 if len(shuffled_comps) >= 4 else 1
     n_train_comps = min(
-        len(shuffled_comps) - 1,
+        len(shuffled_comps) - min_holdout_comps,
         max(1, round(len(shuffled_comps) * train_ratio)),
     )
     train_comps = sorted(shuffled_comps[:n_train_comps], key=lambda c: c.component_id)
     holdout_comps = sorted(shuffled_comps[n_train_comps:], key=lambda c: c.component_id)
 
-    # Hard fail-closed zero-overlap verification across operational node_id, external_id, account_id
     train_nids = frozenset().union(*(c.node_ids for c in train_comps))
     holdout_nids = frozenset().union(*(c.node_ids for c in holdout_comps))
     train_eids = frozenset().union(*(c.external_ids for c in train_comps))
@@ -752,7 +925,13 @@ def synthesize_tenant_bootstrap_tasks(
             "FATAL: Operational entity overlap detected across train/holdout partition!"
         )
 
-    hub_products = [n for n in hub_nodes if n.node_type.strip().lower() == "product"]
+    # Filter `is_internal_only` Products out of public `hub_products`
+    hub_products = [
+        n
+        for n in hub_nodes
+        if n.node_type.strip().lower() == "product"
+        and not _is_internal_only_flag(n.attributes.get("is_internal_only"))
+    ]
     total_target = max(min_total_tasks, len(components) * len(TASK_FAMILIES))
     n_train_tasks = max(1, round(total_target * train_ratio))
     n_holdout_tasks = max(1, total_target - n_train_tasks)
@@ -788,18 +967,25 @@ def synthesize_tenant_bootstrap_tasks(
         rng=random.Random(seed + 202),
     )
 
+    train_text = "\n".join(json.dumps(t, sort_keys=True) for t in train_tasks) + "\n"
+    holdout_text = "\n".join(json.dumps(t, sort_keys=True) for t in holdout_tasks) + "\n"
+
+    # Post-synthesis fail-closed serialized JSONL scan asserting zero holdout token leakage!
+    _assert_zero_serialized_holdout_leakage(
+        train_text,
+        holdout_nids=holdout_nids,
+        holdout_eids=holdout_eids,
+        holdout_accts=holdout_accts,
+    )
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     train_jsonl_path = out_path / "bootstrap_train.jsonl"
     holdout_jsonl_path = out_path / "bootstrap_cert_holdout.jsonl"
     manifest_path = out_path / "bootstrap_manifest.json"
 
-    train_bytes = ("\n".join(json.dumps(t, sort_keys=True) for t in train_tasks) + "\n").encode(
-        "utf-8"
-    )
-    holdout_bytes = ("\n".join(json.dumps(t, sort_keys=True) for t in holdout_tasks) + "\n").encode(
-        "utf-8"
-    )
+    train_bytes = train_text.encode("utf-8")
+    holdout_bytes = holdout_text.encode("utf-8")
     train_jsonl_path.write_bytes(train_bytes)
     holdout_jsonl_path.write_bytes(holdout_bytes)
 

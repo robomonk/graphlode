@@ -31,7 +31,7 @@ from scripts.training.cross_tokenizer_guard import (  # noqa: E402
     TargetFamily,
     detect_target_family,
     render_canonical_episode_for_student,
-    verify_exact_tokenizer_identity,
+    verify_trace_teacher_compatibility,
 )
 from scripts.training.grpo_core import score_company_brain_episode  # noqa: E402
 from scripts.training.sft_masking import tokenize_per_user_turn_segments  # noqa: E402
@@ -50,6 +50,121 @@ MULTIMODAL_LORA_EXCLUDE_REGEX: str = (
     r".*(?:visual|vision_tower|audio_tower|multi_modal_projector|embed_vision|embed_audio|mtp).*"
 )
 _ALLOWED_GATEWAY_ACTIONS: frozenset[str] = frozenset({"", "ALLOW", "NONE"})
+_MAX_HUMAN_CORRECTION_CHARS: int = 4000
+
+
+def resolve_backbone_and_lm_head(model: Any) -> tuple[Any | None, Any | None, Any]:
+    """Resolve `(text_backbone, lm_head, root_causal_lm)` across CausalLM, PEFT, and Multimodal."""
+    curr = _unwrap_causal_lm(model)
+    lm = getattr(curr, "language_model", None)
+    if lm is not None:
+        if hasattr(lm, "model") and hasattr(lm, "lm_head"):
+            return lm.model, lm.lm_head, lm
+        head = getattr(curr, "lm_head", None) or getattr(lm, "lm_head", None)
+        if head is not None:
+            return lm, head, curr
+
+    inner_model = getattr(curr, "model", None)
+    if inner_model is not None and hasattr(inner_model, "language_model"):
+        inner_lm = inner_model.language_model
+        if hasattr(inner_lm, "model") and hasattr(inner_lm, "lm_head"):
+            return inner_lm.model, inner_lm.lm_head, inner_lm
+        head = getattr(curr, "lm_head", None) or getattr(inner_lm, "lm_head", None)
+        if head is not None:
+            return inner_lm, head, curr
+
+    if inner_model is not None and hasattr(curr, "lm_head"):
+        return inner_model, curr.lm_head, curr
+
+    return None, None, curr
+
+
+def resolve_module_device(module: Any, *, fallback: Any) -> Any:
+    """Return the parameter device of `module` (safe under `device_map='auto'`)."""
+    params_fn = getattr(module, "parameters", None)
+    if callable(params_fn):
+        first_param = next(params_fn(), None)
+        if first_param is not None and hasattr(first_param, "device"):
+            return first_param.device
+    weight = getattr(module, "weight", None)
+    if weight is not None and hasattr(weight, "device"):
+        return weight.device
+    return fallback
+
+
+def extract_logit_transform_params(model: Any) -> tuple[float | None, float | None]:
+    """Extract `(logit_scale, final_logit_softcapping)` from CausalLM or `text_config`."""
+    backbone, _head, root = resolve_backbone_and_lm_head(model)
+    candidates: list[Any] = []
+    for obj in (model, root, backbone):
+        if obj is None:
+            continue
+        cfg = getattr(obj, "config", None)
+        if cfg is not None:
+            candidates.append(cfg)
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None:
+                candidates.append(text_cfg)
+
+    logit_scale: float | None = None
+    softcap: float | None = None
+    for cfg in candidates:
+        if logit_scale is None:
+            raw_scale = getattr(cfg, "logit_scale", None)
+            if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool):
+                val_s = float(raw_scale)
+                if math.isfinite(val_s) and val_s > 0.0 and val_s != 1.0:
+                    logit_scale = val_s
+        if softcap is None:
+            raw_cap = getattr(cfg, "final_logit_softcapping", None)
+            if isinstance(raw_cap, (int, float)) and not isinstance(raw_cap, bool):
+                val_c = float(raw_cap)
+                if math.isfinite(val_c) and val_c > 0.0:
+                    softcap = val_c
+    return logit_scale, softcap
+
+
+def apply_logit_transforms_torch(
+    logits: Any,
+    *,
+    logit_scale: float | None,
+    final_logit_softcapping: float | None,
+) -> Any:
+    """Apply `logit_scale` and Gemma 4 `final_logit_softcapping` (`tanh(logits / cap) * cap`)."""
+    import torch  # type: ignore[import-not-found]
+
+    out = logits
+    if logit_scale is not None:
+        out = out * float(logit_scale)
+    if final_logit_softcapping is not None and final_logit_softcapping > 0.0:
+        cap = float(final_logit_softcapping)
+        out = torch.tanh(out / cap) * cap
+    return out
+
+
+def load_causal_or_multimodal_lm(
+    model_id: str,
+    *,
+    device_map: Any = "auto",
+    dtype: Any = "auto",
+    attn_implementation: str | None = None,
+    low_cpu_mem_usage: bool | None = None,
+) -> Any:
+    """Load `AutoModelForCausalLM` with `AutoModelForImageTextToText` fallback (`dtype='auto'`)."""
+    from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+
+    kwargs: dict[str, Any] = {"device_map": device_map, "dtype": dtype}
+    if attn_implementation is not None:
+        kwargs["attn_implementation"] = attn_implementation
+    if low_cpu_mem_usage is not None:
+        kwargs["low_cpu_mem_usage"] = low_cpu_mem_usage
+
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        return AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
 
 
 def _trajectory_quality_key(ep: dict[str, Any]) -> tuple[float, int, int, int, int]:
@@ -73,10 +188,13 @@ def _trajectory_quality_key(ep: dict[str, Any]) -> tuple[float, int, int, int, i
 
 
 def load_forbidden_task_ids(split_manifest: Path | None) -> set[str]:
-    """Return all `test` and `train_dev` task IDs from a split manifest to enforce zero leakage."""
-    if split_manifest is None or not split_manifest.is_file():
+    """Return all held-out `test`/`train_dev`/`eval`/`val` task IDs (fail-closed if missing)."""
+    if split_manifest is None:
         return set()
-    data = json.loads(split_manifest.read_text(encoding="utf-8"))
+    manifest_path = Path(split_manifest)
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Specified split_manifest does not exist: {manifest_path}")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
     splits = data.get("splits") or {}
     forbidden: set[str] = set()
     for split_name in ("test", "train_dev", "eval", "val"):
@@ -150,17 +268,22 @@ def _coerce_trajectory_record_to_episode(raw: Mapping[str, Any]) -> dict[str, An
     user_query = str(
         tags.get("user_query")
         or snap.get("user_query")
+        or cd.get("user_query")
         or f"Verify governed action for episode {ep_id}"
     )
     rationale = strip_thinking_for_user(
         str(snap.get("elephant_rationale") or cog.get("elephant_rationale") or "")
     ).strip()
-    summary = strip_thinking_for_user(
-        str(snap.get("goldfish_verdict_summary") or cog.get("goldfish_verdict_summary") or "")
-    ).strip()
+
+    # Prefer full `corrected_response` (<= 4,000 chars) over 2,000-char `goldfish_verdict_summary`
     raw_summary = str(
-        snap.get("goldfish_verdict_summary") or cog.get("goldfish_verdict_summary") or ""
-    )
+        snap.get("corrected_response")
+        or cog.get("corrected_response")
+        or snap.get("goldfish_verdict_summary")
+        or cog.get("goldfish_verdict_summary")
+        or ""
+    )[:_MAX_HUMAN_CORRECTION_CHARS]
+    summary = strip_thinking_for_user(raw_summary).strip()
     had_summary_leak = has_thinking_leak(raw_summary)
 
     asst_body = (
@@ -174,7 +297,7 @@ def _coerce_trajectory_record_to_episode(raw: Mapping[str, Any]) -> dict[str, An
         "rule_tag": rule_tags[0] if rule_tags else "general",
         "tenant_id": str(raw.get("tenant_id") or ""),
         "model": str(snap.get("active_model_id") or raw.get("model") or "trajectory_sink"),
-        "origin": str(snap.get("origin") or "TRAJECTORY_SINK"),
+        "origin": str(snap.get("origin") or cd.get("origin") or "TRAJECTORY_SINK"),
         "passed": bool(is_passed and gw_action in _ALLOWED_GATEWAY_ACTIONS),
         "reward_outcome": 1.0 if (is_passed and gw_action in _ALLOWED_GATEWAY_ACTIONS) else 0.0,
         "gateway_action": gw_action or "ALLOW",
@@ -306,25 +429,39 @@ def _compute_chunked_sft_loss(
     *,
     chunk_sz: int = 1024,
 ) -> Any:
-    """Bit-exact float32 cross-entropy over unmasked assistant tokens with >10x lower VRAM."""
-    import torch  # type: ignore[import-not-found]
+    """Bit-exact float32 cross-entropy over unmasked assistant tokens with softcap & device sync."""
+    import torch
 
     shift_labels = labels[:, 1:]
-    mask = shift_labels != -100
-    n_tok = int(mask.sum().item())
+    mask_raw = shift_labels != -100
+    n_tok = int(mask_raw.sum().item())
     if n_tok == 0:
         return None
 
-    causal_lm = _unwrap_causal_lm(model)
-    sel_labels = shift_labels[mask]
-    if hasattr(causal_lm, "model") and hasattr(causal_lm, "lm_head"):
-        out = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    backbone, lm_head, _root = resolve_backbone_and_lm_head(model)
+    logit_scale, softcap = extract_logit_transform_params(model)
+    if backbone is not None and lm_head is not None:
+        bb_device = resolve_module_device(backbone, fallback=input_ids.device)
+        out = backbone(
+            input_ids=input_ids.to(bb_device),
+            attention_mask=attention_mask.to(bb_device),
+            use_cache=False,
+        )
+        hidden_device = out.last_hidden_state.device
+        mask = mask_raw.to(hidden_device)
         sel_hidden = out.last_hidden_state[:, :-1, :][mask]
-        loss_sum = torch.zeros((), device=input_ids.device, dtype=torch.float32)
-        for start in range(0, sel_hidden.shape[0], chunk_sz):
-            h_chunk = sel_hidden[start : start + chunk_sz]
-            l_chunk = sel_labels[start : start + chunk_sz]
-            logits = causal_lm.lm_head(h_chunk).float()
+        sel_labels = shift_labels.to(hidden_device)[mask]
+        head_device = resolve_module_device(lm_head, fallback=hidden_device)
+        loss_sum = torch.zeros((), device=head_device, dtype=torch.float32)
+        for start in range(0, int(sel_hidden.shape[0]), chunk_sz):
+            h_chunk = sel_hidden[start : start + chunk_sz].to(head_device)
+            l_chunk = sel_labels[start : start + chunk_sz].to(head_device)
+            raw_logits = lm_head(h_chunk).float()
+            logits = apply_logit_transforms_torch(
+                raw_logits,
+                logit_scale=logit_scale,
+                final_logit_softcapping=softcap,
+            )
             loss_sum = loss_sum + torch.nn.functional.cross_entropy(
                 logits, l_chunk, reduction="sum"
             )
@@ -332,8 +469,10 @@ def _compute_chunked_sft_loss(
 
     out = model(input_ids=input_ids, attention_mask=attention_mask)
     logits_all = out.logits if hasattr(out, "logits") else out
-    logits = logits_all[:, :-1, :][mask].float()
-    return torch.nn.functional.cross_entropy(logits, sel_labels, reduction="mean")
+    mask_fb = mask_raw.to(logits_all.device)
+    logits = logits_all[:, :-1, :][mask_fb].float()
+    sel_labels_fb = shift_labels.to(logits_all.device)[mask_fb]
+    return torch.nn.functional.cross_entropy(logits, sel_labels_fb, reduction="mean")
 
 
 def _write_coldstart_manifests(
@@ -374,6 +513,10 @@ def run_sft_training(
     max_opt_steps: int | None = None,
     equal_step_continuation: bool = False,
     target_family: TargetFamily | None = None,
+    teacher_model: str | None = None,
+    teacher_dir: Path | str | None = None,
+    student_dir: Path | str | None = None,
+    allow_cross_tokenizer_experimental: bool = False,
     teacher_tokenizer: Any | None = None,
     student_tokenizer: Any | None = None,
     manifest_out: Path | str | None = None,
@@ -400,9 +543,6 @@ def run_sft_training(
         else "sft_coldstart"
     )
 
-    if teacher_tokenizer is not None and student_tokenizer is not None:
-        verify_exact_tokenizer_identity(teacher_tokenizer, student_tokenizer)
-
     paths = [Path(p) for p in inputs]
     forbidden_ids = load_forbidden_task_ids(Path(split_manifest) if split_manifest else None)
     selected, filter_stats = filter_verified_coldstart_traces(
@@ -413,6 +553,19 @@ def run_sft_training(
     )
     if not selected:
         raise RuntimeError(f"Zero verified cold-start traces passed 3-Gate Hygiene: {filter_stats}")
+
+    tok_report = verify_trace_teacher_compatibility(
+        selected,
+        student_model=student_model,
+        target_family=resolved_family,
+        teacher_model=teacher_model,
+        teacher_dir=Path(teacher_dir) if teacher_dir else None,
+        student_dir=Path(student_dir) if student_dir else None,
+        teacher_tokenizer=teacher_tokenizer,
+        student_tokenizer=student_tokenizer,
+        allow_cross_tokenizer_experimental=allow_cross_tokenizer_experimental,
+        dry_run_cpu=dry_run_cpu,
+    )
 
     normalized_selected = [
         normalize_episode_reasoning_for_family(ep, target_family=resolved_family) for ep in selected
@@ -432,7 +585,10 @@ def run_sft_training(
             "dry_run_cpu": True,
             "base_model": student_model,
             "student_model": student_model,
+            "teacher_model": teacher_model or None,
             "target_family": resolved_family,
+            "allow_cross_tokenizer_experimental": bool(allow_cross_tokenizer_experimental),
+            "tokenizer_identity": tok_report,
             "init_adapter": str(init_adapter) if init_adapter else None,
             "equal_step_continuation": bool(equal_step_continuation),
             "max_opt_steps": max_opt_steps,
@@ -454,14 +610,15 @@ def run_sft_training(
 
     import torch
     from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
+    from transformers import AutoTokenizer
 
     os.environ.setdefault("HF_HOME", str(Path("~/.cache/huggingface").expanduser()))
 
+    tok_src = str(student_dir) if student_dir else student_model
     tokenizer = (
         student_tokenizer
         if student_tokenizer is not None
-        else AutoTokenizer.from_pretrained(student_model, trust_remote_code=False)
+        else AutoTokenizer.from_pretrained(tok_src, trust_remote_code=False)
     )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -491,15 +648,19 @@ def run_sft_training(
     if not prepared:
         raise RuntimeError("No valid assistant-token segments after DFSDT tokenization.")
 
-    base_model = AutoModelForCausalLM.from_pretrained(
+    base_model = load_causal_or_multimodal_lm(
         student_model,
         device_map="auto",
-        dtype=torch.bfloat16,
+        dtype="auto",
         attn_implementation="sdpa",
     )
     base_model.config.use_cache = False
-    base_model.enable_input_require_grads()
-    base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if hasattr(base_model, "enable_input_require_grads"):
+        base_model.enable_input_require_grads()
+    if hasattr(base_model, "gradient_checkpointing_enable"):
+        base_model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
 
     if init_adapter is not None and str(init_adapter).strip():
         model = PeftModel.from_pretrained(base_model, str(init_adapter), is_trainable=True)
@@ -581,9 +742,13 @@ def run_sft_training(
     if merged_out:
         del optimizer, model, base_model
         gc.collect()
-        torch.cuda.empty_cache()
-        base_cpu = AutoModelForCausalLM.from_pretrained(
-            student_model, dtype=torch.bfloat16, device_map="cpu", low_cpu_mem_usage=True
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        base_cpu = load_causal_or_multimodal_lm(
+            student_model,
+            dtype="auto",
+            device_map="cpu",
+            low_cpu_mem_usage=True,
         )
         merged = PeftModel.from_pretrained(base_cpu, str(adapter_out_path)).merge_and_unload()
         merged_out_path = Path(merged_out)
@@ -596,7 +761,10 @@ def run_sft_training(
         "dry_run_cpu": False,
         "base_model": student_model,
         "student_model": student_model,
+        "teacher_model": teacher_model or None,
         "target_family": resolved_family,
+        "allow_cross_tokenizer_experimental": bool(allow_cross_tokenizer_experimental),
+        "tokenizer_identity": tok_report,
         "init_adapter": str(init_adapter) if init_adapter else None,
         "equal_step_continuation": bool(equal_step_continuation),
         "max_opt_steps": max_opt_steps,
@@ -644,6 +812,12 @@ def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
         max_opt_steps=getattr(args, "max_opt_steps", None),
         equal_step_continuation=bool(getattr(args, "equal_step_continuation", False)),
         target_family=getattr(args, "target_family", None),
+        teacher_model=getattr(args, "teacher_model", "") or None,
+        teacher_dir=Path(args.teacher_dir) if getattr(args, "teacher_dir", "") else None,
+        student_dir=Path(args.student_dir) if getattr(args, "student_dir", "") else None,
+        allow_cross_tokenizer_experimental=bool(
+            getattr(args, "allow_cross_tokenizer_experimental", False)
+        ),
         manifest_out=Path(args.manifest_out) if getattr(args, "manifest_out", "") else None,
         dry_run_cpu=bool(getattr(args, "dry_run_cpu", False)),
     )
@@ -653,6 +827,14 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Graphlode Offline Cold-Start DFSDT SFT Trainer")
     ap.add_argument("--base-model", default="Qwen/Qwen3-8B")
     ap.add_argument("--student-model", default="", help="Alias overriding --base-model")
+    ap.add_argument("--teacher-model", default="", help="Optional teacher model ID for guard check")
+    ap.add_argument("--teacher-dir", default="", help="Optional teacher tokenizer directory")
+    ap.add_argument("--student-dir", default="", help="Optional student tokenizer directory")
+    ap.add_argument(
+        "--allow-cross-tokenizer-experimental",
+        action="store_true",
+        help="Allow experimental cross-family/cross-tokenizer SFT runs",
+    )
     ap.add_argument(
         "--target-family",
         choices=["qwen3_5", "gemma4", "qwen3"],

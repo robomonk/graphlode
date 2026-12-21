@@ -648,8 +648,17 @@ class _StubThinkingVllm(VllmInferenceClient):
         temperature: float = 0.0,
         timeout_sec: float | None = None,
         enable_thinking: bool = True,
+        model_override: str | None = None,
     ) -> VllmChatResponse:
-        del system_prompt, user_prompt, max_tokens, temperature, timeout_sec, enable_thinking
+        del (
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            temperature,
+            timeout_sec,
+            enable_thinking,
+            model_override,
+        )
         return VllmChatResponse(
             content=(
                 "Verified recommendation: hold discount at approved tier or attach an "
