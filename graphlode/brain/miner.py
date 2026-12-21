@@ -24,7 +24,7 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from graphlode.brain.models import CANONICAL_LINE_ITEM_EDGES, BrainMineAndBacktestResult
@@ -186,6 +186,7 @@ _EXCLUDED_CONDITIONING_KEYS: frozenset[str] = frozenset(
         "id",
         "node_id",
         "external_id",
+        "node_type",
         "name",
         "title",
         "display_name",
@@ -936,6 +937,35 @@ def _select_stage_attr_key(
     return None
 
 
+def extract_open_stage_attribute_features(
+    attributes: Mapping[str, Any],
+    *,
+    stage_field: str | None = None,
+) -> list[str]:
+    """Extract canonical Naive Bayes `ATTR::k=v` features shared by mining & `/route` runtime."""
+    excluded_keys = {
+        *({stage_field.strip().lower()} if stage_field and stage_field.strip() else set()),
+        *(k.lower() for k in _PRIMARY_HANDOFF_ATTRS),
+        *(k.lower() for k in _SECONDARY_HANDOFF_ATTRS),
+        *(k.lower() for k in _APPROVAL_ATTR_CANDIDATES),
+        *(k.lower() for k in _AMOUNT_ATTR_CANDIDATES),
+    }
+    feats: list[str] = []
+    for raw_k, raw_v in sorted(attributes.items(), key=lambda item: str(item[0])):
+        k_str = str(raw_k)
+        if raw_v is None or isinstance(raw_v, (dict, list)):
+            continue
+        if not _is_conditioning_attr_key(k_str, excluded_exact=excluded_keys):
+            continue
+        if isinstance(raw_v, bool):
+            feats.append(f"ATTR::{k_str.strip().lower()}={'true' if raw_v else 'false'}")
+        else:
+            v_clean = str(raw_v).strip().lower()
+            if 1 <= len(v_clean) <= 64:
+                feats.append(f"ATTR::{k_str.strip().lower()}={v_clean}")
+    return feats
+
+
 def _mine_open_stage_workflow_process(
     node_type: str,
     nt_slug: str,
@@ -950,11 +980,6 @@ def _mine_open_stage_workflow_process(
     stage_total_feats: Counter[str] = Counter()
     vocab: set[str] = set()
     node_features: dict[str, list[str]] = {}
-    excluded_keys = {
-        stage_key.lower(),
-        *(k.lower() for k in _PRIMARY_HANDOFF_ATTRS),
-        *(k.lower() for k in _APPROVAL_ATTR_CANDIDATES),
-    }
 
     for node in nodes:
         ext_id = str(node["external_id"])
@@ -972,17 +997,7 @@ def _mine_open_stage_workflow_process(
             stage_subject_counts[st][norm_s] += 1
             feats.extend(_tokenize_task(subj))
 
-        for raw_k, raw_v in sorted(attrs.items()):
-            k_str = str(raw_k)
-            if raw_v is None or isinstance(raw_v, (dict, list)):
-                continue
-            if isinstance(raw_v, bool):
-                tok = f"ATTR::{k_str.lower()}={'true' if raw_v else 'false'}"
-                feats.append(tok)
-            elif _is_conditioning_attr_key(k_str, excluded_exact=excluded_keys):
-                v_clean = str(raw_v).strip().lower()
-                if 1 <= len(v_clean) <= 64:
-                    feats.append(f"ATTR::{k_str.lower()}={v_clean}")
+        feats.extend(extract_open_stage_attribute_features(attrs, stage_field=stage_key))
 
         node_features[ext_id] = feats
         for f in feats:
@@ -1498,7 +1513,16 @@ def cap_candidate_process_maps(
 
     by_id: dict[str, dict[str, Any]] = {}
     for pm in candidate_processes:
-        by_id[str(pm["process_id"])] = pm
+        pid = str(pm["process_id"])
+        existing = by_id.get(pid)
+        if existing is None or (
+            int(pm.get("empirical_support", 0)),
+            str(pm.get("plain_english", "")),
+        ) > (
+            int(existing.get("empirical_support", 0)),
+            str(existing.get("plain_english", "")),
+        ):
+            by_id[pid] = pm
 
     legacy = sorted(
         (pm for pid, pm in by_id.items() if pid in _LEGACY_PROCESS_IDS),
@@ -2256,7 +2280,59 @@ def mine_and_backtest_company_brain(
         statement_timeout="10s",
         commit=True,
     ) as (_, cur):
-        for pm in sorted(candidate_processes, key=lambda item: str(item["process_id"])):
+        cur.execute(
+            """
+            SELECT process_id
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s
+               AND access_scope = %s
+               AND status = 'CUSTOMER_APPROVED'
+             ORDER BY process_id ASC;
+            """,
+            (tid, default_write_scope),
+        )
+        approved_pids = {str(r[0]) for r in cur.fetchall()}
+
+        cand_by_id: dict[str, dict[str, Any]] = {}
+        for pm in candidate_processes:
+            cand_by_id[str(pm["process_id"])] = pm
+
+        approved_outside_candidates = approved_pids - set(cand_by_id.keys())
+        approved_in_candidates = [
+            pm for pid, pm in sorted(cand_by_id.items()) if pid in approved_pids
+        ]
+        unapproved_candidates = [pm for pid, pm in cand_by_id.items() if pid not in approved_pids]
+        remaining_total_slots = max(
+            0,
+            _MAX_ACTIVE_PROCESS_MAPS - len(approved_outside_candidates),
+        )
+        remaining_unapproved_slots = max(0, remaining_total_slots - len(approved_in_candidates))
+        capped_unapproved = (
+            cap_candidate_process_maps(
+                unapproved_candidates,
+                max_active=remaining_unapproved_slots,
+            )
+            if remaining_unapproved_slots > 0
+            else []
+        )
+        effective_processes = sorted(
+            [*approved_in_candidates, *capped_unapproved],
+            key=lambda item: str(item["process_id"]),
+        )
+        kept_pids = [str(pm["process_id"]) for pm in effective_processes]
+
+        cur.execute(
+            """
+            DELETE FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s
+               AND access_scope = %s
+               AND status = 'DRAFT'
+               AND NOT (process_id = ANY(%s::TEXT[]));
+            """,
+            (tid, default_write_scope, kept_pids),
+        )
+
+        for pm in effective_processes:
             cur.execute(
                 """
                 INSERT INTO graphlode_brain.process_maps (

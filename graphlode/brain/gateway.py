@@ -67,8 +67,10 @@ def _b64url_decode(encoded: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
-def _validate_claim_text(value: str, *, field_name: str) -> str:
+def _validate_claim_text(value: str, *, field_name: str, allow_empty: bool) -> str:
     cleaned = value.strip()
+    if not allow_empty and not cleaned:
+        raise ValueError(f"{field_name} must be non-empty")
     if len(cleaned) > _MAX_CLAIM_FIELD_CHARS:
         raise ValueError(f"{field_name} exceeds {_MAX_CLAIM_FIELD_CHARS} characters")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
@@ -106,8 +108,12 @@ def issue_route_token(
     tid = validate_tenant_slug(tenant_id)
     rk = validate_route_kind(route_kind)
     pid = validate_rule_or_process_id(process_id)
-    target = _validate_claim_text(recommended_target, field_name="recommended_target")
-    subj = _validate_claim_text(subject_ref, field_name="subject_ref")
+    target = _validate_claim_text(
+        recommended_target,
+        field_name="recommended_target",
+        allow_empty=False,
+    )
+    subj = _validate_claim_text(subject_ref, field_name="subject_ref", allow_empty=True)
     fp = policy_fingerprint_sha256.strip()
     if not is_valid_sha256_hex(fp):
         raise ValueError("policy_fingerprint_sha256 must be a 64-character lowercase hex SHA-256")
@@ -216,8 +222,16 @@ def verify_route_token(
     claim_tid = validate_tenant_slug(str(decoded["tid"]))
     claim_rk = validate_route_kind(str(decoded["rk"]))
     claim_pid = validate_rule_or_process_id(str(decoded["pid"]))
-    claim_tgt = _validate_claim_text(str(decoded["tgt"]), field_name="recommended_target")
-    claim_sub = _validate_claim_text(str(decoded["sub"]), field_name="subject_ref")
+    claim_tgt = _validate_claim_text(
+        str(decoded["tgt"]),
+        field_name="recommended_target",
+        allow_empty=False,
+    )
+    claim_sub = _validate_claim_text(
+        str(decoded["sub"]),
+        field_name="subject_ref",
+        allow_empty=True,
+    )
     claim_fp = str(decoded["fp"]).strip()
     if not is_valid_sha256_hex(claim_fp):
         raise ValueError("Malformed route token policy_fingerprint_sha256 claim")

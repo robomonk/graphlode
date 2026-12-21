@@ -21,6 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from graphlode.brain.gateway import compute_tenant_policy_fingerprint, issue_route_token
+from graphlode.brain.miner import extract_open_stage_attribute_features
 from graphlode.brain.models import (
     BrainEvidenceHit,
     BrainProcessMapRecord,
@@ -219,6 +220,50 @@ def _extract_caveats(pm: BrainProcessMapRecord) -> list[str]:
     ]
 
 
+_LEGACY_ENTITY_PROCESS_MAP: dict[str, tuple[str, frozenset[str]]] = {
+    "opportunity": (
+        "proc_sales_pipeline_stages",
+        frozenset({"stage", "stage_workflow", "opportunity"}),
+    ),
+    "lead": (
+        "proc_sales_lead_routing",
+        frozenset({"handoff", "handoff_routing", "lead", "territory"}),
+    ),
+    "territory": (
+        "proc_sales_lead_routing",
+        frozenset({"handoff", "handoff_routing", "lead", "territory"}),
+    ),
+    "case": (
+        "proc_service_case_routing",
+        frozenset({"handoff", "handoff_routing", "case", "work_event"}),
+    ),
+    "work_event": (
+        "proc_service_case_routing",
+        frozenset({"handoff", "handoff_routing", "case", "work_event"}),
+    ),
+    "quote": (
+        "proc_commercial_approval_chain",
+        frozenset({"approval", "approval_chain", "commercial_approval", "quote"}),
+    ),
+    "agreement": (
+        "proc_commercial_agreement_governance",
+        frozenset({"approval", "approval_chain", "commercial_approval", "agreement"}),
+    ),
+}
+_EXPLICIT_FAMILY_ROUTE_KINDS: dict[str, str] = {
+    "stage": "stage",
+    "stage_workflow": "stage",
+    "handoff": "handoff",
+    "handoff_routing": "handoff",
+    "approval": "approval",
+    "approval_chain": "approval",
+}
+
+
+def _contains_bounded_term(text_low: str, term_low: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){re.escape(term_low)}(?![a-z0-9])", text_low) is not None
+
+
 def _resolve_target_process_map(
     procs: list[BrainProcessMapRecord],
     req: BrainRouteRequest,
@@ -250,20 +295,68 @@ def _resolve_target_process_map(
     )
     nt_slug = _runtime_node_type_slug(raw_nt) if raw_nt else None
 
-    if nt_slug:
-        if rk in {"stage", "stage_workflow"} and f"proc_stage_{nt_slug}" in active_by_id:
-            return active_by_id[f"proc_stage_{nt_slug}"]
-        if rk in {"handoff", "handoff_routing"} and f"proc_handoff_{nt_slug}" in active_by_id:
-            return active_by_id[f"proc_handoff_{nt_slug}"]
-        if rk in {"approval", "approval_chain"} and f"proc_approval_{nt_slug}" in active_by_id:
-            return active_by_id[f"proc_approval_{nt_slug}"]
+    if nt_slug is not None:
+        # 1a. Canonical legacy v2.1 node_types fail closed without cross-entity/family fallthrough
+        legacy_spec = _LEGACY_ENTITY_PROCESS_MAP.get(nt_slug)
+        if legacy_spec is not None:
+            canonical_pid, allowed_rks = legacy_spec
+            if rk not in allowed_rks and rk != canonical_pid and f"proc_{rk}" != canonical_pid:
+                raise ValueError(
+                    f"Incompatible route_kind={rk!r} for legacy node_type={raw_nt!r} "
+                    f"(expected {canonical_pid!r})"
+                )
+            pm = _select_process_map(procs, canonical_pid, include_draft=req.include_draft)
+            if pm is None:
+                raise ValueError(
+                    f"Process map {canonical_pid!r} is not active for tenant {tid!r} "
+                    "(approve on Screen D or pass include_draft=true)"
+                )
+            return pm
+
+        # 1b. Open-domain node_type with explicit family requires exact proc_{family}_{nt_slug}
+        explicit_fam = _EXPLICIT_FAMILY_ROUTE_KINDS.get(rk)
+        if explicit_fam is not None:
+            exact_pid = f"proc_{explicit_fam}_{nt_slug}"
+            pm = _select_process_map(procs, exact_pid, include_draft=req.include_draft)
+            if pm is None:
+                raise ValueError(
+                    f"Process map {exact_pid!r} is not active for tenant {tid!r} "
+                    "(approve on Screen D or pass include_draft=true)"
+                )
+            return pm
+
+        for fam in ("stage", "handoff", "approval"):
+            exact_pid = f"proc_{fam}_{nt_slug}"
+            if rk in {f"{fam}_{nt_slug}", exact_pid}:
+                pm = _select_process_map(procs, exact_pid, include_draft=req.include_draft)
+                if pm is None:
+                    raise ValueError(
+                        f"Process map {exact_pid!r} is not active for tenant {tid!r} "
+                        "(approve on Screen D or pass include_draft=true)"
+                    )
+                return pm
+
+        if rk != nt_slug:
+            raise ValueError(
+                f"route_kind={rk!r} does not match node_type={raw_nt!r} for tenant {tid!r}"
+            )
 
     legacy_aliases = {
         "stage": "proc_sales_pipeline_stages",
+        "opportunity": "proc_sales_pipeline_stages",
+        "stage_opportunity": "proc_sales_pipeline_stages",
         "lead": "proc_sales_lead_routing",
+        "territory": "proc_sales_lead_routing",
+        "handoff_lead": "proc_sales_lead_routing",
         "case": "proc_service_case_routing",
+        "work_event": "proc_service_case_routing",
+        "handoff_case": "proc_service_case_routing",
+        "quote": "proc_commercial_approval_chain",
+        "approval_quote": "proc_commercial_approval_chain",
+        "agreement": "proc_commercial_agreement_governance",
+        "approval_agreement": "proc_commercial_agreement_governance",
     }
-    if rk in legacy_aliases and nt_slug is None:
+    if nt_slug is None and rk in legacy_aliases:
         legacy_pid = legacy_aliases[rk]
         pm = _select_process_map(procs, legacy_pid, include_draft=req.include_draft)
         if pm is None:
@@ -273,16 +366,48 @@ def _resolve_target_process_map(
             )
         return pm
 
-    if rk == "commercial_approval":
+    if nt_slug is None and rk == "commercial_approval":
         for cand_pid in ("proc_commercial_approval_chain", "proc_commercial_agreement_governance"):
             if cand_pid in active_by_id:
                 return active_by_id[cand_pid]
+        raise ValueError(
+            f"No active commercial approval process map for tenant {tid!r} "
+            "(approve on Screen D or pass include_draft=true)"
+        )
 
-    for direct_pid in (rk, f"proc_{rk}"):
-        if direct_pid in active_by_id:
-            return active_by_id[direct_pid]
+    type_alias = {
+        "handoff": "HANDOFF_ROUTING",
+        "handoff_routing": "HANDOFF_ROUTING",
+        "approval": "APPROVAL_CHAIN",
+        "approval_chain": "APPROVAL_CHAIN",
+        "stage_workflow": "STAGE_WORKFLOW",
+    }.get(rk)
 
-    # Bare entity slug resolution (e.g. route_kind="quality_capa" or "purchase_order")
+    if nt_slug is None and type_alias is None:
+        for direct_pid in (rk, f"proc_{rk}"):
+            if direct_pid in active_by_id:
+                return active_by_id[direct_pid]
+        if rk.startswith(("proc_", "stage_", "handoff_", "approval_")):
+            expected_pid = rk if rk.startswith("proc_") else f"proc_{rk}"
+            raise ValueError(
+                f"Process map {expected_pid!r} is not active for tenant {tid!r} "
+                "(approve on Screen D or pass include_draft=true)"
+            )
+
+    # Generic process_type fallback ONLY when nt_slug is None
+    if type_alias is not None and nt_slug is None:
+        matching_type = sorted(
+            (p for p in active if p.process_type == type_alias),
+            key=lambda p: (-p.empirical_support, p.process_id),
+        )
+        if matching_type:
+            return matching_type[0]
+        raise ValueError(
+            f"No active {type_alias!r} process map for tenant {tid!r} "
+            "(approve on Screen D or pass include_draft=true)"
+        )
+
+    # Bare entity slug resolution (e.g. route_kind="quality_capa" or node_type=rk)
     target_slug = nt_slug or rk
     wants_stage = req.recorded_stage is not None or bool(req.task_subjects)
     q_low = (req.query or "").lower()
@@ -308,22 +433,6 @@ def _resolve_target_process_map(
     for cand_pid in pref_order:
         if cand_pid in active_by_id:
             return active_by_id[cand_pid]
-
-    # Generic process_type fallback ("handoff", "approval", "stage_workflow")
-    type_alias = {
-        "handoff": "HANDOFF_ROUTING",
-        "handoff_routing": "HANDOFF_ROUTING",
-        "approval": "APPROVAL_CHAIN",
-        "approval_chain": "APPROVAL_CHAIN",
-        "stage_workflow": "STAGE_WORKFLOW",
-    }.get(rk)
-    if type_alias is not None:
-        matching_type = sorted(
-            (p for p in active if p.process_type == type_alias),
-            key=lambda p: (-p.empirical_support, p.process_id),
-        )
-        if matching_type:
-            return matching_type[0]
 
     raise ValueError(
         f"No active process map matches route_kind={rk!r} for tenant {tid!r} "
@@ -353,16 +462,9 @@ def _execute_stage_process_map(
     if req.query and req.query.strip():
         feats.extend(_tokenize_task(req.query))
     if pm.process_id != "proc_sales_pipeline_stages":
-        for raw_k, raw_v in sorted(req.attributes.items()):
-            if raw_v is None or isinstance(raw_v, (dict, list)):
-                continue
-            k_low = str(raw_k).strip().lower()
-            if isinstance(raw_v, bool):
-                feats.append(f"ATTR::{k_low}={'true' if raw_v else 'false'}")
-            else:
-                v_low = str(raw_v).strip().lower()
-                if 1 <= len(v_low) <= 64:
-                    feats.append(f"ATTR::{k_low}={v_low}")
+        raw_stage_field = cfg.get("stage_field")
+        stage_field = str(raw_stage_field) if isinstance(raw_stage_field, str) else None
+        feats.extend(extract_open_stage_attribute_features(req.attributes, stage_field=stage_field))
 
     inferred: str | None = None
     recommended: str | None = None
@@ -453,7 +555,7 @@ def _execute_open_handoff_map(
     if query_blob:
         for val_dict in feat_map.values():
             for known_val, cnt_dict in val_dict.items():
-                if len(known_val) >= 3 and known_val in query_blob:
+                if len(known_val) >= 3 and _contains_bounded_term(query_blob, known_val):
                     for tgt, cnt in cnt_dict.items():
                         feat_scores[str(tgt)] += int(cnt)
         for tok in set(_WORD3_RE.findall(query_blob)):
@@ -557,7 +659,7 @@ def _execute_open_approval_map(
     if query_blob:
         for val_dict in feat_map.values():
             for known_val, cnt_dict in val_dict.items():
-                if len(known_val) >= 3 and known_val in query_blob:
+                if len(known_val) >= 3 and _contains_bounded_term(query_blob, known_val):
                     for app_id, cnt in cnt_dict.items():
                         feat_scores[str(app_id)] += int(cnt)
         for tok in set(_WORD3_RE.findall(query_blob)):
