@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import psycopg
 
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 from graphlode.brain.models import (
     BrainApprovalStatus,
     BrainAuditVerifyResult,
+    BrainAutonomyTier,
     BrainConflictResolution,
     BrainEvidenceDocSummary,
     BrainEvidenceHit,
@@ -28,8 +29,14 @@ from graphlode.brain.models import (
     BrainRuleRecord,
     BrainWorkbenchStateResponse,
     CanonicalBrainIngestionBundle,
+    DomainSkillIn,
+    DomainSkillRecord,
     compute_canonical_payload_sha256,
+    compute_policy_fingerprint,
+    compute_skill_content_sha256,
+    is_valid_sha256_hex,
     validate_evidence_id,
+    validate_lora_adapter_id,
     validate_rule_or_process_id,
 )
 from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction, validate_access_scopes
@@ -112,6 +119,126 @@ def _row_to_process_record(row: tuple[Any, ...]) -> BrainProcessMapRecord:
         approved_by=str(row[13]) if row[13] is not None else None,
         approved_at=row[14],
     )
+
+
+_DOMAIN_SKILL_COLS = """
+    tenant_id, skill_id, version, skill_title, domain_summary,
+    evolution_round, parent_sha256, content_sha256, policy_fingerprint_sha256,
+    is_external_safe, autonomy_tier, lora_adapter_id,
+    operating_sop, context_tool_playbook, common_pitfalls, validator_checklist,
+    trigger_config, evidence_refs, probe_summary, source_kind,
+    access_scope, status, approved_by, approved_at, created_at, updated_at
+"""
+
+
+def _row_to_domain_skill_record(
+    row: tuple[Any, ...],
+    *,
+    current_policy_fp: str | None = None,
+) -> DomainSkillRecord:
+    row_fp = str(row[8]).strip()
+    probe = dict(row[18] or {})
+    drift = bool(probe.get("policy_drift_detected")) or (
+        current_policy_fp is not None and row_fp != current_policy_fp
+    )
+    return DomainSkillRecord(
+        tenant_id=str(row[0]),
+        skill_id=str(row[1]),
+        version=int(row[2]),
+        skill_title=str(row[3]),
+        domain_summary=str(row[4] or ""),
+        evolution_round=int(row[5] or 0),
+        parent_sha256=str(row[6]).strip(),
+        content_sha256=str(row[7]).strip(),
+        policy_fingerprint_sha256=row_fp,
+        policy_drift_detected=drift,
+        is_external_safe=bool(row[9]),
+        autonomy_tier=row[10],
+        lora_adapter_id=str(row[11]) if row[11] is not None else None,
+        operating_sop=str(row[12]),
+        context_tool_playbook=str(row[13]),
+        common_pitfalls=str(row[14]),
+        validator_checklist=str(row[15]),
+        trigger_config=dict(row[16] or {}),
+        evidence_refs=list(row[17] or []),
+        probe_summary=probe,
+        source_kind=row[19],
+        access_scope=str(row[20]),
+        status=row[21],
+        approved_by=str(row[22]) if row[22] is not None else None,
+        approved_at=row[23],
+        created_at=row[24],
+        updated_at=row[25],
+    )
+
+
+def _fetch_tenant_policy_fingerprint_cur(cur: psycopg.Cursor[Any], tid: str) -> str:
+    cur.execute(
+        """
+        SELECT rule_id, rule_kind, rule_tag, severity, ast_predicate
+          FROM graphlode_brain.mined_rules
+         WHERE tenant_id = %s
+           AND status = 'CUSTOMER_APPROVED'
+         ORDER BY rule_id ASC;
+        """,
+        (tid,),
+    )
+    rows = [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4]) for r in cur.fetchall()]
+    return compute_policy_fingerprint(rows)
+
+
+def _append_brain_audit_event_for_scopes(
+    cur: psycopg.Cursor[Any],
+    *,
+    tenant_id: str,
+    event_type: str,
+    actor: str,
+    subject_id: str,
+    verdict: str,
+    payload: dict[str, Any],
+    effective_scopes: Sequence[str],
+) -> tuple[int, str]:
+    """Seal an `audit_trail` entry even when caller lacks `org:default` SELECT scope."""
+    if "org:default" in effective_scopes:
+        return append_brain_audit_event(
+            cur,
+            tenant_id=tenant_id,
+            event_type=event_type,
+            actor=actor,
+            subject_id=subject_id,
+            verdict=verdict,
+            payload=payload,
+        )
+    tid = validate_tenant_slug(tenant_id)
+    ev_type = event_type.strip()[:64]
+    clean_actor = actor.strip()[:128]
+    clean_subj = subject_id.strip()[:256]
+    clean_verdict = verdict.strip()[:64]
+    if not ev_type or not clean_actor or not clean_subj or not clean_verdict:
+        raise ValueError("event_type, actor, subject_id, and verdict must be non-empty")
+    payload_json = json.dumps(payload, sort_keys=True, allow_nan=False, default=str)
+    payload_sha = compute_canonical_payload_sha256(payload)
+    cur.execute(
+        """
+        INSERT INTO graphlode_brain.audit_trail (
+            tenant_id, tenant_seq, event_type, actor, subject_id, verdict,
+            payload, payload_sha256, prev_hash, entry_hash, access_scope
+        )
+        VALUES (%s, 1, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, 'org:default');
+        """,
+        (
+            tid,
+            ev_type,
+            clean_actor,
+            clean_subj,
+            clean_verdict,
+            payload_json,
+            payload_sha,
+            _GENESIS_HEX,
+            _GENESIS_HEX,
+        ),
+    )
+    return 0, _GENESIS_HEX
 
 
 def append_brain_audit_event(
@@ -641,6 +768,16 @@ def _fetch_brain_kpis_cur(
         (tid,),
     )
     p_row = cur.fetchone() or (0, 0)
+    cur.execute(
+        """
+        SELECT count(*) FILTER (WHERE status = 'DRAFT'),
+               count(*) FILTER (WHERE status = 'CUSTOMER_APPROVED')
+          FROM graphlode_brain.domain_skills
+         WHERE tenant_id = %s;
+        """,
+        (tid,),
+    )
+    s_row = cur.fetchone() or (0, 0)
     if include_audit_tail:
         cur.execute(
             "SELECT valid, checked_rows FROM graphlode_brain.verify_brain_audit_chain_tail(%s);",
@@ -662,6 +799,8 @@ def _fetch_brain_kpis_cur(
         unresolved_conflicts_count=int(r_row[3] or 0),
         draft_processes_count=int(p_row[0] or 0),
         approved_processes_count=int(p_row[1] or 0),
+        draft_skills_count=int(s_row[0] or 0),
+        approved_skills_count=int(s_row[1] or 0),
         savepoint_p50_ms=round(float(r_row[4]), 3) if r_row[4] is not None else None,
         savepoint_p95_ms=round(float(r_row[5]), 3) if r_row[5] is not None else None,
         audit_chain_valid=bool(a_row[0]),
@@ -756,6 +895,26 @@ def get_brain_workbench_snapshot(
         )
         procs = [_row_to_process_record(r) for r in cur.fetchall()]
         docs = _fetch_evidence_docs_cur(cur, tid, capped_limit=capped_limit)
+        current_fp = _fetch_tenant_policy_fingerprint_cur(cur, tid)
+        cur.execute(
+            f"""
+            SELECT {_DOMAIN_SKILL_COLS}
+              FROM graphlode_brain.domain_skills
+             WHERE tenant_id = %s
+               AND status <> 'SUPERSEDED'
+             ORDER BY skill_id ASC,
+                      CASE status
+                          WHEN 'CUSTOMER_APPROVED' THEN 0
+                          WHEN 'DRAFT' THEN 1
+                          ELSE 2
+                      END,
+                      version DESC;
+            """,
+            (tid,),
+        )
+        skills = [
+            _row_to_domain_skill_record(r, current_policy_fp=current_fp) for r in cur.fetchall()
+        ]
 
     return BrainWorkbenchStateResponse(
         tenant_id=tid,
@@ -763,6 +922,7 @@ def get_brain_workbench_snapshot(
         rules=rules,
         processes=procs,
         evidence_docs=docs,
+        domain_skills=skills,
     )
 
 
@@ -1051,10 +1211,385 @@ def record_doc_classification(
     return bool(row[0]), audit_seq, entry_hash
 
 
+def upsert_domain_skill_draft(
+    pool: ConnectionCheckoutPool,
+    *,
+    tenant_id: str,
+    skill: DomainSkillIn,
+    actor: str,
+    policy_fingerprint_sha256: str | None = None,
+    note: str = "",
+    access_scopes: Sequence[str] = ("org:default",),
+) -> DomainSkillRecord:
+    """Stage or update a `DRAFT` domain skill version without disturbing active versions."""
+    tid = validate_tenant_slug(tenant_id)
+    effective_scopes = validate_access_scopes(access_scopes)
+    if skill.access_scope not in set(effective_scopes):
+        raise PermissionError(
+            f"Domain skill {skill.skill_id!r} access_scope {skill.access_scope!r} "
+            "is outside authorized scopes"
+        )
+    clean_actor = actor.strip()
+    if not clean_actor:
+        raise ValueError("actor must be non-empty")
+
+    explicit_fp: str | None = None
+    if policy_fingerprint_sha256 is not None and policy_fingerprint_sha256.strip():
+        candidate_fp = policy_fingerprint_sha256.strip()
+        if not is_valid_sha256_hex(candidate_fp):
+            raise ValueError(f"Invalid policy_fingerprint_sha256: {policy_fingerprint_sha256!r}")
+        explicit_fp = candidate_fp
+
+    content_sha = compute_skill_content_sha256(skill)
+
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=effective_scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        commit=True,
+    ) as (_, cur):
+        current_fp = _fetch_tenant_policy_fingerprint_cur(cur, tid)
+        effective_fp = explicit_fp if explicit_fp is not None else current_fp
+
+        cur.execute(
+            """
+            SELECT version, status, content_sha256
+              FROM graphlode_brain.domain_skills
+             WHERE tenant_id = %s AND skill_id = %s
+             ORDER BY version DESC
+             FOR UPDATE;
+            """,
+            (tid, skill.skill_id),
+        )
+        existing = cur.fetchall()
+        approved_sha = _GENESIS_HEX
+        draft_version: int | None = None
+        max_version = 0
+        for row in existing:
+            ver = int(row[0])
+            st = str(row[1])
+            max_version = max(max_version, ver)
+            if st == "CUSTOMER_APPROVED":
+                approved_sha = str(row[2]).strip()
+            elif st == "DRAFT":
+                draft_version = ver
+
+        parent_sha = skill.parent_sha256 if skill.parent_sha256 != _GENESIS_HEX else approved_sha
+
+        if draft_version is not None:
+            target_version = draft_version
+            cur.execute(
+                f"""
+                UPDATE graphlode_brain.domain_skills
+                   SET skill_title               = %s,
+                       domain_summary            = %s,
+                       evolution_round           = %s,
+                       parent_sha256             = %s,
+                       content_sha256            = %s,
+                       policy_fingerprint_sha256 = %s,
+                       is_external_safe          = %s,
+                       autonomy_tier             = %s,
+                       lora_adapter_id           = %s,
+                       operating_sop             = %s,
+                       context_tool_playbook     = %s,
+                       common_pitfalls           = %s,
+                       validator_checklist       = %s,
+                       trigger_config            = %s::jsonb,
+                       evidence_refs             = %s::jsonb,
+                       probe_summary             = %s::jsonb,
+                       source_kind               = %s,
+                       access_scope              = %s
+                 WHERE tenant_id = %s AND skill_id = %s AND version = %s AND status = 'DRAFT'
+                RETURNING {_DOMAIN_SKILL_COLS};
+                """,
+                (
+                    skill.skill_title,
+                    skill.domain_summary,
+                    skill.evolution_round,
+                    parent_sha,
+                    content_sha,
+                    effective_fp,
+                    skill.is_external_safe,
+                    skill.autonomy_tier,
+                    skill.lora_adapter_id,
+                    skill.operating_sop,
+                    skill.context_tool_playbook,
+                    skill.common_pitfalls,
+                    skill.validator_checklist,
+                    json.dumps(skill.trigger_config, allow_nan=False, default=str),
+                    json.dumps(skill.evidence_refs, allow_nan=False, default=str),
+                    json.dumps(skill.probe_summary, allow_nan=False, default=str),
+                    skill.source_kind,
+                    skill.access_scope,
+                    tid,
+                    skill.skill_id,
+                    target_version,
+                ),
+            )
+        else:
+            target_version = max_version + 1
+            cur.execute(
+                f"""
+                INSERT INTO graphlode_brain.domain_skills (
+                    tenant_id, skill_id, version, skill_title, domain_summary,
+                    evolution_round, parent_sha256, content_sha256, policy_fingerprint_sha256,
+                    is_external_safe, autonomy_tier, lora_adapter_id,
+                    operating_sop, context_tool_playbook, common_pitfalls, validator_checklist,
+                    trigger_config, evidence_refs, probe_summary, source_kind,
+                    access_scope, status
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s::jsonb, %s::jsonb, %s::jsonb, %s,
+                    %s, 'DRAFT'
+                )
+                RETURNING {_DOMAIN_SKILL_COLS};
+                """,
+                (
+                    tid,
+                    skill.skill_id,
+                    target_version,
+                    skill.skill_title,
+                    skill.domain_summary,
+                    skill.evolution_round,
+                    parent_sha,
+                    content_sha,
+                    effective_fp,
+                    skill.is_external_safe,
+                    skill.autonomy_tier,
+                    skill.lora_adapter_id,
+                    skill.operating_sop,
+                    skill.context_tool_playbook,
+                    skill.common_pitfalls,
+                    skill.validator_checklist,
+                    json.dumps(skill.trigger_config, allow_nan=False, default=str),
+                    json.dumps(skill.evidence_refs, allow_nan=False, default=str),
+                    json.dumps(skill.probe_summary, allow_nan=False, default=str),
+                    skill.source_kind,
+                    skill.access_scope,
+                ),
+            )
+
+        saved = cur.fetchone()
+        assert saved is not None
+
+        _append_brain_audit_event_for_scopes(
+            cur,
+            tenant_id=tid,
+            event_type="SKILL_DRAFT_STAGED",
+            actor=clean_actor,
+            subject_id=f"{skill.skill_id}:v{target_version}",
+            verdict="DRAFT",
+            payload={
+                "skill_id": skill.skill_id,
+                "version": target_version,
+                "content_sha256": content_sha,
+                "parent_sha256": parent_sha,
+                "policy_fingerprint_sha256": effective_fp,
+                "source_kind": skill.source_kind,
+                "evolution_round": skill.evolution_round,
+                "is_external_safe": skill.is_external_safe,
+                "note": note.strip()[:512],
+            },
+            effective_scopes=effective_scopes,
+        )
+
+    return _row_to_domain_skill_record(saved, current_policy_fp=current_fp)
+
+
+def list_domain_skills(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    include_superseded: bool = False,
+    access_scopes: Sequence[str] = ("org:default",),
+) -> list[DomainSkillRecord]:
+    """List domain skills visible in the authorized tenant + access scopes."""
+    tid = validate_tenant_slug(tenant_id)
+    scopes = validate_access_scopes(access_scopes)
+    with tenant_transaction(
+        pool, tid, read_only=True, repeatable_read=True, access_scopes=scopes
+    ) as (_, cur):
+        current_fp = _fetch_tenant_policy_fingerprint_cur(cur, tid)
+        cur.execute(
+            f"""
+            SELECT {_DOMAIN_SKILL_COLS}
+              FROM graphlode_brain.domain_skills
+             WHERE tenant_id = %s
+               AND (%s::BOOLEAN IS TRUE OR status <> 'SUPERSEDED')
+             ORDER BY skill_id ASC,
+                      CASE status
+                          WHEN 'CUSTOMER_APPROVED' THEN 0
+                          WHEN 'DRAFT' THEN 1
+                          WHEN 'CUSTOMER_REJECTED' THEN 2
+                          ELSE 3
+                      END,
+                      version DESC;
+            """,
+            (tid, include_superseded),
+        )
+        return [
+            _row_to_domain_skill_record(r, current_policy_fp=current_fp) for r in cur.fetchall()
+        ]
+
+
+def record_skill_decision(
+    pool: ConnectionCheckoutPool,
+    *,
+    tenant_id: str,
+    skill_id: str,
+    version: int | None = None,
+    actor: str,
+    decision: Literal["DRAFT", "CUSTOMER_APPROVED", "CUSTOMER_REJECTED"],
+    autonomy_tier: BrainAutonomyTier | None = None,
+    lora_adapter_id: str | None = None,
+    note: str = "",
+    access_scopes: Sequence[str] = ("org:default",),
+) -> tuple[DomainSkillRecord, int, str]:
+    """Record an audited Screen D sign-off decision on a domain skill (0ms supersession)."""
+    tid = validate_tenant_slug(tenant_id)
+    sid = validate_rule_or_process_id(skill_id)
+    effective_scopes = validate_access_scopes(access_scopes)
+    clean_actor = actor.strip()
+    if not clean_actor:
+        raise ValueError("actor must be non-empty")
+
+    validated_lora: str | None = None
+    if lora_adapter_id is not None:
+        validated_lora = (
+            None if lora_adapter_id == "" else validate_lora_adapter_id(lora_adapter_id)
+        )
+
+    with tenant_transaction(
+        pool,
+        tid,
+        access_scopes=effective_scopes,
+        advisory_lock_domain=LOCK_DOMAIN_METADATA,
+        commit=True,
+    ) as (_, cur):
+        current_fp = _fetch_tenant_policy_fingerprint_cur(cur, tid)
+        cur.execute(
+            """
+            SELECT version, status, autonomy_tier, lora_adapter_id
+              FROM graphlode_brain.domain_skills
+             WHERE tenant_id = %s AND skill_id = %s
+             ORDER BY version DESC
+             FOR UPDATE;
+            """,
+            (tid, sid),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            raise LookupError(f"Domain skill {sid!r} not found for tenant {tid!r}")
+
+        target_row: tuple[Any, ...] | None = None
+        if version is not None:
+            for r in rows:
+                if int(r[0]) == version:
+                    target_row = r
+                    break
+            if target_row is None:
+                raise LookupError(
+                    f"Domain skill {sid!r} version {version} not found for tenant {tid!r}"
+                )
+        else:
+            for r in rows:
+                if str(r[1]) == "DRAFT":
+                    target_row = r
+                    break
+            if target_row is None:
+                target_row = rows[0]
+
+        target_ver = int(target_row[0])
+        old_status = str(target_row[1])
+        new_autonomy_tier = autonomy_tier if autonomy_tier is not None else str(target_row[2])
+        new_lora = (
+            validated_lora
+            if lora_adapter_id is not None
+            else (str(target_row[3]) if target_row[3] is not None else None)
+        )
+
+        superseded_versions: list[int] = []
+        if decision == "CUSTOMER_APPROVED" and old_status == "DRAFT":
+            cur.execute(
+                """
+                UPDATE graphlode_brain.domain_skills
+                   SET status = 'SUPERSEDED'
+                 WHERE tenant_id = %s
+                   AND skill_id = %s
+                   AND status = 'CUSTOMER_APPROVED'
+                   AND version <> %s
+                RETURNING version;
+                """,
+                (tid, sid, target_ver),
+            )
+            superseded_versions = [int(r[0]) for r in cur.fetchall()]
+
+        approved_by = clean_actor if decision == "CUSTOMER_APPROVED" else None
+        cur.execute(
+            f"""
+            UPDATE graphlode_brain.domain_skills
+               SET autonomy_tier   = %s,
+                   lora_adapter_id = %s,
+                   status          = %s,
+                   approved_by     = %s,
+                   approved_at     = CASE
+                       WHEN %s = 'CUSTOMER_APPROVED' THEN now()
+                       ELSE NULL
+                   END
+             WHERE tenant_id = %s AND skill_id = %s AND version = %s
+            RETURNING {_DOMAIN_SKILL_COLS};
+            """,
+            (
+                new_autonomy_tier,
+                new_lora,
+                decision,
+                approved_by,
+                decision,
+                tid,
+                sid,
+                target_ver,
+            ),
+        )
+        updated = cur.fetchone()
+        assert updated is not None
+        record = _row_to_domain_skill_record(updated, current_policy_fp=current_fp)
+
+        audit_seq, entry_hash = _append_brain_audit_event_for_scopes(
+            cur,
+            tenant_id=tid,
+            event_type="SKILL_SIGN_OFF_DECISION",
+            actor=clean_actor,
+            subject_id=f"{sid}:v{target_ver}",
+            verdict=record.status,
+            payload={
+                "skill_id": sid,
+                "version": target_ver,
+                "previous_status": old_status,
+                "requested_decision": decision,
+                "actual_status": record.status,
+                "superseded_versions": superseded_versions,
+                "content_sha256": record.content_sha256,
+                "parent_sha256": record.parent_sha256,
+                "autonomy_tier": record.autonomy_tier,
+                "lora_adapter_id": record.lora_adapter_id,
+                "note": note.strip()[:512],
+            },
+            effective_scopes=effective_scopes,
+        )
+
+    return record, audit_seq, entry_hash
+
+
 def _render_approved_skill_markdown(
     tid: str,
     rules: Sequence[BrainRuleRecord],
     procs: Sequence[BrainProcessMapRecord],
+    skills: Sequence[DomainSkillRecord] = (),
 ) -> str:
     def _single_line(text: str, *, max_chars: int = 256) -> str:
         collapsed = " ".join(_sanitize_markdown_text(text, max_chars=max_chars).splitlines())
@@ -1066,6 +1601,7 @@ def _render_approved_skill_markdown(
         "artifact: graphlode_company_brain_skill",
         f"approved_rules_count: {len(rules)}",
         f"approved_processes_count: {len(procs)}",
+        f"approved_domain_skills_count: {len(skills)}",
         "---",
         "",
         f"# Executable Company Brain Skill — `{tid}`",
@@ -1107,13 +1643,42 @@ def _render_approved_skill_markdown(
                 lines.append(f"- **Observed Transitions:** {seq}")
                 lines.append("")
 
+    lines.append("## Approved Whole-Company Domain Skills")
+    lines.append("")
+    if not skills:
+        lines.append("_No customer-approved domain skills active in the current access scopes._")
+        lines.append("")
+    else:
+        for s in skills:
+            safe_title = _single_line(s.skill_title, max_chars=256)
+            ext_flag = "true" if s.is_external_safe else "false"
+            lines.append(
+                f"### `{s.skill_id}` (v{s.version}) — {safe_title} "
+                f"({s.autonomy_tier}, external_safe={ext_flag})"
+            )
+            if s.domain_summary:
+                lines.append(_sanitize_markdown_text(s.domain_summary, max_chars=1024))
+                lines.append("")
+            lines.append("#### 1. Operating SOP")
+            lines.append(_sanitize_markdown_text(s.operating_sop, max_chars=4000))
+            lines.append("")
+            lines.append("#### 2. Context & Tool Playbook")
+            lines.append(_sanitize_markdown_text(s.context_tool_playbook, max_chars=4000))
+            lines.append("")
+            lines.append("#### 3. Common Pitfalls")
+            lines.append(_sanitize_markdown_text(s.common_pitfalls, max_chars=4000))
+            lines.append("")
+            lines.append("#### 4. Validator Checklist")
+            lines.append(_sanitize_markdown_text(s.validator_checklist, max_chars=4000))
+            lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
 def _fetch_approved_skill_artifacts(
     cur: psycopg.Cursor[Any],
     tid: str,
-) -> tuple[list[BrainRuleRecord], list[BrainProcessMapRecord]]:
+) -> tuple[list[BrainRuleRecord], list[BrainProcessMapRecord], list[DomainSkillRecord]]:
     cur.execute(
         """
         SELECT tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
@@ -1139,7 +1704,20 @@ def _fetch_approved_skill_artifacts(
         (tid,),
     )
     procs = [_row_to_process_record(r) for r in cur.fetchall()]
-    return rules, procs
+    current_fp = compute_policy_fingerprint(
+        [(r.rule_id, r.rule_kind, r.rule_tag, r.severity, r.ast_predicate) for r in rules]
+    )
+    cur.execute(
+        f"""
+        SELECT {_DOMAIN_SKILL_COLS}
+          FROM graphlode_brain.domain_skills
+         WHERE tenant_id = %s AND status = 'CUSTOMER_APPROVED'
+         ORDER BY skill_id ASC;
+        """,
+        (tid,),
+    )
+    skills = [_row_to_domain_skill_record(r, current_policy_fp=current_fp) for r in cur.fetchall()]
+    return rules, procs, skills
 
 
 def export_approved_skill_markdown(
@@ -1157,8 +1735,8 @@ def export_approved_skill_markdown(
     with tenant_transaction(
         pool, tid, read_only=True, repeatable_read=True, access_scopes=access_scopes
     ) as (_, cur):
-        rules, procs = _fetch_approved_skill_artifacts(cur, tid)
-    return _render_approved_skill_markdown(tid, rules, procs)
+        rules, procs, skills = _fetch_approved_skill_artifacts(cur, tid)
+    return _render_approved_skill_markdown(tid, rules, procs, skills)
 
 
 def project_brain_skill_md(
@@ -1180,7 +1758,7 @@ def project_brain_skill_md(
         cur.execute("SELECT 1 FROM graphlode.tenants WHERE tenant_id = %s;", (tid,))
         if cur.fetchone() is None:
             return None
-        rules, procs = _fetch_approved_skill_artifacts(cur, tid)
-        markdown = _render_approved_skill_markdown(tid, rules, procs)
+        rules, procs, skills = _fetch_approved_skill_artifacts(cur, tid)
+        markdown = _render_approved_skill_markdown(tid, rules, procs, skills)
         target = skill_store.project_brain_markdown(tid, markdown)
     return markdown, target

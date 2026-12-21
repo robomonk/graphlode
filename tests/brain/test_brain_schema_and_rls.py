@@ -88,6 +88,7 @@ def test_migration_0015_and_function_70_applied_and_role_isolated(
         assert [r[0] for r in rows] == [
             "audit_checkpoints",
             "audit_trail",
+            "domain_skills",
             "edges",
             "evidence_docs",
             "mined_rules",
@@ -1127,7 +1128,7 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
         assert cur.fetchone() == (False, 2)
         conn.rollback()
 
-    # Zero-SSH offboarding via graphlode_control purges ALL 7 graphlode_brain tables
+    # Zero-SSH offboarding via graphlode_control purges ALL 8 graphlode_brain tables
     with psycopg.connect(db_endpoints.control_dsn) as conn, conn.cursor() as cur:
         cur.execute("SELECT graphlode.deprovision_tenant_graph(%s);", (tid,))
         conn.commit()
@@ -1137,6 +1138,7 @@ def test_server_sealed_audit_chain_immutability_tamper_detection_and_offboarding
             "nodes",
             "edges",
             "process_maps",
+            "domain_skills",
             "mined_rules",
             "evidence_docs",
             "audit_trail",

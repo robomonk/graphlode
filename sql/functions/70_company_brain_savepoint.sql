@@ -666,6 +666,126 @@ CREATE TRIGGER trg_10_validate_evidence_doc
     FOR EACH ROW
     EXECUTE FUNCTION graphlode_brain.trg_validate_evidence_doc();
 
+CREATE OR REPLACE FUNCTION graphlode_brain.trg_validate_domain_skill()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+VOLATILE
+SET search_path = pg_catalog, graphlode, graphlode_brain
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status IN ('CUSTOMER_APPROVED', 'SUPERSEDED') THEN
+            PERFORM graphlode.raise_gl_error(
+                'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                pg_catalog.jsonb_build_object(
+                    'error_code', 'GL010',
+                    'skill_id', NEW.skill_id,
+                    'version', NEW.version,
+                    'reason', 'direct_approval_insert_forbidden',
+                    'remediation_hint', 'Insert domain_skills as DRAFT first and promote via audited customer sign-off.'
+                )
+            );
+        END IF;
+        NEW.approved_by := NULL;
+        NEW.approved_at := NULL;
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF OLD.status IN ('CUSTOMER_APPROVED', 'SUPERSEDED')
+           AND (
+               NEW.skill_id IS DISTINCT FROM OLD.skill_id
+               OR NEW.version IS DISTINCT FROM OLD.version
+               OR NEW.parent_sha256 IS DISTINCT FROM OLD.parent_sha256
+               OR NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256
+               OR NEW.is_external_safe IS DISTINCT FROM OLD.is_external_safe
+               OR NEW.autonomy_tier IS DISTINCT FROM OLD.autonomy_tier
+               OR NEW.lora_adapter_id IS DISTINCT FROM OLD.lora_adapter_id
+               OR NEW.operating_sop IS DISTINCT FROM OLD.operating_sop
+               OR NEW.context_tool_playbook IS DISTINCT FROM OLD.context_tool_playbook
+               OR NEW.common_pitfalls IS DISTINCT FROM OLD.common_pitfalls
+               OR NEW.validator_checklist IS DISTINCT FROM OLD.validator_checklist
+               OR NEW.trigger_config IS DISTINCT FROM OLD.trigger_config
+               OR NEW.access_scope IS DISTINCT FROM OLD.access_scope
+           )
+        THEN
+            PERFORM graphlode.raise_gl_error(
+                'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                pg_catalog.jsonb_build_object(
+                    'error_code', 'GL010',
+                    'skill_id', OLD.skill_id,
+                    'version', OLD.version,
+                    'reason', 'immutable_approved_skill_version',
+                    'remediation_hint', 'Approved or superseded domain_skills versions are immutable; stage version + 1 as DRAFT.'
+                )
+            );
+        END IF;
+
+        IF OLD.status IN ('CUSTOMER_REJECTED', 'SUPERSEDED')
+           AND NEW.status = 'CUSTOMER_APPROVED'
+        THEN
+            PERFORM graphlode.raise_gl_error(
+                'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                pg_catalog.jsonb_build_object(
+                    'error_code', 'GL010',
+                    'skill_id', NEW.skill_id,
+                    'version', NEW.version,
+                    'reason', 'non_draft_skill_requires_draft_reset',
+                    'remediation_hint', 'Reset skill version to DRAFT (or stage version + 1 DRAFT) before approving.'
+                )
+            );
+        END IF;
+
+        IF NEW.status = 'SUPERSEDED'
+           AND OLD.status NOT IN ('CUSTOMER_APPROVED', 'SUPERSEDED')
+        THEN
+            PERFORM graphlode.raise_gl_error(
+                'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                pg_catalog.jsonb_build_object(
+                    'error_code', 'GL010',
+                    'skill_id', NEW.skill_id,
+                    'version', NEW.version,
+                    'reason', 'invalid_superseded_transition',
+                    'remediation_hint', 'Only CUSTOMER_APPROVED skill versions may transition to SUPERSEDED.'
+                )
+            );
+        END IF;
+
+        IF OLD.status = 'CUSTOMER_APPROVED' AND NEW.status IN ('CUSTOMER_APPROVED', 'SUPERSEDED') THEN
+            NEW.approved_by := OLD.approved_by;
+            NEW.approved_at := OLD.approved_at;
+        ELSIF OLD.status = 'SUPERSEDED' AND NEW.status = 'SUPERSEDED' THEN
+            NEW.approved_by := OLD.approved_by;
+            NEW.approved_at := OLD.approved_at;
+        ELSIF NEW.status = 'CUSTOMER_APPROVED' THEN
+            IF NULLIF(pg_catalog.btrim(COALESCE(NEW.approved_by, '')), '') IS NULL THEN
+                PERFORM graphlode.raise_gl_error(
+                    'GL010', 'SopPolicyViolationError', NEW.tenant_id, NULL,
+                    pg_catalog.jsonb_build_object(
+                        'error_code', 'GL010',
+                        'skill_id', NEW.skill_id,
+                        'version', NEW.version,
+                        'reason', 'missing_approved_by',
+                        'remediation_hint', 'CUSTOMER_APPROVED domain_skills require non-empty server-derived approved_by.'
+                    )
+                );
+            END IF;
+            NEW.approved_by := pg_catalog.btrim(NEW.approved_by);
+            NEW.approved_at := COALESCE(NEW.approved_at, now());
+        ELSE
+            NEW.approved_by := NULL;
+            NEW.approved_at := NULL;
+        END IF;
+    END IF;
+
+    NEW.updated_at := now();
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_10_validate_domain_skill ON graphlode_brain.domain_skills;
+CREATE TRIGGER trg_10_validate_domain_skill
+    BEFORE INSERT OR UPDATE ON graphlode_brain.domain_skills
+    FOR EACH ROW
+    EXECUTE FUNCTION graphlode_brain.trg_validate_domain_skill();
+
 -- ============================================================================
 -- 4. Server-Sealed Append-Only SHA-256 Audit Trail (`LOCK_DOMAIN_BRAIN_AUDIT = 3`)
 -- ============================================================================

@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from graphlode.db.tx import validate_access_scopes
 from graphlode.sandbox.outbox import validate_tenant_slug
@@ -18,6 +18,10 @@ BrainRuleKind = Literal["MUTATION_GUARD", "ACCESS_GUARD", "WORKFLOW_GUARD"]
 BrainRuleSeverity = Literal["BLOCK", "WARN", "WAIVER"]
 BrainSourceKind = Literal["DOCUMENT_MINED", "EMPIRICAL_MINED", "HYBRID_RECONCILED"]
 BrainApprovalStatus = Literal["DRAFT", "CUSTOMER_APPROVED", "CUSTOMER_REJECTED"]
+BrainAutonomyTier = Literal["SHADOW_OBSERVE", "ASSISTED_APPROVAL", "BOUNDED_AUTO_EXECUTE"]
+BrainSkillStatus = Literal["DRAFT", "CUSTOMER_APPROVED", "CUSTOMER_REJECTED", "SUPERSEDED"]
+BrainSkillDecisionStatus = Literal["DRAFT", "CUSTOMER_APPROVED", "CUSTOMER_REJECTED"]
+BrainSkillSourceKind = Literal["AUTO_SEEDED", "HARNESS2_EVOLVED", "OPERATOR_AUTHORED"]
 BrainProcessType = Literal["STAGE_WORKFLOW", "HANDOFF_ROUTING", "APPROVAL_CHAIN"]
 BrainClassificationStatus = Literal["AUTO_INFERRED", "CUSTOMER_CONFIRMED"]
 BrainAccessTargetKind = Literal["NODE", "EVIDENCE_DOC"]
@@ -30,6 +34,7 @@ MAX_BRAIN_EDGES_PER_BATCH = 2500
 MAX_BRAIN_DOCS_PER_BATCH = 500
 MAX_EVIDENCE_TITLE_BYTES = 2048
 MAX_EVIDENCE_BODY_BYTES = 131072
+MAX_DOMAIN_SKILL_SECTION_CHARS = 4000
 
 CANONICAL_LINE_ITEM_EDGES: tuple[str, ...] = (
     "QUOTES_PRODUCT",
@@ -46,6 +51,7 @@ CANONICAL_PARENT_LINK_EDGES: tuple[str, ...] = (
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _RULE_OR_PROC_ID_RE = re.compile(r"^[a-z0-9_]{3,96}$")
 _RULE_TAG_RE = re.compile(r"^[a-z0-9_]{2,48}$")
+_LORA_ADAPTER_ID_RE = re.compile(r"^[a-zA-Z0-9_./:-]{1,128}$")
 
 
 def _normalize_optional_utc(dt: datetime | None) -> datetime | None:
@@ -584,6 +590,8 @@ class BrainKpiSnapshot(_StrictBrainModel):
     unresolved_conflicts_count: int
     draft_processes_count: int
     approved_processes_count: int
+    draft_skills_count: int = 0
+    approved_skills_count: int = 0
     savepoint_p50_ms: float | None = None
     savepoint_p95_ms: float | None = None
     audit_chain_valid: bool
@@ -618,6 +626,209 @@ class BrainMineAndBacktestResult(_StrictBrainModel):
     wall_ms: float
 
 
+class DomainSkillIn(_StrictBrainModel):
+    """Structured 4-section whole-company domain skill candidate (`<= 4,000` chars)."""
+
+    skill_id: str
+    skill_title: str = Field(min_length=1, max_length=256)
+    domain_summary: str = Field(default="", max_length=1024)
+    evolution_round: int = Field(default=0, ge=0)
+    parent_sha256: str = Field(default="0" * 64, pattern=r"^[0-9a-f]{64}$")
+    is_external_safe: bool = False
+    autonomy_tier: BrainAutonomyTier = "ASSISTED_APPROVAL"
+    lora_adapter_id: str | None = None
+    operating_sop: str = Field(min_length=1, max_length=MAX_DOMAIN_SKILL_SECTION_CHARS)
+    context_tool_playbook: str = Field(min_length=1, max_length=MAX_DOMAIN_SKILL_SECTION_CHARS)
+    common_pitfalls: str = Field(min_length=1, max_length=MAX_DOMAIN_SKILL_SECTION_CHARS)
+    validator_checklist: str = Field(min_length=1, max_length=MAX_DOMAIN_SKILL_SECTION_CHARS)
+    trigger_config: dict[str, Any] = Field(default_factory=dict)
+    evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
+    probe_summary: dict[str, Any] = Field(default_factory=dict)
+    source_kind: BrainSkillSourceKind = "AUTO_SEEDED"
+    access_scope: str = "org:default"
+
+    @field_validator("skill_id")
+    @classmethod
+    def _check_skill_id(cls, value: str) -> str:
+        return validate_rule_or_process_id(value)
+
+    @field_validator("skill_title")
+    @classmethod
+    def _check_skill_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 256:
+            raise ValueError("skill_title must be 1..256 non-whitespace characters")
+        return cleaned
+
+    @field_validator(
+        "operating_sop",
+        "context_tool_playbook",
+        "common_pitfalls",
+        "validator_checklist",
+    )
+    @classmethod
+    def _check_nonempty_section(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Domain skill section must be non-empty")
+        return value
+
+    @field_validator("lora_adapter_id")
+    @classmethod
+    def _check_lora_adapter_id(cls, value: str | None) -> str | None:
+        return validate_lora_adapter_id(value)
+
+    @field_validator("access_scope")
+    @classmethod
+    def _check_scope(cls, value: str) -> str:
+        return _validate_single_scope(value)
+
+    @model_validator(mode="after")
+    def _check_combined_section_budget(self) -> DomainSkillIn:
+        total_chars = (
+            len(self.operating_sop)
+            + len(self.context_tool_playbook)
+            + len(self.common_pitfalls)
+            + len(self.validator_checklist)
+        )
+        if total_chars > MAX_DOMAIN_SKILL_SECTION_CHARS:
+            raise ValueError(
+                f"Combined 4-section length ({total_chars}) exceeds "
+                f"{MAX_DOMAIN_SKILL_SECTION_CHARS} character ceiling"
+            )
+        return self
+
+
+def compute_skill_content_sha256(skill: DomainSkillIn) -> str:
+    """Compute canonical SHA-256 over a domain skill's 4 sections, safety flag & triggers."""
+    return compute_canonical_payload_sha256(
+        {
+            "skill_id": skill.skill_id,
+            "is_external_safe": skill.is_external_safe,
+            "operating_sop": skill.operating_sop,
+            "context_tool_playbook": skill.context_tool_playbook,
+            "common_pitfalls": skill.common_pitfalls,
+            "validator_checklist": skill.validator_checklist,
+            "trigger_config": skill.trigger_config,
+        }
+    )
+
+
+class DomainSkillRecord(_StrictBrainModel):
+    """Hydrated `graphlode_brain.domain_skills` row with policy drift & worker/validator views."""
+
+    tenant_id: str
+    skill_id: str
+    version: int = Field(default=1, ge=1)
+    skill_title: str
+    domain_summary: str = ""
+    evolution_round: int = 0
+    parent_sha256: str
+    content_sha256: str
+    policy_fingerprint_sha256: str
+    policy_drift_detected: bool = False
+    is_external_safe: bool = False
+    autonomy_tier: BrainAutonomyTier = "ASSISTED_APPROVAL"
+    lora_adapter_id: str | None = None
+    operating_sop: str
+    context_tool_playbook: str
+    common_pitfalls: str
+    validator_checklist: str
+    trigger_config: dict[str, Any] = Field(default_factory=dict)
+    evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
+    probe_summary: dict[str, Any] = Field(default_factory=dict)
+    source_kind: BrainSkillSourceKind = "AUTO_SEEDED"
+    access_scope: str = "org:default"
+    status: BrainSkillStatus = "DRAFT"
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def render_worker_markdown(self) -> str:
+        """Render Sections 1..3 as a compact, byte-stable prefix for vLLM prefix caching."""
+        return (
+            f"## Domain Skill: {self.skill_title} (`{self.skill_id}` v{self.version})\n"
+            f"### 1. Operating SOP\n{self.operating_sop.strip()}\n\n"
+            f"### 2. Context & Tool Playbook\n{self.context_tool_playbook.strip()}\n\n"
+            f"### 3. Common Pitfalls\n{self.common_pitfalls.strip()}\n"
+        )
+
+    def render_validator_markdown(self) -> str:
+        """Render Section 4 validator checklist (used only when `enable_handoff_validator=True`)."""
+        return (
+            f"## Validator Checklist: {self.skill_title} (`{self.skill_id}` v{self.version})\n"
+            f"{self.validator_checklist.strip()}\n"
+        )
+
+
+class SkillUpsertRequest(_StrictBrainModel):
+    """Payload for `POST /rpc/v1/brain/skills/upsert` and Screen D `.../brain/skills/upsert`."""
+
+    tenant_id: str | None = None
+    skill: DomainSkillIn
+    actor: str = Field(default="internal_rpc", min_length=1, max_length=128)
+    policy_fingerprint_sha256: str | None = None
+    note: str = Field(default="", max_length=512)
+
+    @field_validator("tenant_id")
+    @classmethod
+    def _check_opt_tenant_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_tenant_slug(value)
+
+    @field_validator("actor")
+    @classmethod
+    def _check_actor(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("actor must be non-empty")
+        return cleaned
+
+    @field_validator("policy_fingerprint_sha256")
+    @classmethod
+    def _check_opt_fp(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not _SHA256_HEX_RE.fullmatch(cleaned):
+            raise ValueError("policy_fingerprint_sha256 must be a 64-character hex SHA-256")
+        return cleaned
+
+
+class BrainSkillUpsertResponse(_StrictBrainModel):
+    """Audited response returned after staging or updating a `DRAFT` domain skill version."""
+
+    skill: DomainSkillRecord
+    audit_seq: int | None = None
+    entry_hash: str | None = None
+
+
+class SkillDecisionRequest(_StrictBrainModel):
+    """Screen D Workbench sign-off payload for `POST .../brain/skills/{skill_id}/decision`."""
+
+    decision: BrainSkillDecisionStatus
+    version: int | None = Field(default=None, ge=1)
+    autonomy_tier: BrainAutonomyTier | None = None
+    lora_adapter_id: str | None = None
+    note: str = Field(default="", max_length=512)
+
+    @field_validator("lora_adapter_id")
+    @classmethod
+    def _check_lora_adapter_id(cls, value: str | None) -> str | None:
+        return validate_lora_adapter_id(value)
+
+
+class BrainSkillDecisionResponse(_StrictBrainModel):
+    """Audited response returned after approving/rejecting/resetting a domain skill on Screen D."""
+
+    skill: DomainSkillRecord
+    audit_seq: int
+    entry_hash: str
+
+
 class BrainWorkbenchStateResponse(_StrictBrainModel):
     """Complete Screen D Customer Validation Workbench snapshot for a single tenant."""
 
@@ -626,6 +837,7 @@ class BrainWorkbenchStateResponse(_StrictBrainModel):
     rules: list[BrainRuleRecord] = Field(default_factory=list)
     processes: list[BrainProcessMapRecord] = Field(default_factory=list)
     evidence_docs: list[BrainEvidenceDocSummary] = Field(default_factory=list)
+    domain_skills: list[DomainSkillRecord] = Field(default_factory=list)
 
 
 class BrainRuleDecisionResponse(_StrictBrainModel):
@@ -759,10 +971,20 @@ class BrainRecommendResponse(_StrictBrainModel):
 
 
 def validate_rule_or_process_id(identifier: str) -> str:
-    """Validate SQL regex `^[a-z0-9_]{3,96}$` for rule_id / process_id."""
+    """Validate SQL regex `^[a-z0-9_]{3,96}$` for rule_id / process_id / skill_id."""
     cleaned = identifier.strip()
     if not _RULE_OR_PROC_ID_RE.fullmatch(cleaned):
-        raise ValueError(f"Invalid rule/process identifier: {identifier!r}")
+        raise ValueError(f"Invalid rule/process/skill identifier: {identifier!r}")
+    return cleaned
+
+
+def validate_lora_adapter_id(adapter_id: str | None) -> str | None:
+    """Validate optional Multi-LoRA adapter identifier (`^[a-zA-Z0-9_./:-]{1,128}$`)."""
+    if adapter_id is None:
+        return None
+    cleaned = adapter_id.strip()
+    if not _LORA_ADAPTER_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid lora_adapter_id: {adapter_id!r}")
     return cleaned
 
 

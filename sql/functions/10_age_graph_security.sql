@@ -756,6 +756,7 @@ BEGIN
         DELETE FROM graphlode_brain.audit_trail       WHERE tenant_id = p_tenant_id;
         DELETE FROM graphlode_brain.evidence_docs     WHERE tenant_id = p_tenant_id;
         DELETE FROM graphlode_brain.mined_rules       WHERE tenant_id = p_tenant_id;
+        DELETE FROM graphlode_brain.domain_skills     WHERE tenant_id = p_tenant_id;
         DELETE FROM graphlode_brain.process_maps      WHERE tenant_id = p_tenant_id;
         DELETE FROM graphlode_brain.edges             WHERE tenant_id = p_tenant_id;
         DELETE FROM graphlode_brain.nodes             WHERE tenant_id = p_tenant_id;
