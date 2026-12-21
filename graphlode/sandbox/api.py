@@ -714,7 +714,7 @@ def create_sandbox_app(
 
     app = FastAPI(
         title="Graphlode Sovereign Company Brain & Savepoint Sandbox RPC",
-        version="2.1.0",
+        version="2.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

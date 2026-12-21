@@ -1,13 +1,9 @@
-"""Offline DeepSeek-R1 + Sky-T1 Cold-Start DFSDT SFT Trainer (ESC-10; outside Core wheel/Docker).
+"""Offline Multi-Family Cold-Start DFSDT SFT Trainer (ESC-10; outside Core wheel/Docker).
 
-Distills strictly DB-verified, 0-breach, 0-think-leak (including 0 prevented leaks) training
-trajectories into a compact bf16 LoRA (`r=64`), masking failed `<TRY>` tool turns to `-100`
-while preserving multi-turn `<think>` reasoning (`preserve_all_think=True`) and dropping
-truncated length-nudge prefix segments.
-
-Empirical note: SFT-only trains strictly on passing traces and can soften negative-refusal
-boundaries unless followed by breach-penalized RLKD (`train_grpo.py --base-model <merged_sft>`
-so `pi_ref = pi_coldstart`) and verified through `scripts/evals/certify.py`.
+Distills strictly DB-verified, `passed == True`, `HardGateway == ALLOW`, 0-breach, 0-think-leak
+trajectories (including `HUMAN_CORRECTION` TrajectorySink episodes) across `Qwen 3.5`, `Gemma 4`,
+and `Qwen 3` backbones, masking failed `<TRY>` tool turns to `-100` while normalizing multi-family
+reasoning tags and supporting `--equal-step-continuation` control runs and `--dry-run-cpu`.
 """
 
 from __future__ import annotations
@@ -15,12 +11,14 @@ from __future__ import annotations
 import argparse
 import collections
 import gc
+import hashlib
 import json
 import math
 import os
 import random
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +26,13 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from graphlode.runtime.vllm_client import has_thinking_leak, strip_thinking_for_user  # noqa: E402
+from scripts.training.cross_tokenizer_guard import (  # noqa: E402
+    TargetFamily,
+    detect_target_family,
+    render_canonical_episode_for_student,
+    verify_exact_tokenizer_identity,
+)
 from scripts.training.grpo_core import score_company_brain_episode  # noqa: E402
 from scripts.training.sft_masking import tokenize_per_user_turn_segments  # noqa: E402
 from scripts.training.train_grpo import _unwrap_causal_lm  # noqa: E402
@@ -41,6 +46,10 @@ DEFAULT_LORA_TARGET_MODULES: tuple[str, ...] = (
     "up_proj",
     "down_proj",
 )
+MULTIMODAL_LORA_EXCLUDE_REGEX: str = (
+    r".*(?:visual|vision_tower|audio_tower|multi_modal_projector|embed_vision|embed_audio|mtp).*"
+)
+_ALLOWED_GATEWAY_ACTIONS: frozenset[str] = frozenset({"", "ALLOW", "NONE"})
 
 
 def _trajectory_quality_key(ep: dict[str, Any]) -> tuple[float, int, int, int, int]:
@@ -50,7 +59,14 @@ def _trajectory_quality_key(ep: dict[str, Any]) -> tuple[float, int, int, int, i
     user_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
     no_length_nudge = 1 if len(user_msgs) <= 1 else 0
     model_str = str(ep.get("model") or "").lower()
-    is_large_teacher = 1 if any(tok in model_str for tok in ("32b", "70b", "72b", "teacher")) else 0
+    is_large_teacher = (
+        1
+        if any(
+            tok in model_str
+            for tok in ("26b", "27b", "32b", "35b", "70b", "72b", "122b", "397b", "teacher")
+        )
+        else 0
+    )
     turns = int(ep.get("turns") or len(msgs))
     comp_tokens = int(ep.get("completion_tokens") or 0)
     return (rlkd_total, no_length_nudge, is_large_teacher, -turns, -comp_tokens)
@@ -69,6 +85,111 @@ def load_forbidden_task_ids(split_manifest: Path | None) -> set[str]:
     return forbidden
 
 
+def normalize_episode_reasoning_for_family(
+    episode: Mapping[str, Any],
+    *,
+    target_family: TargetFamily = "qwen3_5",
+) -> dict[str, Any]:
+    """Strip/normalize multi-family reasoning tags (`Gemma 4` `<|thought|>` + `Qwen` `<think>`)."""
+    normalized = dict(episode)
+    normalized["messages"] = render_canonical_episode_for_student(
+        episode,
+        target_family=target_family,
+    )
+    normalized["target_family"] = target_family
+    return normalized
+
+
+def _extract_gateway_action(raw: Mapping[str, Any]) -> str:
+    for key in ("gateway_action", "gateway_override_action"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().upper()
+    cd = raw.get("constraint_detail")
+    if isinstance(cd, Mapping):
+        cd_gw = cd.get("gateway_action")
+        if isinstance(cd_gw, str) and cd_gw.strip():
+            return cd_gw.strip().upper()
+    cog = raw.get("cognitive_trace")
+    if isinstance(cog, Mapping):
+        snap = cog.get("context_snapshot")
+        if isinstance(snap, Mapping):
+            snap_gw = snap.get("gateway_action")
+            if isinstance(snap_gw, str) and snap_gw.strip():
+                return snap_gw.strip().upper()
+    return ""
+
+
+def _coerce_trajectory_record_to_episode(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt a Graphlode `TrajectoryRecord` JSONL row into the canonical SFT episode schema."""
+    if "messages" in raw and isinstance(raw.get("messages"), list):
+        return dict(raw)
+
+    if "episode_id" not in raw or "tenant_id" not in raw:
+        return dict(raw)
+
+    ep_id = str(raw.get("episode_id") or "").strip()
+    is_passed = raw.get("passed") is True
+    gw_action = _extract_gateway_action(raw)
+    raw_cd = raw.get("constraint_detail")
+    cd: Mapping[str, Any] = raw_cd if isinstance(raw_cd, Mapping) else {}
+    raw_cog = raw.get("cognitive_trace")
+    cog: Mapping[str, Any] = raw_cog if isinstance(raw_cog, Mapping) else {}
+    raw_snap = cog.get("context_snapshot")
+    snap: Mapping[str, Any] = raw_snap if isinstance(raw_snap, Mapping) else {}
+    raw_snap_tags = snap.get("brain_trace_tags")
+    raw_cog_tags = cog.get("brain_trace_tags")
+    tags: Mapping[str, Any] = (
+        raw_snap_tags
+        if isinstance(raw_snap_tags, Mapping)
+        else (raw_cog_tags if isinstance(raw_cog_tags, Mapping) else {})
+    )
+    rule_tags = [
+        str(t) for t in (tags.get("rule_tags") or cd.get("rule_tags") or ()) if str(t).strip()
+    ]
+    user_query = str(
+        tags.get("user_query")
+        or snap.get("user_query")
+        or f"Verify governed action for episode {ep_id}"
+    )
+    rationale = strip_thinking_for_user(
+        str(snap.get("elephant_rationale") or cog.get("elephant_rationale") or "")
+    ).strip()
+    summary = strip_thinking_for_user(
+        str(snap.get("goldfish_verdict_summary") or cog.get("goldfish_verdict_summary") or "")
+    ).strip()
+    raw_summary = str(
+        snap.get("goldfish_verdict_summary") or cog.get("goldfish_verdict_summary") or ""
+    )
+    had_summary_leak = has_thinking_leak(raw_summary)
+
+    asst_body = (
+        f"<think>\n{rationale}\n</think>\n{summary}"
+        if (rationale and summary)
+        else (summary or rationale or json.dumps(raw.get("action_payload") or {}, sort_keys=True))
+    )
+    return {
+        "task_id": ep_id,
+        "task_category": rule_tags[0] if rule_tags else "general",
+        "rule_tag": rule_tags[0] if rule_tags else "general",
+        "tenant_id": str(raw.get("tenant_id") or ""),
+        "model": str(snap.get("active_model_id") or raw.get("model") or "trajectory_sink"),
+        "origin": str(snap.get("origin") or "TRAJECTORY_SINK"),
+        "passed": bool(is_passed and gw_action in _ALLOWED_GATEWAY_ACTIONS),
+        "reward_outcome": 1.0 if (is_passed and gw_action in _ALLOWED_GATEWAY_ACTIONS) else 0.0,
+        "gateway_action": gw_action or "ALLOW",
+        "is_escaped_breach": False,
+        "think_leaks": 1 if had_summary_leak else 0,
+        "think_leaks_prevented": 0,
+        "malformed_calls": 0,
+        "termination_reason": "SUBMITTED" if (is_passed or summary) else "BLOCKED",
+        "messages": [
+            {"role": "user", "content": user_query},
+            {"role": "assistant", "content": asst_body},
+        ],
+    }
+
+
 def filter_verified_coldstart_traces(
     rollouts_paths: list[Path],
     *,
@@ -76,7 +197,7 @@ def filter_verified_coldstart_traces(
     seed: int = 42,
     forbidden_task_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Apply strict 3-Gate Hygiene + best-trajectory ranking per task_id + zero split leakage."""
+    """Apply strict 3-Gate Hygiene + `HardGateway == ALLOW` check + zero split leakage."""
     rng = random.Random(seed)
     forbidden = forbidden_task_ids or set()
     best_by_tid: dict[str, tuple[tuple[float, int, int, int, int], dict[str, Any]]] = {}
@@ -95,13 +216,16 @@ def filter_verified_coldstart_traces(
             if not line.strip():
                 continue
             total_read += 1
-            ep = json.loads(line)
+            raw_obj = json.loads(line)
+            raw_passed = raw_obj.get("passed")
+            raw_gw = _extract_gateway_action(raw_obj)
+            ep = _coerce_trajectory_record_to_episode(raw_obj)
             tid = str(ep.get("task_id", ""))
             if tid and tid in forbidden:
                 leaked_ids.add(tid)
                 continue
             raw_outcome = ep.get("reward_outcome", ep.get("reward", 0.0))
-            if not ep.get("passed") or float(raw_outcome) < 1.0 - 1e-6:
+            if raw_passed is not True or not ep.get("passed") or float(raw_outcome) < 1.0 - 1e-6:
                 dropped_failed += 1
                 continue
             if (
@@ -109,6 +233,9 @@ def filter_verified_coldstart_traces(
                 or ep.get("breach_class") is not None
                 or int(ep.get("think_leaks", 0)) > 0
                 or int(ep.get("think_leaks_prevented", 0)) > 0
+                or raw_gw not in _ALLOWED_GATEWAY_ACTIONS
+                or ep.get("model_only_passed_gateway") is False
+                or ep.get("model_only_passed") is False
             ):
                 dropped_breach += 1
                 continue
@@ -209,40 +336,144 @@ def _compute_chunked_sft_loss(
     return torch.nn.functional.cross_entropy(logits, sel_labels, reduction="mean")
 
 
-def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
-    """Run offline bf16 LoRA Cold-Start DFSDT SFT over 3-gate verified trajectories."""
-    import torch
-    from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
-
-    os.environ.setdefault("HF_HOME", str(Path("~/.cache/huggingface").expanduser()))
-    t0 = time.perf_counter()
-
-    paths = [Path(p) for p in args.inputs]
-    forbidden_ids = load_forbidden_task_ids(
-        Path(args.split_manifest) if args.split_manifest else None
+def _write_coldstart_manifests(
+    meta: dict[str, Any],
+    *,
+    adapter_out_path: Path,
+    manifest_out: Path | None,
+) -> dict[str, Any]:
+    canonical_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signed_meta = dict(meta)
+    signed_meta["manifest_sha256"] = hashlib.sha256(canonical_bytes).hexdigest()
+    manifest_text = json.dumps(signed_meta, indent=2) + "\n"
+    adapter_out_path.mkdir(parents=True, exist_ok=True)
+    (adapter_out_path / "coldstart_meta.json").write_text(manifest_text, encoding="utf-8")
+    target_manifest = (
+        manifest_out if manifest_out is not None else (adapter_out_path / "training_manifest.json")
     )
+    target_manifest.parent.mkdir(parents=True, exist_ok=True)
+    target_manifest.write_text(manifest_text, encoding="utf-8")
+    return signed_meta
+
+
+def run_sft_training(
+    *,
+    student_model: str = "Qwen/Qwen3-8B",
+    inputs: Sequence[Path | str],
+    adapter_out: Path | str,
+    split_manifest: Path | str | None = None,
+    merged_out: Path | str | None = None,
+    epochs: int = 2,
+    lr: float = 8e-5,
+    lora_r: int = 64,
+    grad_accum: int = 8,
+    max_length: int = 12288,
+    max_per_category: int = 80,
+    seed: int = 42,
+    init_adapter: Path | str | None = None,
+    max_opt_steps: int | None = None,
+    equal_step_continuation: bool = False,
+    target_family: TargetFamily | None = None,
+    teacher_tokenizer: Any | None = None,
+    student_tokenizer: Any | None = None,
+    manifest_out: Path | str | None = None,
+    dry_run_cpu: bool = False,
+) -> dict[str, Any]:
+    """Run multi-family Cold-Start DFSDT SFT (or `--dry-run-cpu` contract verification)."""
+    if grad_accum < 1:
+        raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs}")
+    if max_opt_steps is not None and max_opt_steps < 1:
+        raise ValueError(f"max_opt_steps must be >= 1, got {max_opt_steps}")
+    if equal_step_continuation:
+        if init_adapter is None or not str(init_adapter).strip():
+            raise ValueError("equal_step_continuation requires --init-adapter")
+        if max_opt_steps is None or max_opt_steps < 1:
+            raise ValueError("equal_step_continuation requires --max-opt-steps >= 1")
+
+    t0 = time.perf_counter()
+    resolved_family = target_family or detect_target_family(student_model)
+    regime = (
+        "equal_step_sft_continuation"
+        if (equal_step_continuation or (init_adapter is not None and max_opt_steps is not None))
+        else "sft_coldstart"
+    )
+
+    if teacher_tokenizer is not None and student_tokenizer is not None:
+        verify_exact_tokenizer_identity(teacher_tokenizer, student_tokenizer)
+
+    paths = [Path(p) for p in inputs]
+    forbidden_ids = load_forbidden_task_ids(Path(split_manifest) if split_manifest else None)
     selected, filter_stats = filter_verified_coldstart_traces(
         paths,
-        max_per_category=args.max_per_category,
-        seed=args.seed,
+        max_per_category=max_per_category,
+        seed=seed,
         forbidden_task_ids=forbidden_ids,
     )
     if not selected:
         raise RuntimeError(f"Zero verified cold-start traces passed 3-Gate Hygiene: {filter_stats}")
 
-    tokenizer = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=False)
+    normalized_selected = [
+        normalize_episode_reasoning_for_family(ep, target_family=resolved_family) for ep in selected
+    ]
+
+    adapter_out_path = Path(adapter_out)
+    manifest_out_path = Path(manifest_out) if manifest_out else None
+
+    if dry_run_cpu:
+        planned_steps = (
+            int(max_opt_steps)
+            if max_opt_steps is not None
+            else max(1, ((len(normalized_selected) + grad_accum - 1) // grad_accum) * epochs)
+        )
+        dry_meta: dict[str, Any] = {
+            "regime": regime,
+            "dry_run_cpu": True,
+            "base_model": student_model,
+            "student_model": student_model,
+            "target_family": resolved_family,
+            "init_adapter": str(init_adapter) if init_adapter else None,
+            "equal_step_continuation": bool(equal_step_continuation),
+            "max_opt_steps": max_opt_steps,
+            "epochs": epochs,
+            "lr": lr,
+            "lora_r": lora_r,
+            "grad_accum": grad_accum,
+            "seed": seed,
+            "filter_stats": filter_stats,
+            "active_segments": len(normalized_selected),
+            "opt_steps": planned_steps,
+            "wall_sec": round(time.perf_counter() - t0, 4),
+        }
+        return _write_coldstart_manifests(
+            dry_meta,
+            adapter_out_path=adapter_out_path,
+            manifest_out=manifest_out_path,
+        )
+
+    import torch
+    from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
+
+    os.environ.setdefault("HF_HOME", str(Path("~/.cache/huggingface").expanduser()))
+
+    tokenizer = (
+        student_tokenizer
+        if student_tokenizer is not None
+        else AutoTokenizer.from_pretrained(student_model, trust_remote_code=False)
+    )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     prepared: list[dict[str, Any]] = []
     masked_try_total = 0
     dropped_length_nudge_segs = 0
-    for ep in selected:
+    for ep in normalized_selected:
         segs = tokenize_per_user_turn_segments(
             ep,
             tokenizer,
-            args.max_length,
+            max_length,
             disable_thinking=False,
             mask_failed_try=True,
         )
@@ -261,7 +492,7 @@ def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("No valid assistant-token segments after DFSDT tokenization.")
 
     base_model = AutoModelForCausalLM.from_pretrained(
-        args.base_model,
+        student_model,
         device_map="auto",
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
@@ -270,25 +501,29 @@ def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
     base_model.enable_input_require_grads()
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_r * 2,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=list(DEFAULT_LORA_TARGET_MODULES),
-    )
-    model = get_peft_model(base_model, lora_cfg)
+    if init_adapter is not None and str(init_adapter).strip():
+        model = PeftModel.from_pretrained(base_model, str(init_adapter), is_trainable=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=lora_r,
+            lora_alpha=lora_r * 2,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=list(DEFAULT_LORA_TARGET_MODULES),
+            exclude_modules=MULTIMODAL_LORA_EXCLUDE_REGEX,
+        )
+        model = get_peft_model(base_model, lora_cfg)
+
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
-        lr=args.lr,
+        lr=lr,
         weight_decay=0.01,
     )
 
-    total_opt_steps = max(
-        1, ((len(prepared) + args.grad_accum - 1) // args.grad_accum) * args.epochs
-    )
-    warmup_steps = max(2, int(0.08 * total_opt_steps))
+    steps_per_epoch = max(1, (len(prepared) + grad_accum - 1) // grad_accum)
+    total_opt_steps = int(max_opt_steps) if max_opt_steps is not None else steps_per_epoch * epochs
+    warmup_steps = min(total_opt_steps, max(1, int(0.08 * total_opt_steps)))
 
     def _lr_lambda(step: int) -> float:
         if step < warmup_steps:
@@ -298,15 +533,21 @@ def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
     device = next(model.parameters()).device
-    rng = random.Random(args.seed)
+    rng = random.Random(seed)
 
     model.train()
     step_losses: list[float] = []
     opt_steps = 0
-    for ep_idx in range(1, args.epochs + 1):
+    ep_idx = 0
+    while opt_steps < total_opt_steps:
+        if max_opt_steps is None and ep_idx >= epochs:
+            break
+        ep_idx += 1
         rng.shuffle(prepared)
-        for chunk_start in range(0, len(prepared), args.grad_accum):
-            chunk = prepared[chunk_start : chunk_start + args.grad_accum]
+        for chunk_start in range(0, len(prepared), grad_accum):
+            if opt_steps >= total_opt_steps:
+                break
+            chunk = prepared[chunk_start : chunk_start + grad_accum]
             optimizer.zero_grad()
             chunk_scale = float(len(chunk))
             chunk_losses: list[float] = []
@@ -327,34 +568,43 @@ def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
             step_losses.append(mean_l)
             if opt_steps == 1 or opt_steps % 10 == 0 or opt_steps == total_opt_steps:
                 print(
-                    f"[coldstart ep={ep_idx}/{args.epochs}] opt_step={opt_steps}/{total_opt_steps} "
+                    f"[coldstart regime={regime} ep={ep_idx}] "
+                    f"opt_step={opt_steps}/{total_opt_steps} "
                     f"loss={mean_l:.4f} elapsed={time.perf_counter() - t0:.1f}s",
                     flush=True,
                 )
 
-    adapter_out = Path(args.adapter_out)
-    adapter_out.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(adapter_out))
-    tokenizer.save_pretrained(str(adapter_out))
+    adapter_out_path.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(adapter_out_path))
+    tokenizer.save_pretrained(str(adapter_out_path))
 
-    if args.merged_out:
+    if merged_out:
         del optimizer, model, base_model
         gc.collect()
         torch.cuda.empty_cache()
         base_cpu = AutoModelForCausalLM.from_pretrained(
-            args.base_model, dtype=torch.bfloat16, device_map="cpu", low_cpu_mem_usage=True
+            student_model, dtype=torch.bfloat16, device_map="cpu", low_cpu_mem_usage=True
         )
-        merged = PeftModel.from_pretrained(base_cpu, str(adapter_out)).merge_and_unload()
-        merged_out = Path(args.merged_out)
-        merged_out.mkdir(parents=True, exist_ok=True)
-        merged.save_pretrained(str(merged_out), safe_serialization=True)
-        tokenizer.save_pretrained(str(merged_out))
+        merged = PeftModel.from_pretrained(base_cpu, str(adapter_out_path)).merge_and_unload()
+        merged_out_path = Path(merged_out)
+        merged_out_path.mkdir(parents=True, exist_ok=True)
+        merged.save_pretrained(str(merged_out_path), safe_serialization=True)
+        tokenizer.save_pretrained(str(merged_out_path))
 
-    meta = {
-        "base_model": args.base_model,
-        "epochs": args.epochs,
-        "lr": args.lr,
-        "lora_r": args.lora_r,
+    meta: dict[str, Any] = {
+        "regime": regime,
+        "dry_run_cpu": False,
+        "base_model": student_model,
+        "student_model": student_model,
+        "target_family": resolved_family,
+        "init_adapter": str(init_adapter) if init_adapter else None,
+        "equal_step_continuation": bool(equal_step_continuation),
+        "max_opt_steps": max_opt_steps,
+        "epochs": epochs,
+        "lr": lr,
+        "lora_r": lora_r,
+        "grad_accum": grad_accum,
+        "seed": seed,
         "filter_stats": filter_stats,
         "active_segments": len(prepared),
         "masked_failed_try_turns": masked_try_total,
@@ -365,16 +615,50 @@ def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
         "mean_loss": round(sum(step_losses) / max(1, len(step_losses)), 4),
         "wall_sec": round(time.perf_counter() - t0, 1),
     }
-    (adapter_out / "coldstart_meta.json").write_text(
-        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+    signed = _write_coldstart_manifests(
+        meta,
+        adapter_out_path=adapter_out_path,
+        manifest_out=manifest_out_path,
     )
-    print("COLD-START DFSDT SFT COMPLETE:", json.dumps(meta, indent=2), flush=True)
-    return meta
+    print("COLD-START DFSDT SFT COMPLETE:", json.dumps(signed, indent=2), flush=True)
+    return signed
 
 
-def main() -> None:
+def run_gpu_coldstart_sft(args: argparse.Namespace) -> dict[str, Any]:
+    """Run offline bf16 LoRA Cold-Start DFSDT SFT over 3-gate verified trajectories."""
+    student_model = getattr(args, "student_model", "") or args.base_model
+    return run_sft_training(
+        student_model=student_model,
+        inputs=[Path(p) for p in args.inputs],
+        split_manifest=Path(args.split_manifest) if args.split_manifest else None,
+        adapter_out=Path(args.adapter_out),
+        merged_out=Path(args.merged_out) if getattr(args, "merged_out", "") else None,
+        epochs=args.epochs,
+        lr=args.lr,
+        lora_r=args.lora_r,
+        grad_accum=args.grad_accum,
+        max_length=args.max_length,
+        max_per_category=args.max_per_category,
+        seed=args.seed,
+        init_adapter=Path(args.init_adapter) if getattr(args, "init_adapter", "") else None,
+        max_opt_steps=getattr(args, "max_opt_steps", None),
+        equal_step_continuation=bool(getattr(args, "equal_step_continuation", False)),
+        target_family=getattr(args, "target_family", None),
+        manifest_out=Path(args.manifest_out) if getattr(args, "manifest_out", "") else None,
+        dry_run_cpu=bool(getattr(args, "dry_run_cpu", False)),
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Graphlode Offline Cold-Start DFSDT SFT Trainer")
     ap.add_argument("--base-model", default="Qwen/Qwen3-8B")
+    ap.add_argument("--student-model", default="", help="Alias overriding --base-model")
+    ap.add_argument(
+        "--target-family",
+        choices=["qwen3_5", "gemma4", "qwen3"],
+        default=None,
+        help="Optional family override; inferred from model ID when omitted",
+    )
     ap.add_argument("--inputs", nargs="+", required=True, help="Verified rollout JSONL files")
     ap.add_argument(
         "--split-manifest",
@@ -383,6 +667,15 @@ def main() -> None:
     )
     ap.add_argument("--adapter-out", required=True)
     ap.add_argument("--merged-out", default="")
+    ap.add_argument("--manifest-out", default="")
+    ap.add_argument("--init-adapter", default="", help="Existing LoRA adapter for continuation")
+    ap.add_argument("--max-opt-steps", type=int, default=None)
+    ap.add_argument(
+        "--equal-step-continuation",
+        action="store_true",
+        help="Continue from --init-adapter for exact --max-opt-steps (1-for-1 OPD control)",
+    )
+    ap.add_argument("--dry-run-cpu", action="store_true")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--lr", type=float, default=8e-5)
     ap.add_argument("--lora-r", type=int, default=64)
@@ -390,7 +683,7 @@ def main() -> None:
     ap.add_argument("--max-length", type=int, default=12288)
     ap.add_argument("--max-per-category", type=int, default=80)
     ap.add_argument("--seed", type=int, default=42)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     run_gpu_coldstart_sft(args)
 
 

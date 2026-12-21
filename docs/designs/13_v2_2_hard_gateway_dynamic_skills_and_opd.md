@@ -1,6 +1,6 @@
 # Design Spec 13 — `v2.2.0` Server-Side Hard Gateway, Open-Domain Whole-Company Skills (`0016`) & Offline Rollout OPD
 
-- **Status:** Draft Pending User Approval (`v2.2.0`, additive on top of ratified `v2.0.0` Spec `11` and `v2.1.0` Spec `12`)
+- **Status:** APPROVED / IMPLEMENTED (`v2.2.0`, additive on top of ratified `v2.0.0` Spec `11` and `v2.1.0` Spec `12`)
 - **Governing Laws:** `AGENTS.md` (`v5.0`, `ESC-01`–`ESC-11`), `docs/PRODUCT_INVARIANTS.md` (`v5.0`)
 - **SBOM & Schema Impact:** `0` new runtime Python packages (`7 / 24` hash-pinned ceiling preserved in `pyproject.toml` and `requirements.lock`); `1` strictly additive SQL migration (`sql/migrations/0016_v2_2_domain_skills.sql`, adding the 8th `FORCE RLS` table `graphlode_brain.domain_skills`) + repeatable trigger/offboarding updates in `sql/functions/70_company_brain_savepoint.sql` and `sql/functions/10_age_graph_security.sql`; all GPU distillation, tokenizer-guard, and multi-round skill-evolution runners remain strictly outside `packages = ["graphlode"]` and shipped customer Docker images (`ESC-10`).
 

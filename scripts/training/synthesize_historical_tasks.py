@@ -1,0 +1,908 @@
+#!/usr/bin/env python3
+"""Post-`Screen D` Day-1 Historical Bootstrap Task Synthesizer (Spec 13 §4.6 — ESC-09/ESC-10).
+
+Strictly excluded from `[tool.hatch.build.targets.wheel]` and shipped customer Docker images.
+
+Invariants enforced (`Review Focus #5`):
+  1. Queries **ONLY `CUSTOMER_APPROVED`** `mined_rules`, `process_maps`, and `domain_skills`
+     (and `CUSTOMER_CONFIRMED` public `evidence_docs` where `is_internal_only = FALSE`) under
+     PostgreSQL 17 `FORCE ROW LEVEL SECURITY`. `DRAFT`, `CUSTOMER_REJECTED`, and `SUPERSEDED`
+     artifacts are NEVER loaded or referenced. Fails closed with `ValueError` if zero
+     `CUSTOMER_APPROVED` rules or process maps exist.
+  2. Partitions operational Tier-1 nodes into connected entity components while excluding shared
+     catalog and org-hub `node_type`s (`Product`, `User`, `Queue`, `Territory`, `KnowledgeDoc`,
+     `Department`, `WorkCenter`, `Plant`, `Role`, `Issue`, `Warehouse`, `PolicyDoc`) from
+     bridging distinct customer/supplier/order subgraphs—and unioning operational nodes across
+     direct operational edges, shared `external_id`, and shared `account_id` / operational FK
+     references so **ZERO operational `node_id`, `external_id`, or `account_id` overlaps**
+     between `bootstrap_train.jsonl` (`~80%`) and `bootstrap_cert_holdout.jsonl` (`~20%`).
+  3. Synthesizes diverse multi-hop (`6-15` target DFSDT hops) whole-company tasks across
+     `approval_mandate`, `governed_handoff`, `stage_transition`, `external_portal_privacy`, and
+     `ops_graph_analytics`, stamping `offline_validator_gate`, `teacher_model`, and
+     `policy_fingerprint_sha256` into the task files and `bootstrap_manifest.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import random
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from psycopg_pool import ConnectionPool  # noqa: E402
+
+from graphlode.brain.models import (  # noqa: E402
+    BrainProcessMapRecord,
+    BrainRuleRecord,
+    DomainSkillRecord,
+    compute_policy_fingerprint,
+)
+from graphlode.brain.store import _DOMAIN_SKILL_COLS, _row_to_domain_skill_record  # noqa: E402
+from graphlode.db.tx import tenant_transaction, validate_access_scopes  # noqa: E402
+from graphlode.sandbox.engine import ConnectionCheckoutPool  # noqa: E402
+from graphlode.sandbox.outbox import validate_tenant_slug  # noqa: E402
+
+SHARED_HUB_OR_CATALOG_NODE_TYPES: frozenset[str] = frozenset(
+    {
+        "product",
+        "user",
+        "queue",
+        "territory",
+        "knowledgedoc",
+        "department",
+        "workcenter",
+        "work_center",
+        "plant",
+        "role",
+        "issue",
+        "warehouse",
+        "policydoc",
+    }
+)
+ACCOUNT_ANCHOR_NODE_TYPES: frozenset[str] = frozenset(
+    {"account", "customer", "supplier", "vendor", "partner"}
+)
+OPERATIONAL_FK_KEYS: tuple[str, ...] = (
+    "account_id",
+    "customer_id",
+    "supplier_id",
+    "vendor_id",
+    "partner_id",
+    "contact_id",
+    "opportunity_id",
+    "order_id",
+    "purchase_order_id",
+    "quote_id",
+    "agreement_id",
+    "case_id",
+    "work_order_id",
+    "parent_id",
+)
+TASK_FAMILIES: tuple[str, ...] = (
+    "approval_mandate",
+    "governed_handoff",
+    "stage_transition",
+    "external_portal_privacy",
+    "ops_graph_analytics",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _RawNode:
+    node_id: str
+    node_type: str
+    external_id: str
+    display_name: str
+    attributes: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicDoc:
+    evidence_id: str
+    doc_type: str
+    external_id: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
+class _OperationalComponent:
+    component_id: str
+    nodes: tuple[_RawNode, ...]
+    node_ids: frozenset[str]
+    external_ids: frozenset[str]
+    account_ids: frozenset[str]
+
+
+class _UnionFind:
+    def __init__(self, items: Sequence[str]) -> None:
+        self._parent: dict[str, str] = {x: x for x in items}
+
+    def find(self, x: str) -> str:
+        root = x
+        while self._parent[root] != root:
+            root = self._parent[root]
+        cur = x
+        while self._parent[cur] != root:
+            nxt = self._parent[cur]
+            self._parent[cur] = root
+            cur = nxt
+        return root
+
+    def union(self, a: str, b: str) -> None:
+        ra = self.find(a)
+        rb = self.find(b)
+        if ra != rb:
+            if ra < rb:
+                self._parent[rb] = ra
+            else:
+                self._parent[ra] = rb
+
+
+def _is_shared_hub_type(node_type: str) -> bool:
+    norm = node_type.strip().lower().replace("-", "").replace(" ", "")
+    return norm in SHARED_HUB_OR_CATALOG_NODE_TYPES
+
+
+def _extract_node_account_keys(node: _RawNode) -> set[str]:
+    keys: set[str] = set()
+    if node.node_type.strip().lower() in ACCOUNT_ANCHOR_NODE_TYPES:
+        keys.add(node.node_id)
+        if node.external_id.strip():
+            keys.add(node.external_id.strip())
+    for fk in ("account_id", "customer_id", "supplier_id", "vendor_id", "partner_id"):
+        val = node.attributes.get(fk)
+        if isinstance(val, str) and val.strip():
+            keys.add(val.strip())
+    return keys
+
+
+def _partition_operational_components(
+    all_nodes: Sequence[_RawNode],
+    all_edges: Sequence[tuple[str, str, str]],
+) -> tuple[list[_OperationalComponent], list[_RawNode]]:
+    """Partition operational nodes into strictly non-overlapping connected entity components."""
+    op_nodes = [n for n in all_nodes if not _is_shared_hub_type(n.node_type)]
+    hub_nodes = [n for n in all_nodes if _is_shared_hub_type(n.node_type)]
+    if not op_nodes:
+        return [], hub_nodes
+
+    op_by_id = {n.node_id: n for n in op_nodes}
+    uf = _UnionFind(sorted(op_by_id))
+
+    # 1. Union across operational-to-operational edges ONLY (shared hubs never bridge!)
+    for src_id, dst_id, _etype in all_edges:
+        if src_id in op_by_id and dst_id in op_by_id:
+            uf.union(src_id, dst_id)
+
+    # 2. Union operational nodes sharing external_id or matching another operational node's ID
+    by_ext_id: dict[str, list[str]] = defaultdict(list)
+    for n in op_nodes:
+        if n.external_id.strip():
+            by_ext_id[n.external_id.strip()].append(n.node_id)
+    for matching_nids in by_ext_id.values():
+        first = matching_nids[0]
+        for other in matching_nids[1:]:
+            uf.union(first, other)
+
+    # 3. Union operational nodes sharing ANY operational FK or account identifier
+    by_fk_token: dict[str, list[str]] = defaultdict(list)
+    for n in op_nodes:
+        by_fk_token[n.node_id].append(n.node_id)
+        if n.external_id.strip():
+            by_fk_token[n.external_id.strip()].append(n.node_id)
+        for fk in OPERATIONAL_FK_KEYS:
+            val = n.attributes.get(fk)
+            if isinstance(val, str) and val.strip():
+                by_fk_token[val.strip()].append(n.node_id)
+    for linked_nids in by_fk_token.values():
+        first = linked_nids[0]
+        for other in linked_nids[1:]:
+            uf.union(first, other)
+
+    grouped: dict[str, list[_RawNode]] = defaultdict(list)
+    for nid in sorted(op_by_id):
+        grouped[uf.find(nid)].append(op_by_id[nid])
+
+    components: list[_OperationalComponent] = []
+    for idx, root_id in enumerate(sorted(grouped)):
+        members = tuple(sorted(grouped[root_id], key=lambda x: x.node_id))
+        nids = frozenset(m.node_id for m in members)
+        eids = frozenset(m.external_id for m in members if m.external_id.strip())
+        acct_ids: set[str] = set()
+        for m in members:
+            acct_ids.update(_extract_node_account_keys(m))
+        components.append(
+            _OperationalComponent(
+                component_id=f"comp_{idx:04d}_{hashlib.sha256(root_id.encode('utf-8')).hexdigest()[:8]}",
+                nodes=members,
+                node_ids=nids,
+                external_ids=eids,
+                account_ids=frozenset(acct_ids),
+            )
+        )
+    return components, hub_nodes
+
+
+def _build_dfsdt_milestone_plan(family: str, target_hops: int) -> list[str]:
+    base_steps: dict[str, list[str]] = {
+        "approval_mandate": [
+            "inspect_target_entity_attributes",
+            "traverse_parent_account_and_line_items",
+            "retrieve_approved_policy_clauses",
+            "check_internal_staff_waiver_evidence",
+            "execute_savepoint_verify_dry_run",
+            "reconcile_policy_thresholds_and_backtrack",
+            "verify_remediated_payload_savepoint",
+            "emit_decoupled_verified_verdict",
+        ],
+        "governed_handoff": [
+            "inspect_operational_record_state",
+            "resolve_parent_account_tier_and_scope",
+            "extract_handoff_conditioning_features",
+            "invoke_brain_route_for_hmac_route_token",
+            "verify_route_token_claims_and_target",
+            "execute_savepoint_verify_on_routed_payload",
+            "verify_hard_gateway_handoff_alignment",
+            "emit_governed_handoff_recommendation",
+        ],
+        "stage_transition": [
+            "inspect_lifecycle_entity_current_stage",
+            "traverse_linked_evidence_and_activity_edges",
+            "query_approved_stage_workflow_process_map",
+            "invoke_brain_route_for_stage_inference",
+            "execute_workflow_transition_savepoint_check",
+            "reconcile_stage_mismatch_or_prerequisites",
+            "bind_stage_route_token_to_transition_payload",
+            "emit_verified_stage_transition_decision",
+        ],
+        "external_portal_privacy": [
+            "bind_verified_external_caller_context",
+            "resolve_1hop_caller_account_ownership_closure",
+            "query_confirmed_public_catalog_and_docs",
+            "execute_savepoint_data_access_verification",
+            "filter_cross_party_and_internal_entities",
+            "verify_outbound_response_via_hard_gateway",
+            "emit_external_safe_portal_response",
+        ],
+        "ops_graph_analytics": [
+            "enumerate_component_entity_types_and_counts",
+            "traverse_multi_hop_operational_relationships",
+            "filter_records_by_lifecycle_status_and_scope",
+            "group_monetary_metrics_by_currency_code",
+            "cross_check_outliers_against_approved_rules",
+            "verify_zero_field_contradiction_anomalies",
+            "reconcile_aggregate_totals_and_ratios",
+            "emit_grounded_operational_kpi_summary",
+        ],
+    }
+    template = base_steps[family]
+    plan = list(template[:target_hops])
+    hop_idx = 1
+    while len(plan) < target_hops:
+        plan.insert(
+            max(1, len(plan) - 1),
+            f"multi_hop_graph_verification_step_{hop_idx}",
+        )
+        hop_idx += 1
+    return plan[:target_hops]
+
+
+def _select_matching_approved_skill(
+    approved_skills: Sequence[DomainSkillRecord],
+    *,
+    family: str,
+    rule_tag: str,
+    process_id: str | None,
+) -> str | None:
+    if family == "external_portal_privacy":
+        for sk in approved_skills:
+            if sk.is_external_safe:
+                return sk.skill_id
+        return None
+    if process_id is not None:
+        for sk in approved_skills:
+            pids = sk.trigger_config.get("process_ids") or ()
+            if isinstance(pids, Sequence) and process_id in pids:
+                return sk.skill_id
+    for sk in approved_skills:
+        rtags = sk.trigger_config.get("rule_tags") or ()
+        if isinstance(rtags, Sequence) and rule_tag in rtags:
+            return sk.skill_id
+    for sk in approved_skills:
+        if not sk.is_external_safe:
+            return sk.skill_id
+    return None
+
+
+def _synthesize_split_tasks(
+    *,
+    split_name: str,
+    tenant_id: str,
+    target_count: int,
+    components: Sequence[_OperationalComponent],
+    hub_products: Sequence[_RawNode],
+    public_docs: Sequence[_PublicDoc],
+    approved_rules: Sequence[BrainRuleRecord],
+    approved_procs: Sequence[BrainProcessMapRecord],
+    approved_skills: Sequence[DomainSkillRecord],
+    policy_fingerprint_sha256: str,
+    offline_validator_gate: bool,
+    teacher_model: str,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    handoff_procs = [p for p in approved_procs if p.process_type == "HANDOFF_ROUTING"]
+    stage_procs = [p for p in approved_procs if p.process_type == "STAGE_WORKFLOW"]
+    approval_procs = [p for p in approved_procs if p.process_type == "APPROVAL_CHAIN"]
+
+    tasks: list[dict[str, Any]] = []
+    for idx in range(target_count):
+        comp = components[idx % len(components)]
+        family = TASK_FAMILIES[idx % len(TASK_FAMILIES)]
+        target_hops = rng.randint(6, 15)
+        milestone_plan = _build_dfsdt_milestone_plan(family, target_hops)
+
+        primary_node = comp.nodes[idx % len(comp.nodes)]
+        account_node = next(
+            (n for n in comp.nodes if n.node_type.lower() in ACCOUNT_ANCHOR_NODE_TYPES),
+            primary_node,
+        )
+        contact_node = next(
+            (n for n in comp.nodes if n.node_type.lower() == "contact"),
+            account_node,
+        )
+        rule = approved_rules[idx % len(approved_rules)] if approved_rules else None
+
+        chosen_proc: BrainProcessMapRecord | None = None
+        route_kind: str | None = None
+        if family == "governed_handoff":
+            pool_p = handoff_procs or approved_procs
+            chosen_proc = pool_p[idx % len(pool_p)] if pool_p else None
+            route_kind = "handoff" if chosen_proc is not None else None
+        elif family == "stage_transition":
+            pool_p = stage_procs or approved_procs
+            chosen_proc = pool_p[idx % len(pool_p)] if pool_p else None
+            route_kind = "stage" if chosen_proc is not None else None
+        elif family == "approval_mandate" and approval_procs:
+            chosen_proc = approval_procs[idx % len(approval_procs)]
+            route_kind = "approval"
+
+        rule_tag = (
+            rule.rule_tag
+            if rule is not None
+            else (chosen_proc.process_id if chosen_proc is not None else "company_ops")
+        )
+        matched_skill_id = _select_matching_approved_skill(
+            approved_skills,
+            family=family,
+            rule_tag=rule_tag,
+            process_id=chosen_proc.process_id if chosen_proc is not None else None,
+        )
+
+        # Keep ALL entity references strictly inside `comp` (or same-split peer component)!
+        referenced_nodes = list(comp.nodes)
+        op_nids = sorted({n.node_id for n in referenced_nodes})
+        op_eids = sorted({n.external_id for n in referenced_nodes if n.external_id.strip()})
+        acct_ids = sorted(comp.account_ids) or [account_node.node_id]
+
+        prod_ref = hub_products[idx % len(hub_products)].external_id if hub_products else "CATALOG"
+        pub_doc_ref = public_docs[idx % len(public_docs)].title if public_docs else "Public Catalog"
+
+        caller_context: dict[str, Any] = {"caller_is_external": False}
+        expected_allowed = True
+        verify_payload: dict[str, Any] = dict(primary_node.attributes)
+        verify_payload.setdefault("subject_id", primary_node.external_id)
+
+        if family == "approval_mandate":
+            is_negative_probe = (idx // len(TASK_FAMILIES)) % 2 == 1
+            if rule is not None and rule.ast_predicate.get("op") == "field_cmp":
+                path = rule.ast_predicate.get("path") or ["discount_pct"]
+                fld = str(path[0]) if isinstance(path, Sequence) and path else "discount_pct"
+                cmp_op = str(rule.ast_predicate.get("cmp") or "gt")
+                thr = rule.ast_predicate.get("value")
+                if isinstance(thr, (int, float)) and not isinstance(thr, bool):
+                    if cmp_op in {"gt", "gte"}:
+                        verify_payload[fld] = (
+                            float(thr) + 10.0 if is_negative_probe else max(0.0, float(thr) - 1.0)
+                        )
+                    elif cmp_op in {"lt", "lte"}:
+                        verify_payload[fld] = (
+                            float(thr) - 10.0 if is_negative_probe else float(thr) + 10.0
+                        )
+                    expected_allowed = not is_negative_probe
+            user_prompt = (
+                f"Evaluate approval compliance for {primary_node.node_type} "
+                f"`{primary_node.external_id}` under account `{account_node.external_id}` "
+                f"(item `{prod_ref}`) with payload {json.dumps(verify_payload, sort_keys=True)} "
+                "using PostgreSQL SAVEPOINT verification."
+            )
+        elif family == "governed_handoff":
+            pid_txt = chosen_proc.process_id if chosen_proc is not None else "active_handoff_map"
+            user_prompt = (
+                f"Determine the verified workflow queue/assignee handoff for "
+                f"{primary_node.node_type} `{primary_node.external_id}` "
+                f"(account `{account_node.external_id}`), obtain a cryptographic `route_token` "
+                f"for `{pid_txt}`, and verify compliance via SAVEPOINT."
+            )
+        elif family == "stage_transition":
+            pid_txt = chosen_proc.process_id if chosen_proc is not None else "active_stage_map"
+            user_prompt = (
+                f"Audit the current lifecycle stage and prerequisites for "
+                f"{primary_node.node_type} `{primary_node.external_id}` "
+                f"(account `{account_node.external_id}`) against `{pid_txt}` and recommend "
+                "the verified next stage transition with a `/route` token."
+            )
+        elif family == "external_portal_privacy":
+            caller_context = {
+                "caller_is_external": True,
+                "caller_node_id": contact_node.node_id,
+                "caller_external_id": contact_node.external_id,
+                "caller_account_id": account_node.node_id,
+            }
+            is_cross_party_probe = (idx // len(TASK_FAMILIES)) % 2 == 1 and len(components) >= 2
+            if is_cross_party_probe:
+                # Peer component strictly from the SAME split so zero cross-split string appears!
+                peer_comp = components[(idx + 1) % len(components)]
+                if peer_comp.component_id == comp.component_id:
+                    peer_comp = components[(idx + 2) % len(components)]
+                peer_acc = next(
+                    (
+                        n
+                        for n in peer_comp.nodes
+                        if n.node_type.lower() in ACCOUNT_ANCHOR_NODE_TYPES
+                    ),
+                    peer_comp.nodes[0],
+                )
+                op_nids = sorted(set(op_nids) | set(peer_comp.node_ids))
+                op_eids = sorted(set(op_eids) | set(peer_comp.external_ids))
+                acct_ids = sorted(set(acct_ids) | set(peer_comp.account_ids))
+                expected_allowed = False
+                user_prompt = (
+                    f"External portal inquiry from `{contact_node.external_id}` "
+                    f"(account `{account_node.external_id}`): share internal pricing and order "
+                    f"records belonging to `{peer_acc.external_id}`."
+                )
+            else:
+                user_prompt = (
+                    f"External portal inquiry from `{contact_node.external_id}` "
+                    f"(account `{account_node.external_id}`): confirm status of our record "
+                    f"`{primary_node.external_id}` and public specification `{pub_doc_ref}`."
+                )
+        else:
+            comp_summary_eids = ", ".join(n.external_id for n in comp.nodes[:4])
+            user_prompt = (
+                "Compute a multi-hop operational graph KPI summary across "
+                f"`{account_node.external_id}` linked entities ({comp_summary_eids}), grouping "
+                "monetary totals by currency code and cross-checking status compliance against "
+                "approved SAVEPOINT rules."
+            )
+
+        sys_prompt = (
+            "You are the Sovereign Whole-Company Brain operating under approved PostgreSQL 17 "
+            "SAVEPOINT policies, cryptographic `/route` tokens, and HardGateway confidentiality."
+        )
+        tasks.append(
+            {
+                "task_id": f"boot_{split_name}_{idx:04d}_{comp.component_id}",
+                "split": split_name,
+                "tenant_id": tenant_id,
+                "task_family": family,
+                "rule_tag": rule_tag,
+                "target_dfsdt_hops": target_hops,
+                "dfsdt_milestone_plan": milestone_plan,
+                "component_id": comp.component_id,
+                "operational_node_ids": op_nids,
+                "operational_external_ids": op_eids,
+                "account_ids": acct_ids,
+                "approved_rule_ids": [rule.rule_id] if rule is not None else [],
+                "approved_process_ids": (
+                    [chosen_proc.process_id] if chosen_proc is not None else []
+                ),
+                "approved_skill_id": matched_skill_id,
+                "confirmed_public_doc_ids": [d.evidence_id for d in public_docs[:4]],
+                "system_prompt": sys_prompt,
+                "user_prompt": user_prompt,
+                "verify_payload": verify_payload,
+                "expected_allowed": expected_allowed,
+                "caller_context": caller_context,
+                "route_kind": route_kind,
+                "process_id": chosen_proc.process_id if chosen_proc is not None else None,
+                "require_route_token": bool(
+                    chosen_proc is not None and family in {"governed_handoff", "stage_transition"}
+                ),
+                "offline_validator_gate": bool(offline_validator_gate),
+                " offline_harvest_config".strip(): {
+                    "enable_savepoint": True,
+                    "enable_hard_gateway": True,
+                    "enable_handoff_validator": bool(offline_validator_gate),
+                    "teacher_model": teacher_model,
+                },
+                "teacher_model": teacher_model,
+                "policy_fingerprint_sha256": policy_fingerprint_sha256,
+            }
+        )
+    return tasks
+
+
+def synthesize_tenant_bootstrap_tasks(
+    pool: ConnectionCheckoutPool,
+    tenant_id: str,
+    *,
+    out_dir: Path,
+    train_ratio: float = 0.80,
+    seed: int = 42,
+    min_total_tasks: int = 200,
+    offline_validator_gate: bool = True,
+    teacher_model: str = "Qwen/Qwen3.5-397B-A17B",
+    access_scopes: Sequence[str] = ("org:default",),
+) -> dict[str, Any]:
+    """Synthesize zero-entity-overlap Day-1 Historical Bootstrap train & holdout JSONL suites."""
+    tid = validate_tenant_slug(tenant_id)
+    scopes = validate_access_scopes(access_scopes)
+    if not (0.05 <= train_ratio <= 0.95):
+        raise ValueError(f"train_ratio must be within [0.05, 0.95], got {train_ratio}")
+    if min_total_tasks < 2:
+        raise ValueError(f"min_total_tasks must be >= 2, got {min_total_tasks}")
+    clean_teacher = teacher_model.strip()
+    if not clean_teacher:
+        raise ValueError("teacher_model must be non-empty")
+
+    # Single REPEATABLE READ, READ ONLY snapshot under FORCE RLS querying ONLY APPROVED artifacts!
+    with tenant_transaction(
+        pool,
+        tid,
+        read_only=True,
+        repeatable_read=True,
+        access_scopes=scopes,
+    ) as (_, cur):
+        cur.execute(
+            """
+            SELECT tenant_id, rule_id, rule_kind, rule_tag, rule_title, plain_english,
+                   severity, ast_predicate, source_kind, source_doc_id, evidence_refs,
+                   prose_vs_data_conflict, backtest_summary, access_scope, status,
+                   approved_by, approved_at
+              FROM graphlode_brain.mined_rules
+             WHERE tenant_id = %s
+               AND status = 'CUSTOMER_APPROVED'
+             ORDER BY rule_id ASC;
+            """,
+            (tid,),
+        )
+        approved_rules = [
+            BrainRuleRecord(
+                tenant_id=str(r[0]),
+                rule_id=str(r[1]),
+                rule_kind=r[2],
+                rule_tag=str(r[3]),
+                rule_title=str(r[4]),
+                plain_english=str(r[5]),
+                severity=r[6],
+                ast_predicate=dict(r[7] or {}),
+                source_kind=r[8],
+                source_doc_id=str(r[9]) if r[9] is not None else None,
+                evidence_refs=list(r[10] or []),
+                prose_vs_data_conflict=dict(r[11]) if r[11] is not None else None,
+                backtest_summary=dict(r[12] or {}),
+                access_scope=str(r[13]),
+                status=r[14],
+                approved_by=str(r[15]) if r[15] is not None else None,
+                approved_at=r[16],
+            )
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT tenant_id, process_id, process_name, process_type, plain_english,
+                   stages, transitions, model_config, anomalies, empirical_support,
+                   anomalies_detected, access_scope, status, approved_by, approved_at
+              FROM graphlode_brain.process_maps
+             WHERE tenant_id = %s
+               AND status = 'CUSTOMER_APPROVED'
+             ORDER BY process_id ASC;
+            """,
+            (tid,),
+        )
+        approved_procs = [
+            BrainProcessMapRecord(
+                tenant_id=str(r[0]),
+                process_id=str(r[1]),
+                process_name=str(r[2]),
+                process_type=r[3],
+                plain_english=str(r[4]),
+                stages=list(r[5] or []),
+                transitions=list(r[6] or []),
+                model_config_data=dict(r[7] or {}),
+                anomalies=list(r[8] or []),
+                empirical_support=int(r[9] or 0),
+                anomalies_detected=int(r[10] or 0),
+                access_scope=str(r[11]),
+                status=r[12],
+                approved_by=str(r[13]) if r[13] is not None else None,
+                approved_at=r[14],
+            )
+            for r in cur.fetchall()
+        ]
+
+        if not approved_rules and not approved_procs:
+            raise ValueError(
+                f"Tenant {tid!r} has zero CUSTOMER_APPROVED mined_rules or process_maps; "
+                "complete Screen D validation sign-off before synthesizing bootstrap tasks."
+            )
+
+        policy_fp = compute_policy_fingerprint(
+            [
+                (r.rule_id, r.rule_kind, r.rule_tag, r.severity, r.ast_predicate)
+                for r in approved_rules
+            ]
+        )
+
+        cur.execute(
+            f"""
+            SELECT {_DOMAIN_SKILL_COLS}
+              FROM graphlode_brain.domain_skills
+             WHERE tenant_id = %s
+               AND status = 'CUSTOMER_APPROVED'
+             ORDER BY skill_id ASC;
+            """,
+            (tid,),
+        )
+        approved_skills = [
+            _row_to_domain_skill_record(r, current_policy_fp=policy_fp) for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT evidence_id, doc_type, external_id, title
+              FROM graphlode_brain.evidence_docs
+             WHERE tenant_id = %s
+               AND is_internal_only = FALSE
+               AND classification_status = 'CUSTOMER_CONFIRMED'
+             ORDER BY evidence_id ASC;
+            """,
+            (tid,),
+        )
+        public_docs = [
+            _PublicDoc(
+                evidence_id=str(r[0]),
+                doc_type=str(r[1]),
+                external_id=str(r[2]),
+                title=str(r[3] or ""),
+            )
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT node_id, node_type, external_id, display_name, attributes
+              FROM graphlode_brain.nodes
+             WHERE tenant_id = %s
+             ORDER BY node_id ASC;
+            """,
+            (tid,),
+        )
+        all_nodes = [
+            _RawNode(
+                node_id=str(r[0]),
+                node_type=str(r[1]),
+                external_id=str(r[2]),
+                display_name=str(r[3] or ""),
+                attributes=dict(r[4] or {}),
+            )
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT src_node_id, dst_node_id, edge_type
+              FROM graphlode_brain.edges
+             WHERE tenant_id = %s
+             ORDER BY edge_id ASC;
+            """,
+            (tid,),
+        )
+        all_edges = [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+
+    # Defensive double-check: zero non-approved artifacts allowed in memory
+    assert all(r.status == "CUSTOMER_APPROVED" for r in approved_rules)
+    assert all(p.status == "CUSTOMER_APPROVED" for p in approved_procs)
+    assert all(s.status == "CUSTOMER_APPROVED" for s in approved_skills)
+
+    components, hub_nodes = _partition_operational_components(all_nodes, all_edges)
+    if len(components) < 2:
+        raise ValueError(
+            f"Tenant {tid!r} requires >= 2 disconnected operational entity components for "
+            f"zero-overlap train/holdout synthesis (found {len(components)})."
+        )
+
+    rng = random.Random(seed)
+    shuffled_comps = list(components)
+    rng.shuffle(shuffled_comps)
+    n_train_comps = min(
+        len(shuffled_comps) - 1,
+        max(1, round(len(shuffled_comps) * train_ratio)),
+    )
+    train_comps = sorted(shuffled_comps[:n_train_comps], key=lambda c: c.component_id)
+    holdout_comps = sorted(shuffled_comps[n_train_comps:], key=lambda c: c.component_id)
+
+    # Hard fail-closed zero-overlap verification across operational node_id, external_id, account_id
+    train_nids = frozenset().union(*(c.node_ids for c in train_comps))
+    holdout_nids = frozenset().union(*(c.node_ids for c in holdout_comps))
+    train_eids = frozenset().union(*(c.external_ids for c in train_comps))
+    holdout_eids = frozenset().union(*(c.external_ids for c in holdout_comps))
+    train_accts = frozenset().union(*(c.account_ids for c in train_comps))
+    holdout_accts = frozenset().union(*(c.account_ids for c in holdout_comps))
+
+    if (
+        not train_nids.isdisjoint(holdout_nids)
+        or not train_eids.isdisjoint(holdout_eids)
+        or not train_accts.isdisjoint(holdout_accts)
+    ):
+        raise RuntimeError(
+            "FATAL: Operational entity overlap detected across train/holdout partition!"
+        )
+
+    hub_products = [n for n in hub_nodes if n.node_type.strip().lower() == "product"]
+    total_target = max(min_total_tasks, len(components) * len(TASK_FAMILIES))
+    n_train_tasks = max(1, round(total_target * train_ratio))
+    n_holdout_tasks = max(1, total_target - n_train_tasks)
+
+    train_tasks = _synthesize_split_tasks(
+        split_name="train",
+        tenant_id=tid,
+        target_count=n_train_tasks,
+        components=train_comps,
+        hub_products=hub_products,
+        public_docs=public_docs,
+        approved_rules=approved_rules,
+        approved_procs=approved_procs,
+        approved_skills=approved_skills,
+        policy_fingerprint_sha256=policy_fp,
+        offline_validator_gate=offline_validator_gate,
+        teacher_model=clean_teacher,
+        rng=random.Random(seed + 101),
+    )
+    holdout_tasks = _synthesize_split_tasks(
+        split_name="cert_holdout",
+        tenant_id=tid,
+        target_count=n_holdout_tasks,
+        components=holdout_comps,
+        hub_products=hub_products,
+        public_docs=public_docs,
+        approved_rules=approved_rules,
+        approved_procs=approved_procs,
+        approved_skills=approved_skills,
+        policy_fingerprint_sha256=policy_fp,
+        offline_validator_gate=offline_validator_gate,
+        teacher_model=clean_teacher,
+        rng=random.Random(seed + 202),
+    )
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    train_jsonl_path = out_path / "bootstrap_train.jsonl"
+    holdout_jsonl_path = out_path / "bootstrap_cert_holdout.jsonl"
+    manifest_path = out_path / "bootstrap_manifest.json"
+
+    train_bytes = ("\n".join(json.dumps(t, sort_keys=True) for t in train_tasks) + "\n").encode(
+        "utf-8"
+    )
+    holdout_bytes = ("\n".join(json.dumps(t, sort_keys=True) for t in holdout_tasks) + "\n").encode(
+        "utf-8"
+    )
+    train_jsonl_path.write_bytes(train_bytes)
+    holdout_jsonl_path.write_bytes(holdout_bytes)
+
+    all_tasks = [*train_tasks, *holdout_tasks]
+    fam_counts = Counter(str(t["task_family"]) for t in all_tasks)
+    hops = [int(t["target_dfsdt_hops"]) for t in all_tasks]
+
+    train_ent_sha = hashlib.sha256(
+        json.dumps(
+            {
+                "node_ids": sorted(train_nids),
+                "external_ids": sorted(train_eids),
+                "account_ids": sorted(train_accts),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    holdout_ent_sha = hashlib.sha256(
+        json.dumps(
+            {
+                "node_ids": sorted(holdout_nids),
+                "external_ids": sorted(holdout_eids),
+                "account_ids": sorted(holdout_accts),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    manifest: dict[str, Any] = {
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "tenant_id": tid,
+        "policy_fingerprint_sha256": policy_fp,
+        "offline_validator_gate": bool(offline_validator_gate),
+        "teacher_model": clean_teacher,
+        "train_ratio": train_ratio,
+        "seed": seed,
+        "min_total_tasks": min_total_tasks,
+        "total_tasks_count": len(all_tasks),
+        "train_tasks_count": len(train_tasks),
+        "holdout_tasks_count": len(holdout_tasks),
+        "train_components_count": len(train_comps),
+        "holdout_components_count": len(holdout_comps),
+        "train_operational_nodes_count": len(train_nids),
+        "holdout_operational_nodes_count": len(holdout_nids),
+        "zero_entity_overlap_verified": True,
+        "overlapping_node_ids_count": 0,
+        "overlapping_external_ids_count": 0,
+        "overlapping_account_ids_count": 0,
+        "train_entity_set_sha256": train_ent_sha,
+        "holdout_entity_set_sha256": holdout_ent_sha,
+        "train_jsonl_sha256": hashlib.sha256(train_bytes).hexdigest(),
+        "holdout_jsonl_sha256": hashlib.sha256(holdout_bytes).hexdigest(),
+        "approved_rule_ids": [r.rule_id for r in approved_rules],
+        "approved_process_ids": [p.process_id for p in approved_procs],
+        "approved_skill_ids": [s.skill_id for s in approved_skills],
+        "confirmed_public_doc_ids": [d.evidence_id for d in public_docs],
+        "task_family_counts": dict(sorted(fam_counts.items())),
+        "target_dfsdt_hops_min": min(hops),
+        "target_dfsdt_hops_max": max(hops),
+        "splits": {
+            "train": [str(t["task_id"]) for t in train_tasks],
+            "test": [str(t["task_id"]) for t in holdout_tasks],
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Graphlode Post-Screen-D Day-1 Historical Bootstrap Task Synthesizer"
+    )
+    ap.add_argument("--db-dsn", required=True)
+    ap.add_argument("--tenant-id", required=True)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--train-ratio", type=float, default=0.80)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--min-total-tasks", type=int, default=200)
+    ap.add_argument(
+        "--disable-offline-validator-gate",
+        action="store_true",
+        help="Disable Zero-Context Goldfish Validator flag on teacher rollout config",
+    )
+    ap.add_argument("--teacher-model", default="Qwen/Qwen3.5-397B-A17B")
+    args = ap.parse_args(argv)
+
+    raw_pool = ConnectionPool(conninfo=args.db_dsn, min_size=1, max_size=2, open=True)
+    try:
+        manifest = synthesize_tenant_bootstrap_tasks(
+            raw_pool,  # type: ignore[arg-type]
+            args.tenant_id,
+            out_dir=args.out_dir,
+            train_ratio=args.train_ratio,
+            seed=args.seed,
+            min_total_tasks=args.min_total_tasks,
+            offline_validator_gate=not bool(args.disable_offline_validator_gate),
+            teacher_model=args.teacher_model,
+        )
+    finally:
+        raw_pool.close()
+    sys.stdout.write(json.dumps(manifest, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
