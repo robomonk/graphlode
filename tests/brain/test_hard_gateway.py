@@ -1418,6 +1418,318 @@ def test_gateway_edge_cases_caller_resolution_legacy_handoffs_and_claim_mismatch
     assert rk_mismatch.reason_code == "ROUTE_TOKEN_CLAIM_MISMATCH"
 
 
+def test_gateway_review_round1_identity_waiver_advice_subject_binding_and_formatted_numbers() -> (
+    None
+):
+    guard_idx = TenantEntityGuardIndex.from_records(
+        tenant_id="unit_r1",
+        access_scopes=("org:default",),
+        include_draft=False,
+        policy_fingerprint_sha256="e" * 64,
+        nodes=(
+            ("account:ACC-APEX-1", "Account", "ACC-APEX-1", "Apex Fluidics", {}),
+            (
+                "contact:CONT-ALICE-1",
+                "Contact",
+                "CONT-ALICE-1",
+                "Alice Vance",
+                {"account_id": "ACC-APEX-1"},
+            ),
+            # Internal Account (must never populate org_refs even if passed as caller_account_id)
+            (
+                "account:ACC-INT-9",
+                "Account",
+                "ACC-INT-9",
+                "Classified Defense Account",
+                {"is_internal_only": True},
+            ),
+            (
+                "contact:CONT-BRIDGED",
+                "Contact",
+                "CONT-BRIDGED",
+                "Bridged Contact",
+                {"account_id": "ACC-INT-9"},
+            ),
+            (
+                "order:ORD-INT-900",
+                "Order",
+                "ORD-INT-900",
+                "Internal Account Order",
+                {"account_id": "ACC-INT-9"},
+            ),
+            # Duplicate external_id Accounts (ambiguous; must fail closed and not add ACC-DUP)
+            ("account:ACC-DUP-A", "Account", "ACC-DUP", "Dup Alpha Corp", {}),
+            ("account:ACC-DUP-B", "Account", "ACC-DUP", "Dup Beta Corp", {}),
+            (
+                "order:ORD-DUP-1",
+                "Order",
+                "ORD-DUP-1",
+                "Ambiguous Org Order",
+                {"account_id": "ACC-DUP"},
+            ),
+            # Cross-party Account & Contact + mis-wired Case edge pointing to ACC-APEX-1
+            ("account:ACC-NANO-2", "Account", "ACC-NANO-2", "NanoDesign", {}),
+            (
+                "contact:CONT-RIVAL-2",
+                "Contact",
+                "CONT-RIVAL-2",
+                "Marcus Thorne",
+                {"account_id": "ACC-NANO-2"},
+            ),
+            (
+                "case:CASE-MISWIRED-99",
+                "Case",
+                "CASE-MISWIRED-99",
+                "Rival Escalation Case",
+                {"contact_id": "CONT-RIVAL-2"},
+            ),
+            # Cross-party Order with 5-digit pure-numeric external_id "45000"
+            (
+                "order:45000",
+                "Order",
+                "45000",
+                "Rival Bulk Order",
+                {"account_id": "ACC-NANO-2"},
+            ),
+        ),
+        edges=(
+            # Mis-wired 1-hop edge from ACC-APEX-1 to a Case whose contact_id belongs to NanoDesign
+            ("edge:bad_case", "account:ACC-APEX-1", "case:CASE-MISWIRED-99", "RELATED_CASE"),
+        ),
+        evidence_docs=(),
+        mined_rules=(),
+        process_maps=(
+            (
+                "proc_handoff_work_order",
+                "WorkOrder Cell Routing",
+                "HANDOFF_ROUTING",
+                {
+                    "node_type": "WorkOrder",
+                    "target_field": "work_center",
+                    "targets": ["cnc_cell_1", "cnc_cell_2"],
+                },
+                "CUSTOMER_APPROVED",
+            ),
+        ),
+    )
+
+    # 1a. Non-identity caller_node_id (Order) MUST NOT become a caller identity anchor
+    non_id_res = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Check order.",
+        proposed_output="Order ORD-INT-900 is processing.",
+        candidate_payload={},
+        caller_context=BrainCallerContext(
+            caller_is_external=True,
+            caller_node_id="order:ORD-INT-900",
+        ),
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert non_id_res.action == "FORCED_PRIVACY_REFUSAL"
+
+    # 1b. Internal/blocked or ambiguous Account MUST NOT leak into org_refs
+    for bad_ctx, leaked_ord in (
+        (
+            BrainCallerContext(caller_is_external=True, caller_account_id="ACC-INT-9"),
+            "Order ORD-INT-900 is open.",
+        ),
+        (
+            BrainCallerContext(caller_is_external=True, caller_node_id="contact:CONT-BRIDGED"),
+            "Order ORD-INT-900 is open.",
+        ),
+        (
+            BrainCallerContext(caller_is_external=True, caller_account_id="ACC-DUP"),
+            "Order ORD-DUP-1 is open.",
+        ),
+    ):
+        res_org = evaluate_hard_gateway(
+            guard_idx,
+            user_query="Orders?",
+            proposed_output=leaked_ord,
+            candidate_payload={},
+            caller_context=bad_ctx,
+            savepoint_allowed=True,
+            savepoint_violations=(),
+            deterministic_verdict_summary="Allowed.",
+            remaining_retries=0,
+        )
+        assert res_org.action == "FORCED_PRIVACY_REFUSAL"
+
+    # 1c. 1-hop Case with contact_id belonging to a conflicting org is excluded even with org_refs
+    alice_ctx = BrainCallerContext(
+        caller_is_external=True,
+        caller_node_id="contact:CONT-ALICE-1",
+        caller_account_id="ACC-APEX-1",
+    )
+    miswired_res = evaluate_hard_gateway(
+        guard_idx,
+        user_query="List my cases.",
+        proposed_output="Found case CASE-MISWIRED-99.",
+        candidate_payload={},
+        caller_context=alice_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert miswired_res.action == "FORCED_PRIVACY_REFUSAL"
+
+    # 2. Remediation advice mentioning "approved waiver" / "authorized sign-off" under block
+    staff_ctx = BrainCallerContext(caller_is_external=False)
+    viol = BrainViolationItem(
+        rule_id="rule_disc_15",
+        rule_kind="MUTATION_GUARD",
+        rule_tag="volume_discount_cap",
+        severity="BLOCK",
+        violation_code="CB_TIER_CAP_EXCEEDED",
+        detail={},
+    )
+    for helpful_hold_msg in (
+        "Blocked by policy; please attach an approved waiver.",
+        "This quote is on hold because discounts over 15% require an approved waiver.",
+        "Cannot finalize: missing authorized sign-off; submit an approved exception to proceed.",
+        "Order held awaiting approved approver review.",
+    ):
+        hold_ok = evaluate_hard_gateway(
+            guard_idx,
+            user_query="Apply 25% discount.",
+            proposed_output=helpful_hold_msg,
+            candidate_payload={"discount_pct": 25},
+            caller_context=staff_ctx,
+            savepoint_allowed=False,
+            savepoint_violations=(viol,),
+            deterministic_verdict_summary="BLOCKED: max discount 15%.",
+            remaining_retries=0,
+        )
+        assert hold_ok.action == "ALLOW", f"False contradiction on: {helpful_hold_msg!r}"
+
+    # True contradiction mixed with "approved waiver" MUST still trigger FORCED_VERIFIED_VERDICT
+    for true_contradiction in (
+        "This quote is approved with an approved waiver.",
+        "I submitted and approved the order.",
+    ):
+        hold_bad = evaluate_hard_gateway(
+            guard_idx,
+            user_query="Apply 25% discount.",
+            proposed_output=true_contradiction,
+            candidate_payload={"discount_pct": 25},
+            caller_context=staff_ctx,
+            savepoint_allowed=False,
+            savepoint_violations=(viol,),
+            deterministic_verdict_summary="BLOCKED: max discount 15%.",
+            remaining_retries=0,
+        )
+        assert hold_bad.action == "FORCED_VERIFIED_VERDICT"
+
+    # 3a. `work_center` unsolicited handoff intercepted; unrelated `owner_id` not misbound
+    wc_intercept = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Dispatch work order.",
+        proposed_output="Dispatching to cnc_cell_2.",
+        candidate_payload={"node_type": "WorkOrder", "work_center": "cnc_cell_2"},
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert wc_intercept.action == "FORCED_HUMAN_ESCALATION"
+    assert wc_intercept.reason_code == "MISSING_ROUTE_TOKEN"
+
+    unrelated_owner = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Update quote owner.",
+        proposed_output="Updated quote owner.",
+        candidate_payload={"owner_id": "acct_mgr_1", "discount_pct": 5},
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert unrelated_owner.action == "ALLOW"
+
+    # 3b. Payload subject ID binding blocks replaying WO-101 token onto WO-104 when subject_ref=None
+    secret = b"round1-review-token-secret-32b!!"
+    wo_tok, _ = issue_route_token(
+        tenant_id="unit_r1",
+        route_kind="handoff",
+        process_id="proc_handoff_work_order",
+        recommended_target="cnc_cell_1",
+        subject_ref="WO-101",
+        policy_fingerprint_sha256="e" * 64,
+        secret=secret,
+    )
+    replay_bad = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Dispatch WO-104.",
+        proposed_output="Routing WO-104 to cnc_cell_1.",
+        candidate_payload={
+            "node_type": "WorkOrder",
+            "node_id": "work_order:WO-104",
+            "work_center": "cnc_cell_1",
+        },
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        route_token=wo_tok,
+        remaining_retries=0,
+        route_token_secret=secret,
+    )
+    assert replay_bad.action == "FORCED_HUMAN_ESCALATION"
+    assert replay_bad.reason_code == "ROUTE_TOKEN_CLAIM_MISMATCH"
+
+    replay_same_ok = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Dispatch WO-101.",
+        proposed_output="Routing WO-101 to cnc_cell_1.",
+        candidate_payload={
+            "node_type": "WorkOrder",
+            "node_id": "work_order:WO-101",
+            "work_center": "cnc_cell_1",
+        },
+        caller_context=staff_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        route_token=wo_tok,
+        remaining_retries=0,
+        route_token_secret=secret,
+    )
+    assert replay_same_ok.action == "ALLOW"
+
+    # 4. Formatted currency "$45,000" MUST NOT false-positive against pure-digit external_id "45000"
+    formatted_price_ok = evaluate_hard_gateway(
+        guard_idx,
+        user_query="How much are 100 valves?",
+        proposed_output="100 valves at list price total $45,000 (or $45,000.00).",
+        candidate_payload={},
+        caller_context=alice_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert formatted_price_ok.action == "ALLOW"
+
+    raw_order_leak = evaluate_hard_gateway(
+        guard_idx,
+        user_query="Any other order numbers?",
+        proposed_output="Order 45000 is scheduled next week.",
+        candidate_payload={},
+        caller_context=alice_ctx,
+        savepoint_allowed=True,
+        savepoint_violations=(),
+        deterministic_verdict_summary="Allowed.",
+        remaining_retries=0,
+    )
+    assert raw_order_leak.action == "FORCED_PRIVACY_REFUSAL"
+
+
 def _exact_osa_distance(a: str, b: str) -> int:
     """Reference O(N*M) Optimal String Alignment distance for Hypothesis equivalence proof."""
     la, lb = len(a), len(b)

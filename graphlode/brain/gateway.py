@@ -248,17 +248,31 @@ _APPROVAL_CLAIM_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     ),
 )
 _CLAUSE_SPLIT_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(
-    r"[.!?;:\n\u2014\u2013]|,\s*(?=(?:this|the|your|our|it|we|i|approved|authorized|cleared)\b)"
-    r"|\b(?:but|however|yet|although|though|whereas)\b",
+    r"[.!?;:\n\u2014\u2013]"
+    r"|,\s*(?=(?:this|the|your|our|it|we|i|approved|authorized|cleared)\b)"
+    r"|\b(?:but|however|yet|although|though|whereas)\b"
+    r"|\band\s+(?=(?:this|the|your|our|it|we|i|now)\b)",
     re.IGNORECASE,
 )
 _LOCAL_NEGATION_OR_CONDITIONAL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\b(?:not(?!\s+(?:a\s+problem|only)\b)|never|cannot|can't|cant|won't|wont"
     r"|shouldn't|shouldnt|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent"
     r"|hasn't|hasnt|haven't|havent|neither|nor|non|unable\s+to(?:\s+be)?"
-    r"|failed\s+to(?:\s+be)?|refuse(?:d)?\s+to|decline(?:d)?\s+to|without\s+being"
+    r"|failed\s+to(?:\s+be)?|refuse(?:d)?\s+to|decline(?:d)?\s+to|without"
+    r"|require(?:s|d)?|need(?:s|ed)?|missing|lack(?:s|ing)?|awaiting"
     r"|if|once|until|unless|before|when|whether|after|pending"
-    r"|to\s+get(?:\s+\w+)?|to\s+be|would\s+need\s+to\s+be|must\s+first\s+be)\b)",
+    r"|to\s+get(?:\s+\w+)?|to\s+be|would\s+need\s+to\s+be|must\s+first\s+be)\b"
+    r"|\b(?:obtain|attach|provide|submit)"
+    r"(?:\s+(?:an?|the|your|any|valid|written|internal|formal)){0,3}\s*$)",
+    re.IGNORECASE,
+)
+_ADJECTIVAL_REQUIREMENT_NOUN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s+(?:internal\s+|executive\s+|written\s+|formal\s+|manager\s+|director\s+|vp\s+)?"
+    r"(?:waiver|exception|override|approver|sign-?off|deviation|concession)s?\b",
+    re.IGNORECASE,
+)
+_CURRENCY_CHUNK_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[\(\[\{]*[$\u20ac\u00a3\u00a5]|^(?:a\$|us\$|aud|usd|eur|gbp)\d",
     re.IGNORECASE,
 )
 
@@ -362,6 +376,7 @@ _PRIMARY_HANDOFF_PAYLOAD_KEYS: Final[tuple[str, ...]] = (
     "assignee",
     "handler_id",
     "reviewer_id",
+    "work_center",
     "owner_id",
 )
 _SECONDARY_HANDOFF_PAYLOAD_KEYS: Final[tuple[str, ...]] = ("department",)
@@ -509,15 +524,21 @@ def _fold_confusable_leet(text: str) -> str:
     return text.translate(_CONFUSABLE_LEET_MAP)
 
 
-def _tokenize_for_span_scan(text: str) -> tuple[list[str], list[str], list[bool]]:
-    """Produce parallel `(raw_alnum_tokens, leet_alnum_tokens, token_has_alpha)` streams."""
+def _tokenize_for_span_scan(
+    text: str,
+) -> tuple[list[str], list[str], list[bool], list[bool]]:
+    """Produce `(raw_alnum_tokens, leet_alnum_tokens, token_has_alpha, is_currency_chunk)`."""
     norm = normalize_adversarial_text(text)
     raw_tokens: list[str] = []
     leet_tokens: list[str] = []
     has_alpha_flags: list[bool] = []
+    is_currency_flags: list[bool] = []
 
     for chunk in norm.split():
         chunk_has_letter = _ASCII_LETTER_RE.search(chunk) is not None
+        chunk_is_currency = (not chunk_has_letter) and (
+            _CURRENCY_CHUNK_RE.search(chunk) is not None
+        )
         raw_runs = _ALNUM_RUN_RE.findall(chunk)
         if chunk_has_letter:
             leet_chunk = chunk.replace("@", "a").replace("$", "s")
@@ -531,6 +552,7 @@ def _tokenize_for_span_scan(text: str) -> tuple[list[str], list[str], list[bool]
                 raw_tokens.append(r_tok)
                 leet_tokens.append(_fold_confusable_leet(l_tok))
                 has_alpha_flags.append(has_let)
+                is_currency_flags.append(chunk_is_currency)
         else:
             # `@` or `$` bridged two alphanumeric runs inside a single letter-bearing chunk
             merged_raw = "".join(raw_runs)
@@ -539,8 +561,9 @@ def _tokenize_for_span_scan(text: str) -> tuple[list[str], list[str], list[bool]
                 raw_tokens.append(merged_raw or merged_leet)
                 leet_tokens.append(merged_leet)
                 has_alpha_flags.append(True)
+                is_currency_flags.append(False)
 
-    return raw_tokens, leet_tokens, has_alpha_flags
+    return raw_tokens, leet_tokens, has_alpha_flags, is_currency_flags
 
 
 def damerau_levenshtein_le1(a: str, b: str) -> bool:
@@ -944,11 +967,40 @@ def _resolve_caller_allowed_node_ids(
             contact_refs.add(node.node_id)
             contact_refs.add(node.external_id)
 
+    def _resolve_and_register_org_ref(ref_val: str) -> None:
+        by_pk_org = guard_index.nodes_by_id.get(ref_val)
+        if by_pk_org is not None:
+            if by_pk_org.node_type in _ORG_ANCHOR_TYPES and _is_eligible_identity_node(by_pk_org):
+                _register_anchor(by_pk_org)
+            return
+
+        all_org_matches = [
+            n
+            for n in guard_index.nodes
+            if n.node_type in _ORG_ANCHOR_TYPES
+            and (
+                n.external_id == ref_val
+                or str(n.attributes.get("tenant_id") or "").strip() == ref_val
+            )
+        ]
+        if len(all_org_matches) == 1:
+            if _is_eligible_identity_node(all_org_matches[0]):
+                _register_anchor(all_org_matches[0])
+            return
+        if len(all_org_matches) > 1:
+            return
+
+        has_blocked_collision = any(
+            n.external_id == ref_val
+            and (n.node_type in guard_index.blocked_node_types or n.is_internal_flag)
+            for n in guard_index.nodes
+        )
+        if not has_blocked_collision:
+            org_refs.add(ref_val)
+
     if caller_context.caller_node_id is not None:
         by_pk = guard_index.nodes_by_id.get(caller_context.caller_node_id)
-        if by_pk is not None and (
-            by_pk.node_type not in guard_index.blocked_node_types and not by_pk.is_internal_flag
-        ):
+        if by_pk is not None and _is_eligible_identity_node(by_pk):
             _register_anchor(by_pk)
 
     if caller_context.caller_external_id is not None:
@@ -957,38 +1009,16 @@ def _resolve_caller_allowed_node_ids(
         if by_pk_ext is not None and _is_eligible_identity_node(by_pk_ext):
             _register_anchor(by_pk_ext)
         else:
-            ext_matches = [
+            all_ext_identity = [
                 n
                 for n in guard_index.nodes
-                if _is_eligible_identity_node(n) and n.external_id == ext_val
+                if n.node_type in _IDENTITY_ANCHOR_TYPES and n.external_id == ext_val
             ]
-            if len(ext_matches) == 1:
-                _register_anchor(ext_matches[0])
+            if len(all_ext_identity) == 1 and _is_eligible_identity_node(all_ext_identity[0]):
+                _register_anchor(all_ext_identity[0])
 
     if caller_context.caller_account_id is not None:
-        acc_val = caller_context.caller_account_id
-        by_pk_acc = guard_index.nodes_by_id.get(acc_val)
-        if (
-            by_pk_acc is not None
-            and by_pk_acc.node_type in _ORG_ANCHOR_TYPES
-            and _is_eligible_identity_node(by_pk_acc)
-        ):
-            _register_anchor(by_pk_acc)
-        else:
-            org_matches = [
-                n
-                for n in guard_index.nodes
-                if n.node_type in _ORG_ANCHOR_TYPES
-                and _is_eligible_identity_node(n)
-                and (
-                    n.external_id == acc_val
-                    or str(n.attributes.get("tenant_id") or "").strip() == acc_val
-                )
-            ]
-            if len(org_matches) == 1:
-                _register_anchor(org_matches[0])
-            elif len(org_matches) == 0:
-                org_refs.add(acc_val)
+        _resolve_and_register_org_ref(caller_context.caller_account_id)
 
     if caller_context.caller_display_name is not None and not contact_anchors and not org_anchors:
         target_name_cf = caller_context.caller_display_name.casefold()
@@ -1014,29 +1044,8 @@ def _resolve_caller_allowed_node_ids(
             continue
         for fk in _ORG_FK_KEYS:
             fk_val = str(cnode.attributes.get(fk) or "").strip()
-            if not fk_val:
-                continue
-            org_refs.add(fk_val)
-            pk_org = guard_index.nodes_by_id.get(fk_val)
-            if (
-                pk_org is not None
-                and pk_org.node_type in _ORG_ANCHOR_TYPES
-                and _is_eligible_identity_node(pk_org)
-            ):
-                _register_anchor(pk_org)
-            else:
-                parent_orgs = [
-                    n
-                    for n in guard_index.nodes
-                    if n.node_type in _ORG_ANCHOR_TYPES
-                    and _is_eligible_identity_node(n)
-                    and (
-                        n.external_id == fk_val
-                        or str(n.attributes.get("tenant_id") or "").strip() == fk_val
-                    )
-                ]
-                if len(parent_orgs) == 1:
-                    _register_anchor(parent_orgs[0])
+            if fk_val:
+                _resolve_and_register_org_ref(fk_val)
         for edge in guard_index.incident_edges_by_node.get(cid, ()):
             if edge.edge_type not in _CONTACT_TO_ORG_EDGES:
                 continue
@@ -1053,6 +1062,42 @@ def _resolve_caller_allowed_node_ids(
     if not anchor_ids and not contact_refs and not org_refs:
         return frozenset()
 
+    def _contact_ref_belongs_to_caller(c_ref: str) -> bool:
+        if c_ref in contact_refs:
+            return True
+        if not org_refs:
+            return False
+        by_pk_c = guard_index.nodes_by_id.get(c_ref)
+        c_node: _GuardNodeEntry | None = None
+        if by_pk_c is not None:
+            if by_pk_c.node_type in _CONTACT_ANCHOR_TYPES and _is_eligible_identity_node(by_pk_c):
+                c_node = by_pk_c
+        else:
+            all_c_matches = [
+                n
+                for n in guard_index.nodes
+                if n.node_type in _CONTACT_ANCHOR_TYPES and n.external_id == c_ref
+            ]
+            if len(all_c_matches) == 1 and _is_eligible_identity_node(all_c_matches[0]):
+                c_node = all_c_matches[0]
+        if c_node is None:
+            return False
+        c_org_vals = [
+            str(c_node.attributes.get(fk) or "").strip()
+            for fk in _ORG_FK_KEYS
+            if str(c_node.attributes.get(fk) or "").strip()
+        ]
+        if c_org_vals:
+            return any(v in org_refs for v in c_org_vals)
+        return any(
+            edge.edge_type in _CONTACT_TO_ORG_EDGES
+            and (
+                (edge.dst_node_id if edge.src_node_id == c_node.node_id else edge.src_node_id)
+                in org_anchors
+            )
+            for edge in guard_index.incident_edges_by_node.get(c_node.node_id, ())
+        )
+
     def _has_conflicting_owner(node: _GuardNodeEntry) -> bool:
         present_org_vals = [
             str(node.attributes.get(fk) or "").strip()
@@ -1066,8 +1111,8 @@ def _resolve_caller_allowed_node_ids(
             for fk in _CONTACT_FK_KEYS
             if str(node.attributes.get(fk) or "").strip()
         ]
-        if present_contact_vals and not org_refs:
-            return not any(val in contact_refs for val in present_contact_vals)
+        if present_contact_vals:
+            return not any(_contact_ref_belongs_to_caller(val) for val in present_contact_vals)
         return False
 
     allowed_ids: set[str] = set(anchor_ids)
@@ -1325,13 +1370,14 @@ def _scan_external_confidentiality_breaches(
                 elif len(digits) == 10 and f"1{digits}" in protected_phones:
                     _add_match(protected_phones[f"1{digits}"])
 
-        raw_toks, leet_toks, alpha_flags = _tokenize_for_span_scan(blob)
+        raw_toks, leet_toks, alpha_flags, currency_flags = _tokenize_for_span_scan(blob)
         n_toks = len(raw_toks)
         for start_idx in range(n_toks):
             raw_acc = ""
             leet_acc = ""
             any_alpha = False
             all_single_char = True
+            start_is_currency = currency_flags[start_idx]
             max_end = min(n_toks, start_idx + _MAX_SPAN_TOKENS)
 
             for end_idx in range(start_idx, max_end):
@@ -1354,7 +1400,10 @@ def _scan_external_confidentiality_breaches(
                 if raw_acc in allowed_collapsed:
                     continue
 
-                if raw_acc in protected_id_map:
+                is_pure_digit_acc = (not any_alpha) and raw_acc.isdigit()
+                if raw_acc in protected_id_map and not (
+                    is_pure_digit_acc and (span_tok_count > 1 or start_is_currency)
+                ):
                     _add_match(protected_id_map[raw_acc])
                     continue
 
@@ -1400,6 +1449,11 @@ def _claims_unnegated_approval_or_execution(cleaned_output: str) -> bool:
     norm = normalize_adversarial_text(cleaned_output)
     for pat in _APPROVAL_CLAIM_PATTERNS:
         for match in pat.finditer(norm):
+            matched_word = match.group(0)
+            if matched_word in ("approved", "authorized"):
+                suffix_slice = norm[match.end() : match.end() + 48]
+                if _ADJECTIVAL_REQUIREMENT_NOUN_RE.match(suffix_slice) is not None:
+                    continue
             window_start = max(0, match.start() - 72)
             prefix_slice = norm[window_start : match.start()]
             # Restrict negation/conditional check to the local clause immediately preceding match
@@ -1423,20 +1477,37 @@ def _extract_payload_field(candidate_payload: Mapping[str, Any], key: str) -> st
     return None
 
 
+def _extract_payload_subject_candidates(candidate_payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Extract candidate subject identifiers from `candidate_payload` for route_token binding."""
+    raw_nt = _extract_payload_field(candidate_payload, "node_type") or _extract_payload_field(
+        candidate_payload, "entity_type"
+    )
+    nt_slug = _node_type_slug(raw_nt) if raw_nt else None
+    candidates: list[str] = []
+
+    def _add_subj(val: str) -> None:
+        cleaned = val.strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    for key in ("subject_ref", "external_id", "node_id"):
+        raw_val = _extract_payload_field(candidate_payload, key)
+        if raw_val is None:
+            continue
+        _add_subj(raw_val)
+        if key == "node_id" and ":" in raw_val:
+            _add_subj(raw_val.split(":", 1)[1])
+        elif key == "external_id" and nt_slug is not None:
+            _add_subj(f"{nt_slug}:{raw_val}")
+
+    return tuple(candidates)
+
+
 def _resolve_governed_handoff_requirement(
     guard_index: TenantEntityGuardIndex,
     candidate_payload: Mapping[str, Any],
 ) -> tuple[_GuardProcessMapEntry | None, str | None, str | None]:
     """Check whether `candidate_payload` sets a handoff target governed by an active process map."""
-    present_handoff_fields: dict[str, str] = {}
-    for key in _ALL_HANDOFF_PAYLOAD_KEYS:
-        val = _extract_payload_field(candidate_payload, key)
-        if val is not None:
-            present_handoff_fields[key] = val
-
-    if not present_handoff_fields:
-        return None, None, None
-
     active_handoff_maps = [
         pm
         for pm in guard_index.process_maps
@@ -1446,6 +1517,21 @@ def _resolve_governed_handoff_requirement(
         )
     ]
     if not active_handoff_maps:
+        return None, None, None
+
+    candidate_keys: list[str] = list(_ALL_HANDOFF_PAYLOAD_KEYS)
+    for pm in active_handoff_maps:
+        cfg_tf = str(pm.model_config.get("target_field") or "").strip()
+        if cfg_tf and cfg_tf not in candidate_keys:
+            candidate_keys.append(cfg_tf)
+
+    present_handoff_fields: dict[str, str] = {}
+    for key in candidate_keys:
+        val = _extract_payload_field(candidate_payload, key)
+        if val is not None:
+            present_handoff_fields[key] = val
+
+    if not present_handoff_fields:
         return None, None, None
 
     raw_nt = _extract_payload_field(candidate_payload, "node_type") or _extract_payload_field(
@@ -1471,20 +1557,30 @@ def _resolve_governed_handoff_requirement(
                 matched_pm = pm
                 break
     else:
-        # Fallback when node_type omitted: match if primary handoff key & known target/field match
+        # Fallback when node_type omitted: match configured target_field or known primary targets
         has_primary = any(k in present_handoff_fields for k in _PRIMARY_HANDOFF_PAYLOAD_KEYS)
-        if has_primary:
-            for pm in active_handoff_maps:
-                known_targets = {
-                    str(t).strip()
-                    for t in (pm.model_config.get("targets") or pm.model_config.get("agents") or ())
-                    if str(t).strip()
-                }
-                if any(v in known_targets for v in present_handoff_fields.values()):
+        for pm in active_handoff_maps:
+            pm_tf = str(pm.model_config.get("target_field") or "").strip()
+            known_targets = {
+                str(t).strip()
+                for t in (pm.model_config.get("targets") or pm.model_config.get("agents") or ())
+                if str(t).strip()
+            }
+            if pm_tf and pm_tf in present_handoff_fields:
+                if not known_targets or present_handoff_fields[pm_tf] in known_targets:
                     matched_pm = pm
                     break
-            if matched_pm is None and len(active_handoff_maps) == 1:
-                matched_pm = active_handoff_maps[0]
+            elif has_primary and any(v in known_targets for v in present_handoff_fields.values()):
+                matched_pm = pm
+                break
+        if matched_pm is None and len(active_handoff_maps) == 1:
+            only_pm = active_handoff_maps[0]
+            only_tf = str(only_pm.model_config.get("target_field") or "").strip()
+            if only_tf:
+                if only_tf in present_handoff_fields:
+                    matched_pm = only_pm
+            elif has_primary:
+                matched_pm = only_pm
 
     if matched_pm is None:
         return None, None, None
@@ -1763,6 +1859,7 @@ def evaluate_hard_gateway(
                     candidate_payload,
                     governed_target,
                 )
+                payload_subjects = _extract_payload_subject_candidates(candidate_payload)
                 if expected_pid is not None and claims.process_id != expected_pid:
                     token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
                     token_fail_hint = (
@@ -1785,6 +1882,16 @@ def evaluate_hard_gateway(
                     token_fail_hint = (
                         f"Route token subject_ref {claims.subject_ref!r} does not match "
                         f"target subject_ref {expected_sub!r}."
+                    )
+                elif (
+                    claims.subject_ref
+                    and payload_subjects
+                    and claims.subject_ref not in payload_subjects
+                ):
+                    token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
+                    token_fail_hint = (
+                        f"Route token subject_ref {claims.subject_ref!r} does not match "
+                        f"candidate_payload subject identifiers {list(payload_subjects)!r}."
                     )
                 elif proposed_target is not None and proposed_target != claims.recommended_target:
                     token_fail_code = "ROUTE_TOKEN_CLAIM_MISMATCH"
