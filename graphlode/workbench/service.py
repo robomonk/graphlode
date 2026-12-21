@@ -39,14 +39,21 @@ from graphlode.adapters.msa_parser import BilingualMsaParser
 from graphlode.brain.miner import mine_and_backtest_company_brain
 from graphlode.brain.models import (
     BrainDocClassificationResponse,
+    BrainHumanCorrectionRequest,
+    BrainHumanCorrectionResponse,
     BrainMineAndBacktestResult,
     BrainProcessDecisionResponse,
     BrainRuleDecisionResponse,
+    BrainSkillDecisionResponse,
+    BrainSkillUpsertResponse,
     BrainWorkbenchStateResponse,
     DocClassificationRequest,
     ProcessDecisionRequest,
     RuleDecisionRequest,
+    SkillDecisionRequest,
+    SkillUpsertRequest,
 )
+from graphlode.brain.runtime import record_human_correction
 from graphlode.brain.store import (
     export_approved_skill_markdown,
     get_brain_workbench_snapshot,
@@ -54,9 +61,11 @@ from graphlode.brain.store import (
     record_doc_classification,
     record_process_decision,
     record_rule_decision,
+    record_skill_decision,
+    upsert_domain_skill_draft,
 )
 from graphlode.db.errors import GraphlodeConstraintError, map_psycopg_error
-from graphlode.db.tx import LOCK_DOMAIN_METADATA
+from graphlode.db.tx import LOCK_DOMAIN_METADATA, tenant_transaction
 from graphlode.runtime.api import list_triage_queue, resolve_triage_item
 from graphlode.runtime.egm_loop import (
     CriticBackend,
@@ -2564,3 +2573,99 @@ class WorkbenchService:
     def export_brain_skill_markdown(self, tenant_id: str) -> tuple[str, str]:
         tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
         return tid, export_approved_skill_markdown(self._get_pool(), tid)
+
+    def decide_brain_skill(
+        self,
+        tenant_id: str,
+        skill_id: str,
+        request: SkillDecisionRequest,
+        *,
+        actor: str,
+    ) -> BrainSkillDecisionResponse:
+        tid, _, _, _, _, _ = self._require_tenant_row(tenant_id)
+        pool = self._get_pool()
+        skill, audit_seq, entry_hash = record_skill_decision(
+            pool,
+            tenant_id=tid,
+            skill_id=skill_id,
+            version=request.version,
+            actor=actor,
+            decision=request.decision,
+            autonomy_tier=request.autonomy_tier,
+            lora_adapter_id=request.lora_adapter_id,
+            note=request.note,
+        )
+        self._safe_project_brain_skill_md(tid)
+        return BrainSkillDecisionResponse(
+            skill=skill,
+            audit_seq=audit_seq,
+            entry_hash=entry_hash,
+        )
+
+    def upsert_brain_skill(
+        self,
+        tenant_id: str,
+        request: SkillUpsertRequest,
+        *,
+        actor: str,
+    ) -> BrainSkillUpsertResponse:
+        tid = validate_tenant_slug(tenant_id)
+        if request.tenant_id is not None and request.tenant_id != tid:
+            raise ValueError(
+                f"Body tenant_id ({request.tenant_id!r}) does not match path tenant_id ({tid!r})"
+            )
+        self._require_tenant_row(tid)
+        pool = self._get_pool()
+        skill_rec = upsert_domain_skill_draft(
+            pool,
+            tenant_id=tid,
+            skill=request.skill,
+            actor=actor,
+            policy_fingerprint_sha256=request.policy_fingerprint_sha256,
+            note=request.note,
+        )
+        with tenant_transaction(pool, tid, read_only=True) as (_, cur):
+            cur.execute(
+                """
+                SELECT tenant_seq, entry_hash
+                  FROM graphlode_brain.audit_trail
+                 WHERE tenant_id = %s
+                   AND event_type = 'SKILL_DRAFT_STAGED'
+                   AND subject_id = %s
+                 ORDER BY tenant_seq DESC
+                 LIMIT 1;
+                """,
+                (tid, f"{skill_rec.skill_id}:v{skill_rec.version}"),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            audit_seq = int(row[0])
+            entry_hash = str(row[1])
+        return BrainSkillUpsertResponse(
+            skill=skill_rec,
+            audit_seq=audit_seq,
+            entry_hash=entry_hash,
+        )
+
+    def record_brain_human_correction(
+        self,
+        tenant_id: str,
+        request: BrainHumanCorrectionRequest,
+        *,
+        actor: str,
+    ) -> BrainHumanCorrectionResponse:
+        tid = validate_tenant_slug(tenant_id)
+        if request.tenant_id is not None and request.tenant_id != tid:
+            raise ValueError(
+                f"Body tenant_id ({request.tenant_id!r}) does not match path tenant_id ({tid!r})"
+            )
+        self._require_tenant_row(tid)
+        bound_req = (
+            request if request.tenant_id == tid else request.model_copy(update={"tenant_id": tid})
+        )
+        return record_human_correction(
+            self._get_pool(),
+            bound_req,
+            actor=actor,
+            trajectory_sink=self._trajectory_sink,
+        )

@@ -30,10 +30,13 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from graphlode.adapters.embeddings import EmbeddingProvider
 from graphlode.adapters.models import StudioMappingSpec
 from graphlode.brain.models import (
+    BrainHumanCorrectionRequest,
     BrainMineBacktestRequest,
     DocClassificationRequest,
     ProcessDecisionRequest,
     RuleDecisionRequest,
+    SkillDecisionRequest,
+    SkillUpsertRequest,
 )
 from graphlode.db.errors import GraphlodeConstraintError
 from graphlode.db.tx import audit_log, read_env_or_file
@@ -574,7 +577,12 @@ def _map_service_exception(exc: Exception) -> JSONResponse:
         return _json_error(404, str(exc))
     if isinstance(exc, GraphlodeConstraintError):
         return _json_error(400, str(exc), sqlstate=exc.detail.code)
-    if isinstance(exc, (ValidationError, ValueError, VllmOriginSecurityError)):
+    if isinstance(exc, psycopg.errors.UniqueViolation):
+        return _json_error(409, "Conflicting active version state for domain artifact")
+    if isinstance(
+        exc,
+        (ValidationError, ValueError, VllmOriginSecurityError, psycopg.errors.CheckViolation),
+    ):
         return _json_error(400, str(exc))
     raise exc
 
@@ -1488,6 +1496,98 @@ def create_workbench_router(
                 evidence_id=ev_id,
                 actor=identity.actor,
                 is_internal_only=res.is_internal_only,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/skills/upsert")
+    async def post_brain_skill_upsert(
+        tenant_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            req = SkillUpsertRequest.model_validate(body)
+            res = await run_in_threadpool(
+                lambda: wb_service.upsert_brain_skill(
+                    tenant_id,
+                    req,
+                    actor=identity.actor,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_skill_upsert",
+                tenant_id=tenant_id,
+                skill_id=res.skill.skill_id,
+                version=res.skill.version,
+                actor=identity.actor,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/skills/{skill_id}/decision")
+    async def post_brain_skill_decision(
+        tenant_id: str,
+        skill_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            req = SkillDecisionRequest.model_validate(body)
+            res = await run_in_threadpool(
+                lambda: wb_service.decide_brain_skill(
+                    tenant_id,
+                    skill_id,
+                    req,
+                    actor=identity.actor,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_skill_decision",
+                tenant_id=tenant_id,
+                skill_id=skill_id,
+                version=res.skill.version,
+                actor=identity.actor,
+                decision=res.skill.status,
+                autonomy_tier=res.skill.autonomy_tier,
+                lora_adapter_id=res.skill.lora_adapter_id,
+            )
+            return res
+
+        return await _exec_rpc(request, mutating=True, work=_work)
+
+    @router.post("/rpc/v1/workbench/tenants/{tenant_id}/brain/corrections")
+    async def post_brain_human_correction(
+        tenant_id: str,
+        request: Request,
+    ) -> Response:
+        async def _work(identity: _OperatorIdentity) -> BaseModel:
+            body = await _parse_json_body(request)
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            req = BrainHumanCorrectionRequest.model_validate(body)
+            res = await run_in_threadpool(
+                lambda: wb_service.record_brain_human_correction(
+                    tenant_id,
+                    req,
+                    actor=identity.actor,
+                )
+            )
+            audit_log(
+                _LOGGER,
+                "brain_human_correction",
+                tenant_id=tenant_id,
+                episode_id=res.episode_id,
+                actor=identity.actor,
+                was_false_hold=res.was_false_hold,
             )
             return res
 

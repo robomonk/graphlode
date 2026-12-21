@@ -919,14 +919,30 @@ def get_brain_workbench_snapshot(
         skills = [
             _row_to_domain_skill_record(r, current_policy_fp=current_fp) for r in cur.fetchall()
         ]
+        cur.execute(
+            f"""
+            SELECT {_DOMAIN_SKILL_COLS}
+              FROM graphlode_brain.domain_skills
+             WHERE tenant_id = %s
+               AND status = 'SUPERSEDED'
+             ORDER BY skill_id ASC, version DESC
+             LIMIT 256;
+            """,
+            (tid,),
+        )
+        superseded_skills = [
+            _row_to_domain_skill_record(r, current_policy_fp=current_fp) for r in cur.fetchall()
+        ]
 
     return BrainWorkbenchStateResponse(
         tenant_id=tid,
         kpis=kpis,
+        policy_fingerprint_sha256=current_fp,
         rules=rules,
         processes=procs,
         evidence_docs=docs,
         domain_skills=skills,
+        superseded_domain_skills=superseded_skills,
     )
 
 
@@ -1661,10 +1677,19 @@ def _render_approved_skill_markdown(
         for s in skills:
             safe_title = _single_line(s.skill_title, max_chars=256)
             ext_flag = "true" if s.is_external_safe else "false"
+            lora_label = (
+                _single_line(s.lora_adapter_id, max_chars=128) if s.lora_adapter_id else "none"
+            )
             lines.append(
                 f"### `{s.skill_id}` (v{s.version}) — {safe_title} "
                 f"({s.autonomy_tier}, external_safe={ext_flag})"
             )
+            lines.append(
+                f"- **Status:** `{s.status}` · **Autonomy Tier:** `{s.autonomy_tier}` · "
+                f"**LoRA Adapter:** `{lora_label}` · **External Safe:** `{ext_flag}` · "
+                f"**Content SHA-256:** `{s.content_sha256}`"
+            )
+            lines.append("")
             if s.domain_summary:
                 lines.append(_sanitize_markdown_text(s.domain_summary, max_chars=1024))
                 lines.append("")

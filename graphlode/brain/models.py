@@ -848,10 +848,12 @@ class BrainWorkbenchStateResponse(_StrictBrainModel):
 
     tenant_id: str
     kpis: BrainKpiSnapshot
+    policy_fingerprint_sha256: str = ""
     rules: list[BrainRuleRecord] = Field(default_factory=list)
     processes: list[BrainProcessMapRecord] = Field(default_factory=list)
     evidence_docs: list[BrainEvidenceDocSummary] = Field(default_factory=list)
     domain_skills: list[DomainSkillRecord] = Field(default_factory=list)
+    superseded_domain_skills: list[DomainSkillRecord] = Field(default_factory=list)
 
 
 class BrainRuleDecisionResponse(_StrictBrainModel):

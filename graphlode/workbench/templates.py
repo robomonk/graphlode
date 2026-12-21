@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
 import json
+import re
 from typing import Any
 from urllib.parse import quote
 
 from jinja2 import Environment, StrictUndefined
 
-from graphlode.brain.models import BrainWorkbenchStateResponse
+from graphlode.brain.models import BrainWorkbenchStateResponse, DomainSkillRecord
 from graphlode.workbench.models import (
     DualColumnScorecardResponse,
     OnboardingStateResponse,
@@ -735,6 +737,180 @@ _BRAIN_TEMPLATE = _JINJA_ENV.from_string(
     </section>
 
     <section class="card">
+      <h2>Whole-Company Domain Skills — Harness² Playbooks &amp; Graduated Autonomy ({{ state.kpis.approved_skills_count }} approved · {{ state.kpis.draft_skills_count }} draft)</h2>
+      <p class="muted">Active Tenant Policy Fingerprint SHA-256: <span class="mono">{{ state.policy_fingerprint_sha256 or 'N/A' }}</span> · Approved versions remain live with zero downtime while evolved v+1 DRAFT candidates await diff sign-off (ESC-09).</p>
+      {% if skills_view %}
+      {% for item in skills_view %}
+      <article class="card">
+        <div class="toolbar">
+          <strong>{{ item.skill.skill_title }}</strong>
+          <span class="mono">{{ item.skill.skill_id }}</span>
+          <span class="badge">v{{ item.skill.version }}</span>
+          <span class="badge {{ 'badge-ok' if item.skill.status == 'CUSTOMER_APPROVED' else ('badge-danger' if item.skill.status == 'CUSTOMER_REJECTED' else 'badge-warn') }}">{{ item.skill.status }}</span>
+          <span class="badge">{{ item.skill.source_kind }}</span>
+          <span class="badge {{ 'badge-ok' if item.skill.autonomy_tier == 'BOUNDED_AUTO_EXECUTE' else 'badge-warn' }}">{{ item.skill.autonomy_tier }}</span>
+          <span class="badge mono">LoRA: {{ item.skill.lora_adapter_id or 'none' }}</span>
+          <span class="badge {{ 'badge-ok' if item.skill.is_external_safe else 'badge-warn' }}">{{ 'EXTERNAL_SAFE' if item.skill.is_external_safe else 'INTERNAL_ONLY' }}</span>
+          {% if item.diff_label %}
+          <span class="badge badge-warn">{{ item.diff_label }} Diff</span>
+          {% endif %}
+          {% if item.has_policy_drift %}
+          <span class="badge badge-danger">POLICY_DRIFT_DETECTED</span>
+          {% endif %}
+        </div>
+        {% if item.skill.domain_summary %}
+        <p>{{ item.skill.domain_summary }}</p>
+        {% endif %}
+        <p class="muted">
+          Scope: <span class="mono">{{ item.skill.access_scope }}</span> ·
+          External Safe: <span class="mono">{{ 'true' if item.skill.is_external_safe else 'false' }}</span> ·
+          Evolution Round: <span class="mono">{{ item.skill.evolution_round }}</span> ·
+          Content SHA-256: <span class="mono">{{ item.skill.content_sha256 }}</span>
+          {% if item.has_parent %} · Parent SHA-256: <span class="mono">{{ item.skill.parent_sha256 }}</span>{% endif %}
+        </p>
+        {% if item.has_policy_drift %}
+        <div class="banner-danger">
+          <strong>POLICY_DRIFT_DETECTED:</strong> Skill policy fingerprint (<span class="mono">{{ item.skill.policy_fingerprint_sha256 }}</span>) differs from current tenant policy fingerprint (<span class="mono">{{ state.policy_fingerprint_sha256 or 'updated' }}</span>). BOUNDED_AUTO_EXECUTE automatically fails safe to ASSISTED_APPROVAL at runtime until re-verified.
+        </div>
+        {% endif %}
+        {% if item.has_parent %}
+        <div class="banner-warn">
+          <strong>Version Lineage ({{ item.diff_label }}):</strong>
+          Parent SHA-256 <span class="mono">{{ item.skill.parent_sha256 }}</span>
+          {% if item.changed_section_names %}
+          · Changed sections: {{ item.changed_section_names | join(', ') }}
+          {% endif %}
+          {% if item.meta_changes %}
+          · Governance changes: {{ item.meta_changes | join('; ') }}
+          {% endif %}
+          {% if item.parent_skill is not none %}
+          <details>
+            <summary>Inspect {{ item.diff_label }} Side-by-Side &amp; Unified Section Diff</summary>
+            {% for sdiff in item.section_diffs %}
+            {% if sdiff.changed %}
+            <p class="muted"><strong>{{ sdiff.label }}</strong></p>
+            <div class="grid-2">
+              <div>
+                <div class="muted">Parent (v{{ item.parent_skill.version }})</div>
+                <pre class="brain-pre mono">{{ sdiff.old_text }}</pre>
+              </div>
+              <div>
+                <div class="muted">Version v{{ item.skill.version }}</div>
+                <pre class="brain-pre mono">{{ sdiff.new_text }}</pre>
+              </div>
+            </div>
+            <pre class="brain-pre mono">{{ sdiff.unified_diff }}</pre>
+            {% endif %}
+            {% endfor %}
+          </details>
+          {% endif %}
+        </div>
+        {% endif %}
+        <div class="grid-2">
+          <div>
+            <div class="metric-label">1. Operating SOP (operating_sop)</div>
+            <pre class="brain-pre mono">{{ item.skill.operating_sop }}</pre>
+          </div>
+          <div>
+            <div class="metric-label">2. Context &amp; Tool Playbook (context_tool_playbook)</div>
+            <pre class="brain-pre mono">{{ item.skill.context_tool_playbook }}</pre>
+          </div>
+          <div>
+            <div class="metric-label">3. Common Pitfalls &amp; Anti-Patterns (common_pitfalls)</div>
+            <pre class="brain-pre mono">{{ item.skill.common_pitfalls }}</pre>
+          </div>
+          <div>
+            <div class="metric-label">4. Validator Checklist &amp; Escalation Criteria (validator_checklist)</div>
+            <pre class="brain-pre mono">{{ item.skill.validator_checklist }}</pre>
+          </div>
+        </div>
+        {% if is_admin %}
+        <form class="brain-skill-form" data-tenant-id="{{ state.tenant_id }}" data-skill-id="{{ item.skill.skill_id }}" data-skill-version="{{ item.skill.version }}" data-skill-status="{{ item.skill.status }}">
+          <div class="grid-3">
+            <div class="form-row">
+              <label>Graduated Autonomy Tier</label>
+              <select name="autonomy_tier"{% if item.skill.status == 'CUSTOMER_APPROVED' %} disabled{% endif %}>
+                {% for tier in autonomy_tiers %}
+                <option value="{{ tier }}"{% if tier == item.skill.autonomy_tier %} selected{% endif %}>{{ tier }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="form-row">
+              <label>Specialist Multi-LoRA Adapter ID (optional)</label>
+              <input type="text" name="lora_adapter_id" class="mono" value="{{ item.skill.lora_adapter_id or '' }}" placeholder="e.g. lora_p2p_opd:v1"{% if item.skill.status == 'CUSTOMER_APPROVED' %} disabled{% endif %}>
+            </div>
+            <div class="form-row">
+              <label>Audit Sign-Off Note</label>
+              <input type="text" name="note" value="" placeholder="Skill governance rationale">
+            </div>
+          </div>
+          {% if item.skill.status == 'CUSTOMER_APPROVED' %}
+          <p class="muted">Approved skill versions are immutable (GL010); return to Draft or stage v+1 Draft to change Autonomy Tier or LoRA Adapter.</p>
+          {% endif %}
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" data-action="brain-skill-decision-btn" data-decision="CUSTOMER_APPROVED">Approve Skill</button>
+            <button type="button" class="btn btn-danger" data-action="brain-skill-decision-btn" data-decision="CUSTOMER_REJECTED">Reject Skill</button>
+            <button type="button" class="btn" data-action="brain-skill-decision-btn" data-decision="DRAFT">Return to Draft</button>
+          </div>
+        </form>
+        {% else %}
+        <p class="muted">Read-Only (AUDITOR): {% if item.skill.approved_by %}Approved by {{ item.skill.approved_by }}{% else %}Pending SDM_ADMIN review{% endif %}</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+      {% else %}
+      <p class="muted">No whole-company domain skills staged yet. Run the Two-Tier Hybrid Miner or stage an operator skill draft below.</p>
+      {% endif %}
+
+      {% if is_admin %}
+      <details>
+        <summary><strong>Stage New / Evolved Domain Skill Draft (v+1 Zero-Downtime Staging)</strong></summary>
+        <form data-action="brain-skill-upsert-form" data-tenant-id="{{ state.tenant_id }}">
+          <div class="grid-3">
+            <div class="form-row"><label>Skill ID (^[a-z0-9_]{3,96}$)</label><input type="text" name="skill_id" class="mono" placeholder="skill_custom_capa_gate"></div>
+            <div class="form-row"><label>Skill Title</label><input type="text" name="skill_title" placeholder="Quality CAPA Containment Playbook"></div>
+            <div class="form-row"><label>Autonomy Tier</label>
+              <select name="autonomy_tier">
+                {% for tier in autonomy_tiers %}
+                <option value="{{ tier }}"{% if tier == 'ASSISTED_APPROVAL' %} selected{% endif %}>{{ tier }}</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+          <div class="grid-3">
+            <div class="form-row"><label>LoRA Adapter ID (optional)</label><input type="text" name="lora_adapter_id" class="mono" placeholder="lora_qa_capa:v1"></div>
+            <div class="form-row"><label>Domain Summary</label><input type="text" name="domain_summary" placeholder="Short operational summary"></div>
+            <div class="form-row"><label><input type="checkbox" name="is_external_safe"> Confirm External-Caller Safe (is_external_safe)</label></div>
+          </div>
+          <div class="grid-2">
+            <div class="form-row"><label>1. Operating SOP</label><textarea name="operating_sop" class="mono"></textarea></div>
+            <div class="form-row"><label>2. Context &amp; Tool Playbook</label><textarea name="context_tool_playbook" class="mono"></textarea></div>
+            <div class="form-row"><label>3. Common Pitfalls &amp; Anti-Patterns</label><textarea name="common_pitfalls" class="mono"></textarea></div>
+            <div class="form-row"><label>4. Validator Checklist &amp; Escalation Criteria</label><textarea name="validator_checklist" class="mono"></textarea></div>
+          </div>
+          <div class="form-row"><label>Audit Note</label><input type="text" name="note" value="" placeholder="Staging note"></div>
+          <button type="submit" class="btn btn-primary">Stage Domain Skill Draft</button>
+        </form>
+      </details>
+      <details>
+        <summary><strong>Capture Verified Human Correction / False-Hold Override (Slow-Loop Trajectory Factory)</strong></summary>
+        <form data-action="brain-correction-form" data-tenant-id="{{ state.tenant_id }}">
+          <div class="grid-3">
+            <div class="form-row"><label>Source Episode ID (optional)</label><input type="text" name="source_episode_id" class="mono" placeholder="ep_hold_01"></div>
+            <div class="form-row"><label>Target Skill ID (optional)</label><input type="text" name="skill_id" class="mono" placeholder="skill_company_ops_analytics"></div>
+            <div class="form-row"><label><input type="checkbox" name="was_false_hold"> Mark as False-Hold Override</label></div>
+          </div>
+          <div class="form-row"><label>Employee / Customer Query</label><input type="text" name="query" placeholder="Original operational query"></div>
+          <div class="form-row"><label>Verified Corrected Response</label><textarea name="corrected_response"></textarea></div>
+          <div class="form-row"><label>Verified Candidate Payload JSON</label><textarea name="corrected_payload_json" class="mono">{}</textarea></div>
+          <div class="form-row"><label>Operator Rationale / Audit Note</label><input type="text" name="note" value="" placeholder="Why this resolution is policy-compliant"></div>
+          <button type="submit" class="btn btn-primary">Verify via SAVEPOINT + HardGateway &amp; Record Trajectory</button>
+        </form>
+      </details>
+      {% endif %}
+    </section>
+
+    <section class="card">
       <h2>Tier-2 Document Confidentiality Gate (Fail-Closed Internal-Only Default)</h2>
       {% if state.kpis.evidence_docs_count > (state.evidence_docs | length) %}
       <div class="banner-warn">
@@ -995,6 +1171,7 @@ _BRAIN_DIAGNOSTIC_HTML_TEMPLATE = _JINJA_ENV.from_string(
       <tr><td>Tier-1 Structured Graph</td><td>{{ state.kpis.nodes_count }} nodes · {{ state.kpis.edges_count }} edges</td></tr>
       <tr><td>Tier-2 Evidence Docs</td><td>{{ state.kpis.evidence_docs_count }} total ({{ state.kpis.public_confirmed_docs_count }} Public confirmed · {{ internal_docs_count }} Internal-Only fail-closed)</td></tr>
       <tr><td>Mined SAVEPOINT Rules</td><td>{{ state.kpis.approved_rules_count }} approved · {{ state.kpis.draft_rules_count }} draft · {{ state.kpis.unresolved_conflicts_count }} unresolved conflicts</td></tr>
+      <tr><td>Whole-Company Domain Skills</td><td>{{ state.kpis.approved_skills_count }} approved · {{ state.kpis.draft_skills_count }} draft</td></tr>
       <tr><td>SAVEPOINT Latency</td><td>p50 {{ p50_label }} · p95 {{ p95_label }}</td></tr>
     </tbody>
   </table>
@@ -1036,10 +1213,171 @@ _BRAIN_DIAGNOSTIC_HTML_TEMPLATE = _JINJA_ENV.from_string(
   {% else %}
   <p>No mined process maps yet.</p>
   {% endif %}
+  <h2>4. Domain Skills &amp; Graduated Autonomy</h2>
+  {% if skills_view %}
+  <table>
+    <thead><tr><th>Skill</th><th>Status &amp; Lineage</th><th>Autonomy &amp; LoRA</th><th>Content SHA-256</th></tr></thead>
+    <tbody>
+      {% for item in skills_view %}
+      <tr>
+        <td><strong>{{ item.skill.skill_title }}</strong><br><code>{{ item.skill.skill_id }}</code> (v{{ item.skill.version }} · {{ item.skill.source_kind }})</td>
+        <td>
+          {{ item.skill.status }}
+          {% if item.diff_label %}<br>{{ item.diff_label }}{% endif %}
+          {% if item.has_policy_drift %}<br><strong>POLICY_DRIFT_DETECTED</strong>{% endif %}
+        </td>
+        <td>
+          {{ item.skill.autonomy_tier }}<br>
+          LoRA: <code>{{ item.skill.lora_adapter_id or 'none' }}</code><br>
+          External Safe: <code>{{ 'true' if item.skill.is_external_safe else 'false' }}</code>
+        </td>
+        <td><code>{{ item.skill.content_sha256 }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if approved_skills %}
+  <h3>Approved Domain Skill Playbook Sections</h3>
+  {% for sk in approved_skills %}
+  <div class="card card-mb">
+    <h3>{{ sk.skill_title }} (<code>{{ sk.skill_id }}</code> v{{ sk.version }})</h3>
+    <p class="meta">Status: <code>{{ sk.status }}</code> · Autonomy: <code>{{ sk.autonomy_tier }}</code> · LoRA: <code>{{ sk.lora_adapter_id or 'none' }}</code> · External Safe: <code>{{ 'true' if sk.is_external_safe else 'false' }}</code> · SHA-256: <code>{{ sk.content_sha256 }}</code></p>
+    <p><strong>1. Operating SOP:</strong> {{ sk.operating_sop }}</p>
+    <p><strong>2. Context &amp; Tool Playbook:</strong> {{ sk.context_tool_playbook }}</p>
+    <p><strong>3. Common Pitfalls:</strong> {{ sk.common_pitfalls }}</p>
+    <p><strong>4. Validator Checklist:</strong> {{ sk.validator_checklist }}</p>
+  </div>
+  {% endfor %}
+  {% endif %}
+  {% else %}
+  <p>No domain skills staged yet.</p>
+  {% endif %}
 </body>
 </html>
 """
 )
+
+
+_DIAG_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_GENESIS_SHA256 = "0" * 64
+_AUTONOMY_TIERS: tuple[str, ...] = (
+    "SHADOW_OBSERVE",
+    "ASSISTED_APPROVAL",
+    "BOUNDED_AUTO_EXECUTE",
+)
+
+
+def _clean_diag_md(text: str) -> str:
+    return _DIAG_CTRL_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).replace(
+        "```", "'''"
+    )
+
+
+def _build_domain_skills_view(state: BrainWorkbenchStateResponse) -> list[dict[str, Any]]:
+    all_known: list[DomainSkillRecord] = [
+        *state.domain_skills,
+        *state.superseded_domain_skills,
+    ]
+    by_sha: dict[tuple[str, str], list[DomainSkillRecord]] = {}
+    by_ver: dict[tuple[str, int], DomainSkillRecord] = {}
+    for cand in all_known:
+        by_sha.setdefault((cand.skill_id, cand.content_sha256), []).append(cand)
+        by_ver[(cand.skill_id, cand.version)] = cand
+
+    current_fp = state.policy_fingerprint_sha256.strip()
+    view_items: list[dict[str, Any]] = []
+    for sk in state.domain_skills:
+        has_drift = bool(
+            sk.policy_drift_detected
+            or (bool(current_fp) and sk.policy_fingerprint_sha256 != current_fp)
+        )
+        has_parent = sk.version > 1 or sk.parent_sha256 != _GENESIS_SHA256
+        parent_sk: DomainSkillRecord | None = None
+        if sk.parent_sha256 != _GENESIS_SHA256:
+            matches = [
+                c
+                for c in by_sha.get((sk.skill_id, sk.parent_sha256), ())
+                if c.version != sk.version
+            ]
+            if matches:
+                parent_sk = sorted(matches, key=lambda c: c.version, reverse=True)[0]
+        if parent_sk is None and sk.version > 1:
+            cand_prev = by_ver.get((sk.skill_id, sk.version - 1))
+            if cand_prev is not None and (
+                sk.parent_sha256 == _GENESIS_SHA256 or cand_prev.content_sha256 == sk.parent_sha256
+            ):
+                parent_sk = cand_prev
+
+        diff_label: str | None = None
+        if parent_sk is not None:
+            diff_label = f"v{parent_sk.version} -> v{sk.version}"
+        elif has_parent:
+            diff_label = f"parent {sk.parent_sha256[:12]} -> v{sk.version}"
+
+        section_diffs: list[dict[str, Any]] = []
+        changed_names: list[str] = []
+        meta_changes: list[str] = []
+        if parent_sk is not None:
+            pairs = (
+                ("Operating SOP", parent_sk.operating_sop, sk.operating_sop),
+                (
+                    "Context & Tool Playbook",
+                    parent_sk.context_tool_playbook,
+                    sk.context_tool_playbook,
+                ),
+                ("Common Pitfalls", parent_sk.common_pitfalls, sk.common_pitfalls),
+                ("Validator Checklist", parent_sk.validator_checklist, sk.validator_checklist),
+            )
+            for label, old_txt, new_txt in pairs:
+                changed = old_txt != new_txt
+                udiff = ""
+                if changed:
+                    changed_names.append(label)
+                    udiff = "\n".join(
+                        difflib.unified_diff(
+                            old_txt.splitlines(),
+                            new_txt.splitlines(),
+                            fromfile=f"v{parent_sk.version}",
+                            tofile=f"v{sk.version}",
+                            lineterm="",
+                        )
+                    )
+                section_diffs.append(
+                    {
+                        "label": label,
+                        "changed": changed,
+                        "old_text": old_txt,
+                        "new_text": new_txt,
+                        "unified_diff": udiff,
+                    }
+                )
+            if parent_sk.autonomy_tier != sk.autonomy_tier:
+                meta_changes.append(
+                    f"autonomy_tier: {parent_sk.autonomy_tier} -> {sk.autonomy_tier}"
+                )
+            if (parent_sk.lora_adapter_id or None) != (sk.lora_adapter_id or None):
+                meta_changes.append(
+                    f"lora_adapter_id: {parent_sk.lora_adapter_id or 'none'} -> "
+                    f"{sk.lora_adapter_id or 'none'}"
+                )
+            if parent_sk.is_external_safe != sk.is_external_safe:
+                meta_changes.append(
+                    f"is_external_safe: {parent_sk.is_external_safe} -> {sk.is_external_safe}"
+                )
+
+        view_items.append(
+            {
+                "skill": sk,
+                "has_policy_drift": has_drift,
+                "has_parent": has_parent,
+                "parent_skill": parent_sk,
+                "diff_label": diff_label,
+                "section_diffs": section_diffs,
+                "changed_section_names": changed_names,
+                "meta_changes": meta_changes,
+            }
+        )
+    return view_items
 
 
 def render_brain_diagnostic_html(state: BrainWorkbenchStateResponse) -> str:
@@ -1057,6 +1395,8 @@ def render_brain_diagnostic_html(state: BrainWorkbenchStateResponse) -> str:
     internal_docs_count = max(
         0, state.kpis.evidence_docs_count - state.kpis.public_confirmed_docs_count
     )
+    skills_view = _build_domain_skills_view(state)
+    approved_skills = [s for s in state.domain_skills if s.status == "CUSTOMER_APPROVED"]
     return str(
         _BRAIN_DIAGNOSTIC_HTML_TEMPLATE.render(
             state=state,
@@ -1064,6 +1404,8 @@ def render_brain_diagnostic_html(state: BrainWorkbenchStateResponse) -> str:
             p50_label=p50_label,
             p95_label=p95_label,
             internal_docs_count=internal_docs_count,
+            skills_view=skills_view,
+            approved_skills=approved_skills,
         )
     )
 
@@ -1083,6 +1425,8 @@ def render_brain_diagnostic_markdown(state: BrainWorkbenchStateResponse) -> str:
     internal_docs_count = max(
         0, state.kpis.evidence_docs_count - state.kpis.public_confirmed_docs_count
     )
+    skills_view = _build_domain_skills_view(state)
+    approved_skills = [s for s in state.domain_skills if s.status == "CUSTOMER_APPROVED"]
     lines = [
         f"# Graphlode Sovereign Process Diagnostic Report — `{state.tenant_id}`",
         "",
@@ -1090,6 +1434,7 @@ def render_brain_diagnostic_markdown(state: BrainWorkbenchStateResponse) -> str:
         f"- **Tier-1 Structured Graph:** {state.kpis.nodes_count} nodes · {state.kpis.edges_count} edges",
         f"- **Tier-2 Evidence Docs:** {state.kpis.evidence_docs_count} total ({state.kpis.public_confirmed_docs_count} Public confirmed · {internal_docs_count} Internal-Only fail-closed)",
         f"- **Mined SAVEPOINT Rules:** {state.kpis.approved_rules_count} approved · {state.kpis.draft_rules_count} draft · {state.kpis.unresolved_conflicts_count} unresolved conflicts",
+        f"- **Whole-Company Domain Skills:** {state.kpis.approved_skills_count} approved · {state.kpis.draft_skills_count} draft",
         f"- **SAVEPOINT Latency:** p50 `{p50_label}` · p95 `{p95_label}`",
         f"- **SHA-256 Audit Chain:** {'VERIFIED' if state.kpis.audit_chain_valid else 'BROKEN'} ({state.kpis.audit_tail_checked_rows} tail rows)",
         "",
@@ -1124,6 +1469,44 @@ def render_brain_diagnostic_markdown(state: BrainWorkbenchStateResponse) -> str:
         for anom in pm.anomalies[:5]:
             if anom.get("anomaly_kind") == "FIELD_CONTRADICTION":
                 lines.append(f"  - **FIELD_CONTRADICTION:** {anom.get('prompt_for_customer', '')}")
+    lines.extend(["", "## 4. Domain Skills & Graduated Autonomy"])
+    if not skills_view:
+        lines.append("_No domain skills staged yet._")
+    else:
+        lines.append(
+            "| Skill ID | Version | Status | Autonomy Tier | LoRA Adapter | External Safe | Content SHA-256 |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for item in skills_view:
+            sk = item["skill"]
+            ext_flag = "true" if sk.is_external_safe else "false"
+            lora_val = _clean_diag_md(sk.lora_adapter_id) if sk.lora_adapter_id else "none"
+            drift_tag = " (`POLICY_DRIFT_DETECTED`)" if item["has_policy_drift"] else ""
+            lines.append(
+                f"| `{sk.skill_id}` | v{sk.version} | **{sk.status}**{drift_tag} | "
+                f"`{sk.autonomy_tier}` | `{lora_val}` | `{ext_flag}` | `{sk.content_sha256}` |"
+            )
+        if approved_skills:
+            lines.extend(["", "### Approved Domain Skill Playbook Sections"])
+            for sk in approved_skills:
+                ext_flag = "true" if sk.is_external_safe else "false"
+                lora_val = _clean_diag_md(sk.lora_adapter_id) if sk.lora_adapter_id else "none"
+                title_clean = " ".join(_clean_diag_md(sk.skill_title).splitlines()).strip()
+                lines.extend(
+                    [
+                        "",
+                        f"#### `{sk.skill_id}` (v{sk.version}) — {title_clean}",
+                        (
+                            f"- **Status:** `{sk.status}` · **Autonomy Tier:** `{sk.autonomy_tier}` · "
+                            f"**LoRA Adapter:** `{lora_val}` · **External Safe:** `{ext_flag}` · "
+                            f"**Content SHA-256:** `{sk.content_sha256}`"
+                        ),
+                        f"- **1. Operating SOP:** {_clean_diag_md(sk.operating_sop)}",
+                        f"- **2. Context & Tool Playbook:** {_clean_diag_md(sk.context_tool_playbook)}",
+                        f"- **3. Common Pitfalls:** {_clean_diag_md(sk.common_pitfalls)}",
+                        f"- **4. Validator Checklist:** {_clean_diag_md(sk.validator_checklist)}",
+                    ]
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -1149,6 +1532,7 @@ def render_brain_page(
     internal_docs_count = max(
         0, state.kpis.evidence_docs_count - state.kpis.public_confirmed_docs_count
     )
+    skills_view = _build_domain_skills_view(state)
     return str(
         _BRAIN_TEMPLATE.render(
             title=f"Company Brain {state.tenant_id}",
@@ -1162,5 +1546,7 @@ def render_brain_page(
             p50_label=p50_label,
             p95_label=p95_label,
             internal_docs_count=internal_docs_count,
+            skills_view=skills_view,
+            autonomy_tiers=_AUTONOMY_TIERS,
         )
     )

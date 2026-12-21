@@ -250,6 +250,77 @@
         window.location.reload();
         return;
       }
+
+      if (action === "brain-skill-upsert-form") {
+        var skIdEl = form.querySelector("[name='skill_id']");
+        var skTitleEl = form.querySelector("[name='skill_title']");
+        var skTierEl = form.querySelector("[name='autonomy_tier']");
+        var skLoraEl = form.querySelector("[name='lora_adapter_id']");
+        var skSumEl = form.querySelector("[name='domain_summary']");
+        var skExtEl = form.querySelector("[name='is_external_safe']");
+        var skSopEl = form.querySelector("[name='operating_sop']");
+        var skPlayEl = form.querySelector("[name='context_tool_playbook']");
+        var skPitEl = form.querySelector("[name='common_pitfalls']");
+        var skValEl = form.querySelector("[name='validator_checklist']");
+        var skNoteEl = form.querySelector("[name='note']");
+        var rawLora = skLoraEl ? skLoraEl.value.trim() : "";
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) + "/brain/skills/upsert",
+          {
+            skill: {
+              skill_id: skIdEl ? skIdEl.value.trim() : "",
+              skill_title: skTitleEl ? skTitleEl.value.trim() : "",
+              domain_summary: skSumEl ? skSumEl.value.trim() : "",
+              autonomy_tier: skTierEl ? skTierEl.value : "ASSISTED_APPROVAL",
+              lora_adapter_id: rawLora || null,
+              is_external_safe: Boolean(skExtEl && skExtEl.checked),
+              operating_sop: skSopEl ? skSopEl.value : "",
+              context_tool_playbook: skPlayEl ? skPlayEl.value : "",
+              common_pitfalls: skPitEl ? skPitEl.value : "",
+              validator_checklist: skValEl ? skValEl.value : "",
+              source_kind: "OPERATOR_AUTHORED"
+            },
+            note: skNoteEl ? skNoteEl.value.trim() : ""
+          }
+        );
+        window.location.reload();
+        return;
+      }
+
+      if (action === "brain-correction-form") {
+        var cSrcEpEl = form.querySelector("[name='source_episode_id']");
+        var cSkillEl = form.querySelector("[name='skill_id']");
+        var cFhEl = form.querySelector("[name='was_false_hold']");
+        var cQueryEl = form.querySelector("[name='query']");
+        var cRespEl = form.querySelector("[name='corrected_response']");
+        var cPayEl = form.querySelector("[name='corrected_payload_json']");
+        var cNoteEl = form.querySelector("[name='note']");
+        var parsedCorrPayload = JSON.parse(
+          (cPayEl && cPayEl.value.trim()) ? cPayEl.value : "{}"
+        );
+        var corrReq = {
+          query: cQueryEl ? cQueryEl.value.trim() : "",
+          corrected_response: cRespEl ? cRespEl.value : "",
+          corrected_payload: parsedCorrPayload,
+          was_false_hold: Boolean(cFhEl && cFhEl.checked),
+          note: cNoteEl ? cNoteEl.value.trim() : ""
+        };
+        if (cSrcEpEl && cSrcEpEl.value.trim()) {
+          corrReq.source_episode_id = cSrcEpEl.value.trim();
+        }
+        if (cSkillEl && cSkillEl.value.trim()) {
+          corrReq.skill_id = cSkillEl.value.trim();
+        }
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(tid) + "/brain/corrections",
+          corrReq
+        );
+        setStatus("Verified human correction sealed to audit_trail & TrajectorySink.", false);
+        window.location.reload();
+        return;
+      }
     } catch (err) {
       setStatus(err && err.message ? err.message : "Operation failed", true);
     }
@@ -592,10 +663,50 @@
           { run_backtest: true }
         );
         setStatus(
-          "Mined " + String(mineRes.rules_upserted || 0) + " rules and " +
-            String(mineRes.processes_upserted || 0) + " processes (" +
+          "Mined " + String(mineRes.rules_upserted || 0) + " rules, " +
+            String(mineRes.processes_upserted || 0) + " processes, and seeded " +
+            String(mineRes.skills_seeded || 0) + " skills (" +
             String(mineRes.records_backtested || 0) + " records backtested).",
           false
+        );
+        window.location.reload();
+        return;
+      }
+
+      if (action === "brain-skill-decision-btn") {
+        ev.preventDefault();
+        var skillForm = btn.closest("form.brain-skill-form");
+        if (!skillForm) {
+          return;
+        }
+        var skillTid = skillForm.getAttribute("data-tenant-id") || "";
+        var skillId = skillForm.getAttribute("data-skill-id") || "";
+        var rawVer = parseInt(skillForm.getAttribute("data-skill-version") || "", 10);
+        var curStatus = skillForm.getAttribute("data-skill-status") || "DRAFT";
+        var skillDecision = btn.getAttribute("data-decision") || "DRAFT";
+        var tierSel = skillForm.querySelector("select[name='autonomy_tier']");
+        var loraInp = skillForm.querySelector("input[name='lora_adapter_id']");
+        var skillNoteInp = skillForm.querySelector("input[name='note']");
+        var skillDecisionPayload = {
+          decision: skillDecision,
+          note: skillNoteInp ? skillNoteInp.value.trim() : ""
+        };
+        if (!isNaN(rawVer) && rawVer >= 1) {
+          skillDecisionPayload.version = rawVer;
+        }
+        if (curStatus === "DRAFT") {
+          if (tierSel && tierSel.value) {
+            skillDecisionPayload.autonomy_tier = tierSel.value;
+          }
+          if (loraInp) {
+            skillDecisionPayload.lora_adapter_id = loraInp.value.trim();
+          }
+        }
+        await apiRequest(
+          "POST",
+          "/rpc/v1/workbench/tenants/" + encodeURIComponent(skillTid) +
+            "/brain/skills/" + encodeURIComponent(skillId) + "/decision",
+          skillDecisionPayload
         );
         window.location.reload();
         return;
