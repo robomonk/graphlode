@@ -1,45 +1,45 @@
 {
-  "business": "Graphlode v5.0 (Huginn Pty Ltd — Sovereign Executable Company Brain Platform)",
-  "unit": "active enterprise subscription-month",
-  "price": 6525.00,
+  "business": "Graphlode v2.2.0 (Huginn Pty Ltd — Sovereign Whole-Company Action Layer for Regulated Manufacturing)",
+  "unit": "active plant subscription-month",
+  "price": 6500.00,
   "variable": [
     {
-      "label": "Weighted sovereign infra COGS (30% OVH warm-L4 GPU + VPS enclave @ A$600/mo; 70% BYO-VPC artifact registry @ A$18/mo)",
-      "cost": 192.60
+      "label": "Weighted sovereign GPU & enclave COGS (60% dedicated OVHcloud Sydney L4-90 24GB enclave @ A$580/mo; 40% BYO air-gapped registry @ A$18/mo)",
+      "cost": 355.20
     },
     {
-      "label": "Quarterly Model Evolution replay compute & engineer sign-off (25% attach @ A$360/mo) + core replay CI amortization (A$175/mo)",
-      "cost": 265.00
+      "label": "Day-1 Bootstrap OPD burst (~A$38 amortized) + Change-Control-gated Harness2/OPD refresh & engineer sign-off (A$215/mo)",
+      "cost": 217.10
     },
     {
-      "label": "Stressed 14-day diagnostic & onboarding labor (24 hrs x 1.50 ratio @ A$150/hr over 18m) + 3.5 hrs/mo connector/rule support",
-      "cost": 825.00
+      "label": "Standardized single-ERP onboarding (16 hrs x 1.25 diagnostic-to-convert ratio @ A$150/hr over 18m) + 3 hrs/mo plant rule/connector support",
+      "cost": 616.70
     },
     {
-      "label": "Risk-reversed diagnostic & 90-day guarantee reserve (stressed 15% claim rate amortized over 18m)",
-      "cost": 162.50
+      "label": "Pay-on-Day-14-signoff diagnostic uncollected burst/compute reserve (20% non-convert rate @ A$450 direct cost over 18m) + SLA reserve",
+      "cost": 95.00
     },
     {
-      "label": "ERP/SI co-sell referral commission (15% on 30% partner-sourced deals) + B2B payment/FX fees",
-      "cost": 331.40
+      "label": "ANZ Odoo / ERP SI & QA-consultant referral commission (15% on 35% partner-sourced deals @ A$6,500) + B2B invoicing/payment fees",
+      "cost": 361.00
     }
   ],
   "fixed_monthly": [
     {
-      "label": "Founder living draw (A$8.5K/mo) + H2-averaged fractional ingestion/connector engineering (A$3.0K/mo)",
-      "cost": 11500.00
+      "label": "Founder living draw (A$8.5K/mo) + H2-averaged fractional ERP connector & QA validation specialist (A$2.5K/mo)",
+      "cost": 11000.00
     },
     {
-      "label": "Cold regulated enterprise outbound GTM, ABM data, CISO/COO briefings & benchmark distribution",
-      "cost": 5500.00
+      "label": "ANZ regulated manufacturing GTM (ARTG/TBS/AIDN outbound, Odoo/ERP partner co-marketing, AusMedtech/disp briefings)",
+      "cost": 4500.00
     },
     {
-      "label": "SOC 2 Type II continuous audit observation, annual CREST re-test amortization & A$10M Cyber/Tech PI insurance",
-      "cost": 3400.00
+      "label": "DISP / Essential Eight security maintenance, annual CREST re-test reserve & A$10M Cyber / Tech PI insurance",
+      "cost": 2800.00
     },
     {
-      "label": "Central R&D Foundry OVHcloud infrastructure (L4/H100 burst evals, CI/CD, SBOM signing)",
-      "cost": 1600.00
+      "label": "Central R&D Foundry ephemeral GPU bursts (Multi-LoRA SQL & ERP regression CI, SBOM/container signing)",
+      "cost": 1200.00
     },
     {
       "label": "Corporate accounting, tax, legal & ASIC compliance (Huginn Pty Ltd)",
@@ -48,24 +48,24 @@
   ],
   "startup": [
     {
-      "label": "Independent third-party CREST penetration test (core container, first-party connectors & Operations Control Room)",
+      "label": "Independent CREST penetration test (7-package air-gapped Core container, ExternalOdooAdapter & Sydney L4 enclave)",
       "cost": 18500.00
     },
     {
-      "label": "SOC 2 Type I readiness platform (Vanta/Drata) & AICPA/ASAE 3150 auditor kickoff deposit",
-      "cost": 16000.00
+      "label": "Turnkey ISO 13485 Clause 4.1.6 & PIC/S GMP Annex 11 IQ/OQ/PQ + Change-Control validation template review by ANZ QA/CSV specialist",
+      "cost": 9500.00
     },
     {
-      "label": "B2B enterprise MSA, liability-cap schedules, ANZ/GCC/EU DPAs & ASIC/trademark filings",
-      "cost": 6000.00
+      "label": "DISP Entry-Level & ASD Essential Eight readiness hardening + sovereign manufacturing MSA / liability schedules",
+      "cost": 8500.00
     },
     {
-      "label": "Regulated mid-market ABM account list, outbound tooling & live diagnostic demo environment",
-      "cost": 4500.00
+      "label": "Turnkey legacy ANZ ERP read-only exporter + live write-gate connector #2 (MYOB Acumatica or Pronto Xi sandbox & test harness)",
+      "cost": 5500.00
     },
     {
-      "label": "Phase 1B ingestion & v2 core OVHcloud GPU/compute build budget",
-      "cost": 3500.00
+      "label": "ANZ regulated manufacturing ABM data, partner demo sandbox & prospective Multi-LoRA SQL plant benchmark burst",
+      "cost": 3000.00
     }
   ],
   "days_per_month": 1,
