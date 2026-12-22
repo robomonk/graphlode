@@ -1,76 +1,76 @@
 {
-  "business": "Graphlode (Sovereign Executable Company Brain Platform)",
-  "target": "COOs, VPs of Operations, CTOs, Heads of AI/Data, and CISOs authorizing operational AI and compliance budgets at regulated mid-market enterprises (50-1,000 employees, A$15M-A$500M revenue) across Financial Services, Insurance/Claims, Healthcare, Logistics, and B2B Commercial Operations in Australia/NZ, GCC (UAE & Saudi Arabia), and UK/EU",
-  "where": "Australia & New Zealand (Sydney, Melbourne, Brisbane, Auckland), GCC (Dubai, Abu Dhabi, Riyadh), and UK & EU (London, Frankfurt, Amsterdam)",
-  "age": [34, 59],
+  "business": "Graphlode (100% Sovereign Whole-Company Action & Control Layer for Regulated Manufacturing)",
+  "target": "COOs / Plant Directors, Heads of Quality & Regulatory (QA/RA), CISOs / Heads of IT Security, and CTOs / Heads of ERP authorizing operational automation and compliance budgets at ANZ midmarket regulated manufacturers (50-1,000 employees, A$30M-A$500M revenue) across ISO 13485 medtech, DISP / AS9100D defence & precision industrial, and TGA / PIC/S GMP pharma & complementary medicines",
+  "where": "Australia & New Zealand (Melbourne, Sydney, Brisbane, Adelaide, Perth, and Auckland manufacturing corridors)",
+  "age": [35, 60],
   "segments": [
     {
-      "name": "Financial Services, Wealth & Insurance COO or VP of Operations (APRA CPS 230 / FCA / DORA / UAE NESA / KSA NCA, 50-1,000 staff, high-volume claims, credit, refund & compliance exception handoffs)",
+      "name": "ISO 13485 MedTech & Diagnostics COO or Plant Director (50-400 staff, running Odoo Enterprise or MYOB Acumatica / NetSuite, bottlenecked on ECO-to-BOM changes, supplier CoA holds, RMA/CAPA handoffs, and ERP upgrade breakages)",
       "share": 0.30,
-      "income": [230000, 440000]
+      "income": [210000, 390000]
     },
     {
-      "name": "Healthcare, Logistics & B2B Commercial Operations VP or Operations Director (Privacy Act / PDPL / GDPR / NIS2, 50-1,000 staff, ERP/ticketing/invoice/pricing exception workflows)",
-      "share": 0.25,
-      "income": [200000, 370000]
+      "name": "DISP / AS9100D / ISO 9001 Defence & Precision Industrial Operations Director or GM (50-500 staff, running Odoo, Pronto Xi, or Epicor Kinetic, barred from sending technical drawings, BOMs, or customer programs to cloud LLMs)",
+      "share": 0.30,
+      "income": [200000, 380000]
     },
     {
-      "name": "Regulated Mid-Market CTO or Head of AI & Data Engineering (evaluating sovereign open-weight models, MCP/agent guardrails, and predictable flat-fee infra vs runaway cloud credits)",
-      "share": 0.25,
-      "income": [240000, 430000]
-    },
-    {
-      "name": "Regulated Enterprise CISO or Head of Risk & Compliance (veto holder on data residency, air-gapped deployment, SOC 2 / pen-testing, third-party sidecars, and deterministic AI write-path auditability)",
+      "name": "TGA / PIC/S GMP & ISO 13485 Head of Quality & Regulatory Affairs (QA/RA) or CISO (veto holder over Annex 11 / ISO 13485 Clause 4.1.6 software validation, deterministic audit trails, Essential Eight / DISP data sovereignty, and pre-revenue vendor risk)",
       "share": 0.20,
-      "income": [230000, 410000]
+      "income": [195000, 350000]
+    },
+    {
+      "name": "Midmarket Manufacturing CTO or Head of ERP & Business Systems (owning Odoo, Pronto Xi, MYOB Acumatica, SAP Business One, or Epicor; burned by fragile custom SI scripts, 6-month implementations, and per-seat/consumption AI meters)",
+      "share": 0.20,
+      "income": [210000, 370000]
     }
   ],
   "behaviours": [
     {
-      "name": "Paranoid about AI hallucinations writing bad ERP/finance data",
+      "name": "Burned by fragile custom ERP scripts & SI partner lock-in",
       "share": 0.20,
-      "how": "Wants AI to eliminate repetitive cross-system exception checking, but refuses to connect probabilistic LLMs or chatbots to live ERP, claims, or finance write APIs after seeing hallucinations and unverified field updates."
+      "how": "Paid consultants tens of thousands for custom Odoo Python modules or Pronto/MYOB/Epicor workflow hacks that still ignore PDF SOPs and break on ERP upgrades; demands zero invasive ERP kernel edits."
     },
     {
-      "name": "Strict sovereign CISO / compliance gatekeeper",
+      "name": "Strict zero-egress defence & IP sovereignty gatekeeper",
       "share": 0.20,
-      "how": "Blocks US multi-tenant AI SaaS and uncertified pre-revenue vendors unless data stays strictly in-country/VPC, every container dependency and sidecar passes security audit, and SOC 2 / pen-test evidence is verified."
+      "how": "Blocks cloud-hosted AI (Copilot, Dust, MasterControl cloud AI) whenever ITAR/DISP technical drawings, proprietary formulations, or customer BOMs would leave customer-controlled hardware."
     },
     {
-      "name": "Burned by per-seat AI bloat & runaway PAYG credit bills",
-      "share": 0.15,
-      "how": "Saw Glean/Dust/Copilot per-seat costs pile up and fears uncapped Copilot Studio PAYG credit loops; demands predictable flat pricing and measurable workflow ROI."
+      "name": "Risk-averse QA/RA & compliance validator",
+      "share": 0.18,
+      "how": "Vetoes any software touching quality holds, ECOs, or CAPAs unless every decision produces a deterministic, non-hallucinated audit record and clear ISO 13485 / GMP Change-Control evidence."
     },
     {
-      "name": "Exhausted by Palantir/Celonis/DIY engineering & ETL complexity",
-      "share": 0.15,
-      "how": "Does not have a team of forward-deployed data engineers or six months for Celonis ETL or n8n/LangGraph maintenance; rejects anything requiring heavy internal IT setup before proving value."
+      "name": "Allergic to blank-canvas toolkits, click-heavy UIs, and 6-month ETL",
+      "share": 0.16,
+      "how": "Has no spare process engineers to hand-build Tulip apps, maintain n8n webhooks, or run a 6-month Celonis/Palantir ETL project; knows plant staff bypass anything slow or click-heavy."
     },
     {
-      "name": "Proof-first skeptic of unproven AI & fine-tuning hype",
-      "share": 0.15,
-      "how": "Ignores architecture buzzwords and demands verifiable accuracy, clear downside protection on pilots, and hard evidence before paying for ongoing model fine-tuning or managed AI services."
+      "name": "Proof-first skeptic of Customer-Zero startup risk",
+      "share": 0.14,
+      "how": "Pushes back hard on pre-revenue vendors lacking live ANZ plant references or issued CREST/SOC 2/ISO 27001 reports unless the diagnostic runs 100% on customer hardware with real downside protection."
     },
     {
-      "name": "Pragmatic workflow-first operations leader",
-      "share": 0.15,
-      "how": "Cares about fixing one bleeding operational bottleneck (refunds, pricing exceptions, claims, or invoice disputes) cleanly inside existing tools without forcing staff into another messy dashboard."
+      "name": "Predictable-budget midmarket P&L owner",
+      "share": 0.12,
+      "how": "Refuses per-seat SaaS creep, per-station escalation, and uncapped AI consumption credits; compares monthly software spend directly against hiring another QA or operations coordinator."
     }
   ],
   "objections": [
-    "Why buy a broad 'Company Brain' from a pre-revenue startup with no SOC 2 Type II or CREST pen-test yet when Glean, Credal.ai, Cohere North, and Microsoft Copilot Studio already exist?",
-    "Paying A$7,500 upfront for a 14-day diagnostic—before proving your system can actually extract clean rules from our messy ERP, emails, and PDFs—puts all the risk and IT setup effort on us.",
-    "Connecting live ERP, finance, ticketing, and shared mailboxes through third-party Singer/MCP/CDC sidecars into our VPC creates a massive InfoSec review bottleneck that takes months, not 14 days.",
-    "Stopping 100% of illegal writes is great, but if an open-weight model still only completes ~29% of complex unseen workflows autonomously, won't our ops team drown in manual approval-queue exceptions?",
-    "Why should we pay an extra A$7,500/quarter (A$30,000/yr) for 'Quarterly Model Evolution' when fine-tuning hasn't even proven it beats off-the-shelf open-weight upgrades yet?",
-    "How does '60-second undo' actually work once an approved action writes into our live external ERP or finance system—and who owns the blast radius if a connector breaks?",
-    "We need predictable mid-market pricing without hiring a dedicated AI engineering team to manage GPU VMs or babysit broken prompt workflows."
+    "Why be Customer Zero for a pre-revenue solo-founder vendor with no issued CREST pen-test, ISO 27001, or live ANZ manufacturing plant references yet?",
+    "Extracting and cleaning multi-department archives from our Pronto Xi, Epicor, MYOB Acumatica, or SharePoint/PDF QMS binders will swallow weeks of our lean IT and QA team's time before a 14-day diagnostic even starts.",
+    "In TGA GMP (PIC/S Annex 11) or ISO 13485 audits, updating LoRA model weights or domain skills every quarter would trigger formal QA Change Control and re-validation headaches four times a year.",
+    "If complex multi-turn workflows still need human ASSISTED_APPROVAL and local model inference takes ~35 seconds, hurried buyers and QA officers will just click Approve inside our native ERP and bypass Graphlode.",
+    "Paying A$7,500 upfront (plus vendor PO onboarding) to test an unproven vendor puts friction on us—and why is quarterly certification an extra A$7,500/quarter on top of A$5,000/month?",
+    "Why not wait for our existing ERP's AI copilot (Odoo AI, Epicor Prism, SAP Joule, D365 Copilot) or use MasterControl / Tulip instead of adding another control layer?",
+    "We do not run an on-prem NVIDIA GPU server and have zero ML engineers to babysit vLLM containers or PostgreSQL clusters."
   ],
   "habits": [
-    "you spend hours every week adjudicating messy refund, pricing, claims, or invoice exceptions where the real rule is buried across an ERP record, a PDF policy, and an old email thread",
-    "your risk and compliance committee routinely rejects US-hosted AI SaaS tools under APRA CPS 230, DISP, UAE NESA, KSA NCA ECC, FCA, or DORA rules",
-    "your IT and finance leads recently audited your AI spend and pushed back on per-seat Copilot/Glean renewals and unpredictable consumption-credit bills",
-    "your operations staff refuse to adopt standalone AI portals and ignore recommendations that do not show exact policy citations and source records",
-    "you evaluate every new enterprise software vendor against a strict CISO security questionnaire, reference customers, and a hard 90-day payback bar"
+    "you spend hours every week untangling cross-department holds where a PO, ECO, supplier CoA, or lot quarantine is split across the ERP, a PDF SOP binder, and email threads",
+    "your external ISO 13485, TGA GMP, or DISP auditors demand exact line-item traceability and sign-off evidence for every process deviation, handoff, and approval",
+    "your lean IT/ERP lead dreads annual ERP upgrades because custom partner workflow scripts and approval rules keep breaking",
+    "your buyers, planners, and QA officers ignore secondary portals that add extra clicks or 30-second loading waits",
+    "every new software purchase over A$50,000/yr must clear Operations, QA/RA, Security, and Finance on a clear 90-day payback calculation"
   ]
 }

@@ -1,6 +1,6 @@
-# Buyer panel: Graphlode (Sovereign Executable Company Brain Platform)
+# Buyer panel: Graphlode (100% Sovereign Whole-Company Action & Control Layer for Regulated Manufacturing)
 
-**0 buy · 20 pass** (0% buy) out of 20 simulated buyers. Seed 502026, so the same cards can be dealt again.
+**0 buy · 20 pass** (0% buy) out of 20 simulated buyers. Seed 20261222, so the same cards can be dealt again.
 
 These are simulated buyers, not customers. Use this to find objections and weak spots, then confirm the big ones with real people before you spend.
 
@@ -8,35 +8,36 @@ These are simulated buyers, not customers. Use this to find objections and weak 
 
 | group | buyers | buy rate |
 | --- | ---: | ---: |
-| Regulated Mid-Market CTO or Head of AI & Data Engineering (evaluating sovereign open-weight models, MCP/agent guardrails, and predictable flat-fee infra vs runaway cloud credits) | 5 | 0%  (thin) |
-| Healthcare, Logistics & B2B Commercial Operations VP or Operations Director (Privacy Act / PDPL / GDPR / NIS2, 50-1,000 staff, ERP/ticketing/invoice/pricing exception workflows) | 5 | 0%  (thin) |
-| Financial Services, Wealth & Insurance COO or VP of Operations (APRA CPS 230 / FCA / DORA / UAE NESA / KSA NCA, 50-1,000 staff, high-volume claims, credit, refund & compliance exception handoffs) | 6 | 0%  (thin) |
-| Regulated Enterprise CISO or Head of Risk & Compliance (veto holder on data residency, air-gapped deployment, SOC 2 / pen-testing, third-party sidecars, and deterministic AI write-path auditability) | 4 | 0%  (thin) |
+| ISO 13485 MedTech & Diagnostics COO or Plant Director (50-400 staff, running Odoo Enterprise or MYOB Acumatica / NetSuite, bottlenecked on ECO-to-BOM changes, supplier CoA holds, RMA/CAPA handoffs, and ERP upgrade breakages) | 6 | 0%  (thin) |
+| DISP / AS9100D / ISO 9001 Defence & Precision Industrial Operations Director or GM (50-500 staff, running Odoo, Pronto Xi, or Epicor Kinetic, barred from sending technical drawings, BOMs, or customer programs to cloud LLMs) | 6 | 0%  (thin) |
+| TGA / PIC/S GMP & ISO 13485 Head of Quality & Regulatory Affairs (QA/RA) or CISO (veto holder over Annex 11 / ISO 13485 Clause 4.1.6 software validation, deterministic audit trails, Essential Eight / DISP data sovereignty, and pre-revenue vendor risk) | 4 | 0%  (thin) |
+| Midmarket Manufacturing CTO or Head of ERP & Business Systems (owning Odoo, Pronto Xi, MYOB Acumatica, SAP Business One, or Epicor; burned by fragile custom SI scripts, 6-month implementations, and per-seat/consumption AI meters) | 4 | 0%  (thin) |
 
 ## By buying behaviour
 
 | group | buyers | buy rate |
 | --- | ---: | ---: |
-| Proof-first skeptic of unproven AI & fine-tuning hype | 3 | 0%  (thin) |
-| Burned by per-seat AI bloat & runaway PAYG credit bills | 3 | 0%  (thin) |
-| Paranoid about AI hallucinations writing bad ERP/finance data | 4 | 0%  (thin) |
-| Strict sovereign CISO / compliance gatekeeper | 4 | 0%  (thin) |
-| Exhausted by Palantir/Celonis/DIY engineering & ETL complexity | 3 | 0%  (thin) |
-| Pragmatic workflow-first operations leader | 3 | 0%  (thin) |
+| Predictable-budget midmarket P&L owner | 2 | 0%  (thin) |
+| Proof-first skeptic of Customer-Zero startup risk | 3 | 0%  (thin) |
+| Allergic to blank-canvas toolkits, click-heavy UIs, and 6-month ETL | 3 | 0%  (thin) |
+| Risk-averse QA/RA & compliance validator | 4 | 0%  (thin) |
+| Strict zero-egress defence & IP sovereignty gatekeeper | 4 | 0%  (thin) |
+| Burned by fragile custom ERP scripts & SI partner lock-in | 4 | 0%  (thin) |
 
 ## By income
 
 | group | buyers | buy rate |
 | --- | ---: | ---: |
-| $283,000 to $366,000 | 7 | 0%  (thin) |
-| under $283,000 | 6 | 0%  (thin) |
-| $366,000 and up | 7 | 0%  (thin) |
+| $345,000 and up | 7 | 0%  (thin) |
+| under $246,000 | 5 | 0%  (thin) |
+| $246,000 to $345,000 | 8 | 0% |
 
 ## Why they pass
 
 | reason | buyers | in their words |
 | --- | ---: | --- |
-| trust | 20 | "The flat sovereign pricing, zero-network offline diagnostic, and outcome-gated optimization fit our exact compliance headaches, so price is not the issue. I am passing for now because I will not spend two weeks of senior engineering, InfoSec, and ops team bandwidth—plus vendor onboarding for a A$7,500 PO—being customer zero for a pre-revenue vendor with only a SOC 2 engagement letter and a synthetic tau-bench score." (P001) · "I like the flat A$5,000/month pricing with no per-seat or consumption surprises, especially after IT and finance just pushed back on our Copilot and Glean spend. Even with the offline diagnostic and money-back guarantee, I cannot put my credibility on the line to be a pre-revenue vendor's founding guinea pig when SOC 2 is still just an engagement letter and the proof so far is a benchmark rather than live regulated ERP deployments." (P002) |
+| trust | 15 | "I appreciate the flat per-site pricing with zero per-seat creep, and ECO-to-BOM releases and supplier CoA holds are genuine bottlenecks on our floor. Still, in an ISO 13485 plant I won't pull my stretched IT/ERP lead into a two-week setup—or commit what reaches A$6,500 to A$9,000 a month once you add the Sydney GPU enclave and quarterly assurance, roughly a QA coordinator's wage—on a pre-revenue, pre-SOC 2 vendor instead of using established QMS tools or waiting on our ERP's native tooling." (P001) · "The air-gapped Docker container with zero cloud egress finally respects our DISP ban on sending BOMs and customer programs to cloud LLMs, so I didn't bin this in ten seconds like every other AI pitch. Still, I won't pay A$7,500 to be Customer Zero for a pre-revenue, pre-CREST vendor with zero live ANZ plant references when your refund guarantee only requires surfacing a static SOP contradiction—which every factory has—rather than proving live ERP enforcement and a 90-day payback on a A$60,000/year subscription." (P002) |
+| convenience | 5 | "Catching ECO-to-BOM mismatches and supplier CoA holds without a six-month ETL project hits our exact plant bottleneck, but we do not own an on-prem 24 GB GPU server and my lone ERP lead has zero capacity to run Docker containers, PostgreSQL 17, or Qwen LoRA builds. Paying extra for your OVHcloud Sydney enclave does not solve that today because QA and IT Security will not clear regulated ERP and QMS data into a pre-revenue, pre-SOC 2, pre-CREST environment." (P003) · "The air-gapped Docker setup, Postgres SAVEPOINT diffs, and flat A$5,000/month site license fix almost everything I hate about cloud AI vendors, but 'CSV/SQL archive intake' for Pronto Xi, Epicor, or MYOB Acumatica dumps weeks of uncompensated extraction and cleanup onto my lean ERP and QA team before your 14-day clock even starts. Your A$7,500 refund protects my cash budget, not the internal engineering weeks we'd burn preparing ERP, SharePoint QMS, and email archives—or the custom glue scripts we'd face after Day 14 without a first-party non-Odoo connector." (P010) |
 
 ## Why they buy
 
@@ -45,17 +46,17 @@ These are simulated buyers, not customers. Use this to find objections and weak 
 
 ## What would flip a no
 
-- At least one live referenceable deployment in a regulated enterprise alongside a completed SOC 2 report and finished CREST pentest my CISO can inspect upfront before we commit team time or a PO.
-- Completed CREST and SOC 2 reports already in hand plus two live referenceable mid-market ops customers running the same ERP connector in production with documented dollar ROI and clear SLA accountability for connector failures.
-- Completed independent CREST pen-test and SOC 2 Type II reports already in hand, backed by two or three verifiable live deployments in regulated healthcare, logistics, or B2B operations.
-- Having your finished CREST pen-test and a completed SOC 2 report in hand alongside at least one verified live reference in a regulated operations team—or waiving the A$7,500 upfront fee for founding cohorts so we only pay once live deployment clears our CISO.
-- An issued SOC 2 Type II report and completed CREST pen-test, at least two live regulated financial-services or insurance reference customers, and a turnkey deployment inside our existing approved cloud VPC that requires zero dedicated GPU ops headcount.
-- Putting a completed, clean independent CREST penetration-test report, an actual issued SOC 2 audit report (not an engagement letter), and the full signed SBOM covering the core container and first-party connectors in front of my CISO before we commit internal security and engineering cycles to the diagnostic.
-- A completed SOC 2 Type II report and finished CREST pen-test report in hand, at least two regulated enterprise reference deployments running the same ERP connector cleanly in production, cyber/E&O-backed liability coverage commensurate with regulated risk, and an audited failure-mode spec for connector errors after the 60-second outbox hold.
-- A completed SOC 2 report and CREST pen-test already in hand alongside one verifiable regulated production deployment proving the system cuts manual ops exception volume without reviewer fatigue, rather than just academic tau-bench write-blocking scores.
-- Show me an already-issued independent CREST penetration-test report and completed SOC 2 Type I (ideally Type II) attestation—plus at least two referenceable regulated enterprise deployments in production—before asking for a paid diagnostic or engineering cycles.
-- Two live reference customers in regulated financial services or insurance with a completed SOC 2 report who can show real 90-day payback in net exception-handling hours saved, not just blocked-write metrics.
-- A completed SOC 2 Type II report and finished CREST pen-test already in hand, paired with at least one live regulated financial services or insurance reference proving it integrates into existing queues without internal engineering setup.
-- Bill the A$7,500 diagnostic strictly in arrears (A$0 upfront, payable only after it passes our precision bar on messy PDF/email cases and clears CISO sign-off) once your CREST pen test and SOC 2 report are actually issued and you have one live regulated financial-services reference.
+- A referenceable ANZ ISO 13485 manufacturer running live ECO-to-BOM and CoA hold enforcement cleanly across an annual ERP upgrade, backed by an audit-ready ISO 13485 software validation pack and completed SOC 2 / CREST audits.
+- Demonstrate on a live ANZ manufacturing reference (or our own ERP sandbox) that Graphlode pre-computes checks asynchronously in the background and hard-locks the native ERP Approve button across Pronto, Epicor, or Odoo so floor staff neither wait on local GPU inference nor have a way to bypass Assisted Approval.
+- A fully vendor-managed, SOC 2 and CREST-audited Sydney enclave—covering the 14-day diagnostic with zero on-prem GPU or Docker setup—proven at a live ANZ ISO 13485 medtech plant with upgrade-safe native ERP write-backs.
+- An auditor-ready ISO 13485 IQ/OQ/PQ and Change-Control validation package already proven in production at one live ANZ medtech reference site.
+- An independent CREST security assessment of the offline container paired with a turnkey PIC/S Annex 11 and ISO 13485 Clause 4.1.6 IQ/OQ validation and Change Control pack proving we can freeze weights indefinitely in deterministic rules-only or assisted mode between audits.
+- A ready-to-sign ISO 13485 / PIC/S Annex 11 CSV package that strictly separates deterministic PostgreSQL SAVEPOINT enforcement from frozen or advisory-only model weights so QA never faces quarterly re-validation, paired with proof that planners action holds directly inside native ERP screens without opening a secondary portal.
+- Provide a pre-built ISO 13485 Clause 4.1.6 and PIC/S Annex 11 IQ/OQ validation package with an independent CREST penetration report plus turnkey read-only extractors for Pronto Xi or Epicor and SharePoint QMS so onboarding takes hours instead of weeks.
+- An issued CREST pen-test and supply-chain security report covering the air-gapped container and model weights, plus at least one referenceable ANZ DISP or AS9100D manufacturer running it in production with a proven 90-day payback.
+- Bill the A$7,500 air-gapped diagnostic only upon our Day-14 sign-off rather than upfront, and bundle quarterly workflow certification into the flat A$5,000/month single-site subscription.
+- Ship a turnkey, vendor-supported read-only extractor and live gate connector for Pronto Xi, MYOB Acumatica, or Epicor plus SharePoint QMS binders that caps our internal IT and QA prep under half a day with zero custom SQL scripts.
+- A CREST-audited, vendor-managed turnkey on-prem GPU appliance with a signed AS9100D/ISO Change-Control validation pack and native inline Pronto Xi or Epicor integration so my staff never leave the ERP and IT never babysits containers.
+- A turnkey vendor-managed, SOC 2 and CREST-audited Sydney GPU enclave paired with a first-party, upgrade-safe live connector for our ERP that delivers approvals inside the workflows our buyers, planners, and QA staff already use with no secondary portal.
 
 20 buyers gave all four price answers. Run founder-pricing's van_westendorp.py on the answers folder.
