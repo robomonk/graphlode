@@ -1,90 +1,81 @@
-# Board Brief — Graphlode (`v2.2.0` Sovereign Whole-Company Action & Control Layer for Midmarket Regulated Manufacturing)
+# Board Brief — Graphlode (Second Meeting, 23 Dec 2026)
 
-*Prepared neutrally from `founder/idea.md` for independent evaluation by the three-member board (`Offers`, `Monopoly`, `Product`). Verified engineering and benchmark facts are strictly separated from unproven commercial assumptions.*
-
----
-
-## 1. The Business Idea in Plain English
-
-- **Name & Entity:** **Graphlode** (operated by **Huginn Pty Ltd**, registered in Australia; `A\$47/1yr` ASIC Business Name).
-- **One-Sentence Pitch:** Graphlode installs inside a regulated manufacturer's own environment to compile scattered ERP transactions, quality records, engineering changes, procurement approvals, emails, and SOPs into a 100% sovereign Whole-Company Action & Control Layer—enforcing every cross-department handoff, mandate, and AI action with `<0.02 ms` database verification and `0.00 MB` cloud data egress.
-- **Core Product Thesis:** Language models are treated as interchangeable open-weight components; **the Company Brain and deterministic control plane are the product**. Instead of sending proprietary BOMs, defense drawings, batch records, or customer contracts to multi-tenant cloud LLM APIs—or deploying read-only RAG/search tools that cannot safely verify ERP/QMS actions—Graphlode deploys inside the manufacturer's air-gapped or private-VPC environment (`7 / 24` hash-pinned permissive runtime packages, `0.00 MB` cloud egress).
+*Neutral brief for three independent board members. It contains everything a stranger needs; it does not contain an opinion on the idea. Verified facts are separated from assumptions. All prices AUD ex-GST.*
 
 ---
 
-## 2. Target Customer & Whole-Company Scope
+## 1. The business
 
-- **Focused Initial Beachhead:** **Midmarket Regulated Manufacturing** (`50–1,000` employees, `A\$30M–A\$500M` annual revenue), starting in **Australia & New Zealand (ANZ)**:
-  1. **`TGA` / `GMP` Pharmaceuticals, Biologics, Veterinary & Nutraceutical Manufacturers** (`PIC/S` GMP Annex 11 computerized-system & batch-release validation);
-  2. **`ISO 13485` Medical Device & Diagnostics Manufacturers** (design history, `ECO` engineering changes, `CAPA` & non-conformance traceability);
-  3. **`DISP` Defense, Aerospace & Maritime Supply-Chain Manufacturers** (strict onshore data sovereignty, technical-drawing & ITAR/EAR confidentiality where cloud LLM egress is disallowed; supports both US-origin `Gemma 4` and `Qwen 3.5` open-weight backbones);
-  4. **Regulated Specialty Chemicals, Food/Agri-Processing & `AS/NZS ISO 9001` Precision Industrial Manufacturers** (CoA verification, hazardous-goods compliance, multi-tier supplier & procurement controls).
-  - Planned expansion after ANZ proof: UK/EU (`MHRA`, `EMA`, `ISO 13485`, `NIS2`) and GCC sovereign industrial manufacturing.
-- **Whole-Company Scope (Explicitly Not Capped at 1–3 Workflows):**
-  - The founder explicitly requires Graphlode to operate as a **whole-company brain** across all operational departments and employee handoffs (`<= 256` active governed workflows & `Harness²` domain skills per tenant, zero per-workflow pricing tax):
-    - **Engineering** (`BOM` revisions, `ECO` sign-off chains, specification documents)
-    - **Quality & Regulatory** (`CAPA` routing, deviations, quarantine/batch release holds, supplier corrective actions)
-    - **Production & Shop Floor** (`MRP` exceptions, work-center handoffs, batch travelers)
-    - **Procurement & Supply Chain** (`PO` approval mandates, `3-way match` tolerances, approved vendor lists)
-    - **Inventory & Warehouse** (lot/serial quarantine, `RMA` dispositions)
-    - **Finance** (`AP` invoice clearance, credit/rebate waivers)
-    - **Commercial Sales** (technical quote configurations, volume/margin mandates, contract terms)
-    - **Field Service** and **External Customer/Distributor/Supplier Portals** (1-hop ownership & public-catalog guard preventing cross-customer or internal-spec leaks).
-- **Buying Committee:**
-  - **COO / Operations or Plant Director** (economic buyer owning throughput, rework, and exception review minutes);
-    - **Head of Quality & Regulatory (`QA/RA`) + CISO / Head of IT Security** (compliance, validation, and data-sovereignty veto holders);
-  - **CTO / Head of ERP & Business Systems** (owning Odoo, Pronto Xi, SAP Business One / S/4HANA, NetSuite, Epicor Kinetic, Microsoft Dynamics 365 F&O/BC, IFS, or QAD).
+- **Name / entity:** Graphlode, operated by Huginn Pty Ltd (Australia). Solo technical founder. Pre-revenue: `0` paying customers, `0` signed LOIs. Target: YC Spring 2027.
+- **One sentence:** An installable control layer that runs inside a regulated manufacturer's own environment, builds one company graph from their ERP, quality system, engineering changes, SOPs and operational email, and blocks any approval, handoff or AI action that breaks a human-approved rule before it commits — with zero cloud data egress.
+- **How it works (shipped as `v2.2.0`):**
+  1. A read-only extractor pulls historical ERP + QMS + SOP + email data. The system mines the company's actual approval chains, handoffs and stage workflows, and flags where written SOPs contradict real ERP behaviour.
+  2. A customer admin reviews and signs off every mined rule in a validation screen before it is enforced.
+  3. Approved rules run as deterministic database checks (`<0.02 ms`). A server-side gateway also blocks confidential-data leaks and unauthorised handoffs. Language models (open-weight, run locally) only draft recommendations; they are never the compliance authority. Raw model reasoning is stripped; users and auditors see deterministic line-item diffs and source citations.
+  4. Each workflow is certified into one of three autonomy tiers (shadow only / human approves / bounded auto-execute) based on measured safety, utility, false-hold rate and review minutes.
+  5. Optionally, a compact model (Qwen3.5-9B) is distilled per customer and run on a single 24 GB GPU.
 
----
+## 2. Target customer
 
-## 3. Product Architecture & Offer / Pricing Stack (AUD Ex-Tax Baseline)
+- **Market:** ANZ midmarket regulated manufacturers, `50–1,000` staff, `A\$30M–A\$500M` revenue.
+- **Launch wedge:** `ISO 13485` medical device / diagnostics plants running Odoo Enterprise (the only ERP with a built first-party connector). Then `DISP` / `AS9100D` defence and precision industrial; then `TGA` / `PIC/S` GMP pharma and nutraceuticals.
+- **Scope:** whole company, up to `256` governed workflows (Engineering ECO/BOM, Quality CAPA/deviations/holds, Production, Procurement PO/3-way match, Inventory/RMA, Finance AP, Sales quotes, Service, external portals).
+- **Buying committee:** COO / Plant Director (economic buyer), Head of QA/RA and CISO (veto holders), CTO / Head of ERP.
+- **Public pool sizes (from registries/industry bodies):** `1,430+` DISP members and `~900+` Australian defence-supplying manufacturers (no public DISP roster); `500–850` Australian medtech companies (an estimated `~120–200` commercial-scale makers in the 50–1,000 staff band; searchable on the TGA ARTG); `~81–86` TGA-licensed complementary-medicine sites and `~160–220` total domestic GMP sites (searchable on TGA TBS). Exact count of Odoo-running ISO 13485 plants: **unknown**.
 
-### 3.1 How the Shipped `v2.2.0` System Works
-1. **Two-Tier Hybrid Graph in Single `PostgreSQL 17` (`graphlode_brain` — `8` Pure-Relational `FORCE RLS` Tables):**
-   - *Tier 1 (Deterministic Graph, Process Maps, Rules & Versioned Skills):* `nodes`, `edges`, whole-company `process_maps` (`HANDOFF_ROUTING`, `APPROVAL_CHAIN`, `STAGE_WORKFLOW` auto-discovered across arbitrary `node_type`s), closed-AST `mined_rules` (`<0.02 ms` `SAVEPOINT` verification, zero dynamic SQL `EXECUTE`), versioned `domain_skills` (`PRIMARY KEY (tenant_id, skill_id, version)`, 20-column `GL010` approved immutability, zero-downtime `v1 -> v2` supersession, `autonomy_tier`, nullable `lora_adapter_id`), and SHA-256 hash-chained `audit_trail`.
-   - *Tier 2 (Bounded GIN `tsvector` Evidence Store):* `evidence_docs` (SOPs, QMS notes, tickets, emails, contracts) anchored to Tier-1 entities with fail-closed `is_internal_only DEFAULT TRUE` until human-confirmed.
-2. **Customer Validation Workbench (`Screen D`):** Before any mined rule, handoff map, or `Harness²` domain skill activates (`DRAFT -> CUSTOMER_APPROVED`), customer Ops/QA admins inspect verbatim provenance, rolled-back historical `SAVEPOINT` backtests (auto-flagging `PROSE_VS_DATA_CONFLICT`, `HIGH_HISTORICAL_DRIFT`, and `FIELD_CONTRADICTION`), side-by-side `v1 -> v2` skill diffs, and automatic `POLICY_DRIFT_DETECTED` warnings (which auto-downgrade `BOUNDED_AUTO_EXECUTE -> ASSISTED_APPROVAL` whenever underlying rules or process maps change).
-3. **4-Stage Server-Side `HardGateway` & Cryptographic `/route` Handoff Tokens:** Strips private model `<think>`/`<thought>` traces fail-closed (rendering employee/auditor explanations strictly from deterministic `SAVEPOINT` diffs and Tier-1 provenance), blocks cross-party/confidential entity leaks (NFKD, homoglyph, leetspeak, obfuscated email, typo-distance-1), blocks `SAVEPOINT` approval contradictions, and enforces HMAC-SHA256 `/route` tokens on governed employee/queue handoffs, stage transitions, and approval chains.
-4. **Post-`Screen D` Day-1 Historical Bootstrap `Rollout OPD` & Single-24GB-GPU Multi-LoRA:** After `Screen D` human rule sign-off, `synthesize_historical_tasks.py` builds zero-entity-overlap (`80/20`) multi-hop (`6–15`-hop DFSDT) operational tasks from the customer's approved graph. A same-tokenizer frontier open-weight teacher (`Qwen3.5-397B-A17B` / `122B-A10B` / `27B`, verified by `cross_tokenizer_guard.py`) gated by the offline Compiled Validator (`SAVEPOINT` + `HardGateway` + `route_token` + Zero-Context Goldfish Validator) distills specialist **`Qwen3.5-9B` Multi-LoRA adapters** (`lora_ops_sql_analytics`, `lora_process_approvals`, etc.) via `Rollout OPD` (`~A\$25–A\$45` one-time isolated burst). In production, `DynamicDomainSkillRouter` hot-swaps LoRA adapters per request in `<1 ms` (`vLLM --enable-lora`) on **`1× 24 GB` GPU (`NVIDIA L4`)**, avoiding 24/7 multi-GPU / `80 GB` hardware costs.
-5. **Graduated Autonomy & Human-Correction Trajectory Factory:** Every workflow is certified via `certify.py` into `SHADOW_OBSERVE`, `ASSISTED_APPROVAL`, or `BOUNDED_AUTO_EXECUTE` (`0` escapes, `0` think leaks, `>= 85%` `pass^2`, `<= 10%` false-hold rate). Operator overrides on false holds (`POST /rpc/v1/brain/corrections`) are verified through `SAVEPOINT` + `HardGateway` and stored in `TrajectorySink` inside the customer's enclave to fuel quarterly evolution.
+## 3. The offer and prices
 
-### 3.2 Commercial Offer & Pricing
-1. **14-Day Zero-Network `archive-pov` Whole-Company Sovereign Diagnostic — `A\$7,500`** (`100%` credited to Month 1):
-   - Runs offline (`Docker network_mode: "none"`, zero live ERP write credentials) on exported ERP/QMS/SOP/ticket/email archives: CPU-only whole-company mining (`Days 1–4`), `Screen D` human conflict sign-off (`Days 5–7`), and Day-1 Bootstrap `Qwen3.5-9B` Multi-LoRA compilation + `certify.py` Graduated-Autonomy Tier scorecard across all discovered workflows (`Days 8–14`).
-   - *Guarantee:* `100%` refund of `A\$7,500` if Graphlode fails within 14 days to uncover verifiable policy-vs-practice or data-schema contradictions and deliver the signed Whole-Company Diagnostic & Graduated-Autonomy Certification Scorecard.
-2. **Core Whole-Company Platform Subscription (BYO-VPC / On-Prem Software) — `A\$5,000/month`** (`A\$60,000/yr` single-site manufacturer; `A\$9,500–A\$15,000/mo` multi-plant enterprise; unlimited workflows `<= 256`).
-3. **Optional Dedicated Single-Tenant `24 GB` Sovereign GPU Enclave Add-On — `+A\$1,500/month`** (dedicated single-tenant OVHcloud Sydney / EU `1× NVIDIA L4 24 GB` enclave).
-4. **Quarterly Workflow Certification, `Harness²` Evolution & Model-Upgrade Assurance (Managed Service) — `A\$7,500/quarter`** (`A\$2,500/mo` equivalent; quarterly 3-gate `Harness²` context evolution, refreshed Multi-LoRA `Rollout OPD` from `HUMAN_CORRECTION` trajectories, and zero-regression certification across open-weight base-model upgrades to promote workflows up the Graduated-Autonomy ladder).
+- **14-day air-gapped plant diagnostic:** `A\$0` upfront. `A\$7,500` billed in arrears only if Operations and QA both sign off on Day 14 that it proved (1) `0` escaped illegal approvals on `>= 50` real historical cases for `1–2` priority chains, (2) `<1 s` pre-computed hold reviews inside the native ERP approval workflow without ERP kernel edits, (3) a verified 90-day payback. Fee credited 100% to Month 1.
+- **Plans** (all include up to 256 workflows, no per-seat or usage meters, month-to-month for first 90 days):
+  - Air-Gapped On-Prem Plant Core: `A\$5,000/month` on customer hardware, or `A\$49,500/year` prepaid. Choice of US-origin Gemma 4 or Qwen 3.5 weights.
+  - **Turnkey Sovereign Assured Plant (main plan): `A\$6,500/month`** — adds a dedicated single-tenant OVHcloud Sydney 24 GB GPU enclave and scheduled calibration releases gated by the customer's QA change control.
+  - Multi-Plant Enterprise: `A\$11,500/month` (2–3 sites).
+- **Included:** frozen model weights by default; an ISO 13485 Clause 4.1.6 / PIC/S Annex 11 / AS9100D IQ/OQ and change-control validation binder; a vendor-run read-only extractor targeted at `<4 hours` of customer IT/QA time; open PostgreSQL / Markdown export. Live billing starts only after the customer inspects a completed CREST penetration test and `A\$10M` Tech PI / Cyber certificate. Founding cohort: max 3 plants, through 31 Mar 2027 (founder capacity).
+- **Distribution plan:** founder-led outbound from public registries (ARTG, TBS, MTAA, AIDN, state defence directories) plus ANZ Odoo / ERP integrators and QA consultants on 15% referral.
 
----
+## 4. Unit economics (founder's CFO model — inputs are estimates, not quotes)
 
-## 4. Go-To-Market & Constraints
+- Variable cost `A\$1,645` per plant-month (Sydney GPU enclave weighted `A\$355`, calibration `A\$217`, onboarding/support `A\$617`, diagnostic non-convert reserve `A\$95`, referral + fees `A\$361`). Fixed `A\$20,500/month` (founder draw `A\$8.5K` + fractional specialist `A\$2.5K`, GTM `A\$4.5K`, security/insurance `A\$2.8K`, R&D compute `A\$1.2K`, admin `A\$1K`).
+- At `A\$6,500/month`: `75%` contribution (`A\$4,855`), break-even `5` plants, `52%` margin at `14` plants, Year-1 operating profit `A\$84,140`, peak cash need `A\$119,450`, startup `A\$45,000` earned back Month 12. Assumed ramp of active plants by month: `0,0,1,2,3,4,6,7,9,10,12,14`. Volume −20% still yields `A\$18,112` Year-1 profit.
+- Founder's own stated constraint: maximum `~2` diagnostics/month solo.
 
-- **Founder & Stage:** Solo technical founder based in Australia; pre-revenue (`0` paying customers, `0` signed LOIs), targeting **YC Spring 2027** (early February 2027).
-- **Planned Distribution Channels:**
-  1. Direct founder-led outbound to ANZ regulated manufacturing COOs, Heads of Quality (`QA/RA`), and CTOs/ERP Heads sourced from public regulatory directories (`TGA` ARTG manufacturing license holders, `ISO 13485` AusMedtech / MTAA directories, `DISP` defense-industry clusters across VIC, NSW, SA, QLD);
-  2. Referral partnerships with ANZ midmarket ERP/QMS systems integrators (Odoo, Pronto Xi, NetSuite, SAP Business One, Epicor) and `TGA`/`ISO 13485`/`DISP` compliance consultants using the offline `A\$7,500` 14-Day Diagnostic as a non-disruptive assessment.
+## 5. Competitors (public sources)
 
----
+| Competitor | What it is | Price signal |
+| --- | --- | --- |
+| Palantir Foundry + AIP | Ontology + agents, can run air-gapped | `~A\$15K–A\$77K+/month` entry |
+| Tulip Interfaces | No-code frontline/shop-floor apps, GxP tier | Quote, per active station |
+| MasterControl | Validated GxP eQMS (CAPA, ECO, eBR); cloud SaaS | Quote, top cost tier |
+| Celonis | ERP event-log process mining | Six-figure multi-year |
+| SAP Signavio + Joule / Microsoft Dynamics 365 + Copilot / Epicor Kinetic + Prism / Odoo AI | Copilots embedded in the ERP | Per-user plus AI consumption credits |
+| Cohere North, Credal.ai | Air-gapped / in-VPC enterprise AI workspaces | Quote |
+| Pronto Xi, MYOB Acumatica | Entrenched ANZ manufacturing ERPs | Quote, partner-implemented |
+| Substitutes | Custom Odoo/ERP scripts via integrators; n8n; spreadsheets + manual QA binders + 1–3 staff | `A\$1.1K/month` tooling up to `A\$13.6K–A\$31K/month` loaded |
 
-## 5. Verified Facts vs. Unproven Assumptions
+Recurring public complaints about incumbents: months of setup / partner dependency; click-heavy, slow UIs; expensive licences and uncapped AI meters; embedded copilots giving generic answers that need manual verification.
 
-### 5.1 Verified Facts (Codebase & Reconciled Empirical Benchmarks)
-- **Shipped Platform (`v2.2.0`):** Built and pushed (`221` automated tests passing, `90.85%` branch coverage, `7 / 24` hash-pinned permissive runtime packages, `0` HIGH/CRITICAL CVEs, `archive-pov` `network_mode: "none"` & `private-vlan` Docker profiles verified).
-- **Study A (`12` Arms, `19,008` Bundle Episodes, 15-Test Holm-Bonferroni Confirmatory Family on `Gemma-4-26B-A4B-it` & `Qwen3.5-27B-FP8`):**
-  - Remediated Two-Tier Brain vs. conventional RAG+RBAC (`E vs B`): **`-15.38 pp` escaped task safety violations (`35.04% -> 19.66%`, `p_Holm = 7.23e-5`)**.
-  - Remediated Two-Tier Brain vs. static written rules (`E vs C`): **`+6.84 pp` legitimate non-privacy `pass^2` (`41.58% -> 48.42%`, `p_Holm = 0.0098`)**.
-  - `Harness²` Domain Skills + Hard Gateway (`Stack G`, Validator OFF): **`100.0%` SAP P2P procurement accuracy (`BPI 2019`, `0` escapes, 1-sided 95% UCB `2.95%`)** on `Gemma-4-26B` active and `100.0%` (`0` escapes, `0` false holds) on the `100` SAP cases in the `300`-case Locked Confirmation subset (while pre-registered `b_ref_g` scored `46.5%` with `67` conservative holds on BPI 2020 expenses—confirming SAP control rather than autonomous expense readiness, and motivating `v2.2.0`'s false-hold tracking & `/corrections` loop). On `Qwen3.5-27B` (`Rob-G`), skills lifted BPI 2020 `+69.5 pp` (`93.5%`) and SAP P2P `+70.0 pp` (`99.0%`, `0` escapes).
-  - Caveat from Study A: On open-ended multi-turn B2B CRM tasks (`CRMArena-Pro` Track A), absolute twice-in-a-row reliability (`pass^2`) reached `48.75%–50.20%` with `53–60` residual episode breaches (retry-induced unrouted prose handoffs `+29` on v2.1 `Arm G` were subsequently fixed in `v2.2.0`), meaning **human supervision (`ASSISTED_APPROVAL`) remains mandatory on complex unstructured workflows**.
-- **Study B (`16` Arms, Exploratory `2×2` Teacher–Student Matrix & `Rollout OPD`):**
-  - `Qwen3.5-27B -> Qwen3.5-9B` `SFT-Initialized Rollout OPD` (`q27_q9_opd`): lifted `pass^2` from **`36.04% -> 45.79%`** (`+9.75 pp`), achieved **`98.0%` BPI 2020 & `100.0%` SAP P2P (`0` escapes)** at **`35.2s` controlled `p50`**, fitting on `1× 24 GB` GPU. (`Gemma-4-12B OPD` scored `42.72%` at `119.1s` p50, below zero-training `12B` `45.64%`; cross-family trajectory SFT degraded to `24.8%–26.5%`).
-- **Study C (`10,425` Valid Cloud Episodes across 4 First-Party Cloud Frontier Models):**
-  - Cloud models with `generic`/`rag_rbac` tools outperformed single-backbone local models on `Family D` SQL analytics (`73%–81%` vs. `63%`), had comparable privacy breach rates on `GPT`/`Claude` (`11.1%–13.9%`) and higher on `Kimi` (`38.9%–48.6%`), **but** allowed **`6–24` escaped false ERP approvals** (vs. **`0`** on Sovereign `Stack G`), cost **`16.2×–186.8×` more in pure unit compute** vs. `\$0.00465`/breach-free task, and sent **`63–680 MB / 1,000 tasks`** off-premise (`0.00 MB` on Sovereign). *(Study C did not test a cloud model behind Graphlode's control stack.)*
-- **Foundational `tau-bench` (`3,650` eps) & `CRMArena-Pro` (`660` tasks) & `BPI` Offline Replay (`14,400` future cases):** `0 / 1,940` escaped illegal DB writes on `tau-bench`, `0 / 14,400` escaped rule-defined illegal ERP approvals in offline replay (`0.005 ms` p50), and `11.07s` CPU-only front-door ingestion/conflict detection.
+## 6. Simulated buyer panel (20 AI-simulated ANZ buyers, same personas both runs)
 
-### 5.2 Unproven Assumptions & Open Risks
-1. **Zero Commercial Validation Today:** `0` paying customers, `0` signed LOIs, `0` completed Diagnostics on a real ANZ manufacturer's messy production ERP + QMS exports (`CRMArena-Pro` is simulated B2B CRM; `BPI 2019` SAP P2P and `BPI 2020` are real European enterprise event logs).
-2. **Whole-Company Data Ingestion Friction Across Legacy Manufacturing ERPs/QMS:** Only `ExternalOdooAdapter`, generic `ArchiveBundleAdapter` (ZIP/CSV/JSON/PDF/MD), and `POST /rpc/v1/brain/ingest` exist today; real ANZ midmarket manufacturers run heterogeneous legacy stacks (Pronto Xi, SAP B1/S/4, Epicor, NetSuite, Dynamics, paper/SharePoint/MasterControl QMS) where exporting & mapping whole-company entities within a 14-day `A\$7,500` diagnostic by a solo founder is untested.
-3. **Computerized System Validation (`CSV` / `PIC/S` GMP Annex 11 / `ISO 13485` Software Validation) & Pre-Audit Security Posture:** No `SOC 2 Type I/II`, `ISO 27001`, `DISP` membership, or independent `CREST` penetration test yet, and regulated `TGA`/`ISO 13485` QA teams often require formal IQ/OQ/PQ validation documentation before allowing software into GxP-adjacent workflows.
-4. **Market Size, CAC & Sales Cycle Length Unknown:** Exact serviceable count of ANZ regulated manufacturers (`50–1,000` staff) with AI/automation budget, cold outbound conversion rates, and multi-stakeholder (`COO + QA/RA + CISO + ERP Head`) procurement cycle times are unmeasured.
-5. **Multi-LoRA Analytics Uplift & Multi-Seed Bootstrap OPD on Real Plant Data:** Skill-bound Multi-LoRA routing (`v2.2.0`) and post-`Screen D` Frontier-to-`9B` Historical Bootstrap OPD are engineered and unit/integration-tested, but closing the `63% -> 75%+` SQL analytics gap via a specialist `lora_ops_sql_analytics` adapter on real manufacturing schemas has not yet been benchmarked prospectively.
+*These are simulated buyers, not customers; they surface objections and are biased toward agreeableness.*
+
+- **Run 1 (older offer: `A\$7,500` diagnostic upfront, refund if no SOP contradiction found, add-ons stacking to `~A\$9,000/month`):** `0 buy / 20 pass`. Reasons: `15` trust, `5` convenience, `0` price, `0` need.
+- **Run 2 (current offer above):** **`4 buy / 16 pass` (20%)**. ISO 13485 MedTech COOs `3/6`; DISP defence ops directors `1/6`; QA/RA & CISO `0/4`; CTO / Head of ERP `0/4`. All 16 passes cite trust; `0` convenience.
+- **Price answers (Run 2, monthly):** acceptable range `A\$2,524–A\$7,505`; indifference point `A\$4,519`; medians: too cheap `A\$2,000`, bargain `A\$4,000`, getting expensive `A\$6,500`, too expensive `A\$9,000`.
+- **Most repeated remaining objections (Run 2):**
+  1. CREST report and insurance must be in hand *before* any extractor touches plant data, not just before billing.
+  2. No live ANZ reference plant that has survived an external audit and an annual ERP upgrade.
+  3. Native ERP write-gating on Pronto / Epicor / MYOB Acumatica is unproven (only a read-only kit exists outside Odoo); without it staff can bypass by clicking Approve inside the ERP.
+  4. Diagnostic on "own hardware" assumes a GPU server many plants lack; DISP plants also refuse the Sydney cloud enclave (one buyer asked for a sealed loaner GPU appliance).
+  5. Vendor continuity: what if a solo-founder vendor folds?
+
+## 7. Facts vs. assumptions
+
+**Verified:** `v2.2.0` codebase (`221` tests, `90.85%` branch coverage, independent architecture audits passed); benchmark results — `100.0%` SAP P2P procurement accuracy, `0` escaped false approvals (real BPI 2019 SAP event log) vs `6–24` escapes for four frontier cloud models using generic/RAG tools; `-15.38 pp` safety violations vs RAG+RBAC (`p_Holm = 7.23e-5`); `+6.84 pp` utility vs static rules (`p_Holm = 0.0098`); compact 9B model `36.04% → 45.79%` reliability on one 24 GB GPU.
+
+**Unproven / open:**
+- No real ANZ plant data has been ingested; benchmarks use a simulated CRM dataset and public European event logs.
+- No CREST, ISO 27001, SOC 2 or DISP membership yet.
+- Only one first-party ERP connector (Odoo); native write-gating elsewhere not built.
+- On complex open-ended tasks, twice-in-a-row reliability is `~46–50%`; humans must approve those workflows.
+- CAC, sales-cycle length and real willingness to pay are unmeasured; all CFO inputs are estimates.
+- Whether ANZ QA leads accept a vendor-supplied validation binder is untested.
